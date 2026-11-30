@@ -1139,6 +1139,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : total)));
       }, group: 'الحظر والمراقبة'),
       ToolItem(Icons.history_rounded, 'سجل الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HistoryPage())), group: 'الحظر والمراقبة'),
+      ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage())), group: 'الحظر والمراقبة'),
       ToolItem(Icons.show_chart_rounded, 'سجل الإشارة والسرعة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SignalHistoryPage())), group: 'سجلات وإعدادات'),
       ToolItem(Icons.settings_backup_restore_rounded, 'نسخة احتياطية + قفل', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const BackupPage())), group: 'سجلات وإعدادات'),
       ToolItem(Icons.business, Oui.table.isEmpty ? 'نزّل أسماء الشركات' : 'شركات: ${Oui.table.length}', _ouiDownload, group: 'سجلات وإعدادات'),
@@ -10893,7 +10894,12 @@ class Bg {
         await Schedule.rearm();
         await Quota.rearm();
         await NetWatch.rearm();
+        await LinkUsage.rearm();
         return 'rearm';
+      case 'link':
+        final r = await LinkUsage.backgroundPull();
+        await LinkUsage.rearm();
+        return r;
       case 'watch':
         final r = await NetWatch.backgroundCheck();
         await NetWatch.rearm();
@@ -20673,4 +20679,1048 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
 
 extension _StrEmpty on String {
   String ifEmpty(String d) => isEmpty ? d : this;
+}
+
+
+// ======== link_usage.dart ========
+// ===================== استهلاك الأجهزة (A2R Link على الموبايلات + A2R-PC على الكمبيوتر) =====================
+// كل جهاز فيه A2R Link بيشغّل سيرفر صغير على 47810 (والبحث UDP 47811). بنربطه مرة بكود من 6 أرقام
+// وبعدين بنسحب منه JSON على واي فاي البيت بس. الكمبيوتر بيتسحب من A2R-PC.exe (v1.4) على /usage بنفس توكن تبويب الكمبيوتر.
+const int kLinkHttpPort = 47810, kLinkUdpPort = 47811;
+const int kLinkKeepDays = 62;
+
+class LinkDev {
+  String id, host, name, token, kind; // kind: link | pc
+  int port;
+  LinkDev({required this.id, required this.host, required this.name, required this.token, this.kind = 'link', this.port = kLinkHttpPort});
+  Map<String, dynamic> toJson() => {'id': id, 'h': host, 'n': name, 't': token, 'k': kind, 'p': port};
+  static LinkDev fromJson(Map m) => LinkDev(
+      id: '${m['id']}', host: '${m['h']}', name: '${m['n'] ?? ''}', token: '${m['t'] ?? ''}', kind: '${m['k'] ?? 'link'}', port: (m['p'] as num?)?.toInt() ?? kLinkHttpPort);
+}
+
+/// رد البحث: {"a2r":"link","name":"..","id":"..","port":47810}
+({String host, String name, String id, int port})? parseLinkReply(String host, String text) {
+  try {
+    final m = jsonDecode(text);
+    if (m is! Map || m['a2r'] != 'link') return null;
+    return (host: host, name: '${m['name'] ?? host}', id: '${m['id'] ?? ''}', port: (m['port'] as num?)?.toInt() ?? kLinkHttpPort);
+  } catch (_) {
+    return null;
+  }
+}
+
+String linkErrAr(String e) {
+  if (e == 'bad_code') return 'الكود غلط — بص على الكود اللي في شاشة A2R Link';
+  if (e.startsWith('locked')) return 'محاولات غلط كتير — استنى دقيقة (الكود هيتغير)';
+  if (e == 'not_lan') return 'لازم تكون على نفس واي فاي البيت';
+  if (e == 'need_pair') return 'الجهاز لغى الربط — اربطه تاني بالكود';
+  if (e == 'no_route') return 'نسخة قديمة — حدّث A2R-PC.exe (1.4) أو A2R Link';
+  return e;
+}
+
+// ---------------- منطق صافي (عليه اختبارات) ----------------
+
+/// يدمج سحبة جديدة مع اللي متخزن: الأيام والتطبيقات بتتبدل باليوم، المواقع بتتجمع من غير تكرار، وبنمسح الأقدم من 62 يوم
+Map<String, dynamic> linkMerge(Map<String, dynamic>? old, Map<String, dynamic> fresh, DateTime now) {
+  final out = Map<String, dynamic>.from(old ?? const {});
+  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind']) {
+    if (fresh.containsKey(k)) out[k] = fresh[k];
+  }
+  final cut = dayKey(now.subtract(const Duration(days: kLinkKeepDays)));
+  final freshDays = <String>{for (final d in (fresh['days'] as List? ?? const [])) '${(d as Map)['d']}'};
+  // الأيام
+  final days = <String, Map>{for (final d in (out['days'] as List? ?? const [])) '${(d as Map)['d']}': d};
+  for (final d in (fresh['days'] as List? ?? const [])) {
+    days['${(d as Map)['d']}'] = d;
+  }
+  out['days'] = [for (final k in (days.keys.where((k) => k.compareTo(cut) >= 0).toList()..sort())) days[k]];
+  // التطبيقات والكروت والـ DNS: صفوف اليوم بتتبدل كلها لو اليوم ده جه في السحبة الجديدة
+  for (final key in ['apps', 'adapters', 'dns']) {
+    final keep = [
+      for (final a in (out[key] as List? ?? const []))
+        if (!freshDays.contains('${(a as Map)['d']}') && '${a['d']}'.compareTo(cut) >= 0) a
+    ];
+    out[key] = [...keep, ...(fresh[key] as List? ?? const [])];
+  }
+  // المواقع
+  final cutMs = now.subtract(const Duration(days: kLinkKeepDays)).millisecondsSinceEpoch;
+  final sites = <String, Map>{};
+  for (final s in [...(out['sites'] as List? ?? const []), ...(fresh['sites'] as List? ?? const [])]) {
+    final m = s as Map;
+    final t = (m['t'] as num?)?.toInt() ?? 0;
+    if (t < cutMs) continue;
+    sites['$t|${m['h']}|${m['b']}'] = m; // الأحدث بيكسب (الزيارة الحالية بتطول)
+  }
+  final sl = sites.values.toList()..sort((a, b) => ((a['t'] as num?) ?? 0).compareTo((b['t'] as num?) ?? 0));
+  out['sites'] = sl.length > 20000 ? sl.sublist(sl.length - 20000) : sl;
+  return out;
+}
+
+/// آخر زيارة عندنا (علشان نسحب الجديد بس). بنبدأ من أول الزيارة الأخيرة نفسها،
+/// فهي بترجع بنفس البداية وبتتبدل بالنسخة الأحدث (لو لسه بتطول) من غير تكرار
+int linkSitesSince(Map<String, dynamic>? snap) {
+  var m = 0;
+  for (final s in (snap?['sites'] as List? ?? const [])) {
+    final t = ((s as Map)['t'] as num?)?.toInt() ?? 0;
+    if (t > m) m = t;
+  }
+  return m == 0 ? 0 : m - 1;
+}
+
+/// إجمالي النهارده والشهر ده (الشهر = من أول الشهر لآخره)
+({int todayW, int todayM, int monthW, int monthM}) linkTotals(Map<String, dynamic>? snap, DateTime now) {
+  var tw = 0, tm = 0, mw = 0, mm = 0;
+  final today = dayKey(now);
+  final month = today.substring(0, 7);
+  for (final d in (snap?['days'] as List? ?? const [])) {
+    final m = d as Map;
+    final k = '${m['d']}';
+    final w = (m['w'] as num?)?.toInt() ?? 0, mo = (m['m'] as num?)?.toInt() ?? 0;
+    if (k == today) {
+      tw += w;
+      tm += mo;
+    }
+    if (k.startsWith(month)) {
+      mw += w;
+      mm += mo;
+    }
+  }
+  return (todayW: tw, todayM: tm, monthW: mw, monthM: mm);
+}
+
+/// استهلاك كل يوم لآخر n يوم (الأيام اللي مفيهاش بيانات = صفر) — للرسم
+List<({String day, int w, int m})> linkDaily(Map<String, dynamic>? snap, DateTime now, int n) {
+  final by = <String, Map>{for (final d in (snap?['days'] as List? ?? const [])) '${(d as Map)['d']}': d};
+  final out = <({String day, int w, int m})>[];
+  for (var i = n - 1; i >= 0; i--) {
+    final k = dayKey(DateTime(now.year, now.month, now.day - i));
+    final d = by[k];
+    out.add((day: k, w: (d?['w'] as num?)?.toInt() ?? 0, m: (d?['m'] as num?)?.toInt() ?? 0));
+  }
+  return out;
+}
+
+/// أكتر التطبيقات: day = يوم معين، أو month = "yyyy-MM"، أو الاتنين null = كله
+List<({String pkg, String name, int w, int m, int fg})> linkTopApps(Map<String, dynamic>? snap, {String? day, String? month, bool byTime = false, int limit = 30}) {
+  final acc = <String, List<int>>{};
+  final names = <String, String>{};
+  for (final a in (snap?['apps'] as List? ?? const [])) {
+    final m = a as Map;
+    final d = '${m['d']}';
+    if (day != null && d != day) continue;
+    if (month != null && !d.startsWith(month)) continue;
+    final p = '${m['p']}';
+    names[p] = '${m['n'] ?? p}';
+    final r = acc.putIfAbsent(p, () => [0, 0, 0]);
+    r[0] += (m['w'] as num?)?.toInt() ?? 0;
+    r[1] += (m['m'] as num?)?.toInt() ?? 0;
+    r[2] += (m['fg'] as num?)?.toInt() ?? 0;
+  }
+  final l = [for (final e in acc.entries) (pkg: e.key, name: names[e.key] ?? e.key, w: e.value[0], m: e.value[1], fg: e.value[2])];
+  l.removeWhere((x) => byTime ? x.fg <= 0 : x.w + x.m <= 0);
+  l.sort((a, b) => byTime ? b.fg.compareTo(a.fg) : (b.w + b.m).compareTo(a.w + a.m));
+  return l.length > limit ? l.sublist(0, limit) : l;
+}
+
+/// المواقع بعد البحث وفلتر اليوم (الأحدث الأول)
+List<Map> linkSitesFilter(Map<String, dynamic>? snap, {String query = '', String? day, String key = 'sites'}) {
+  final q = query.trim().toLowerCase();
+  final out = <Map>[];
+  for (final s in (snap?[key] as List? ?? const [])) {
+    final m = s as Map;
+    if (day != null) {
+      final d = m['d'] != null ? '${m['d']}' : dayKey(DateTime.fromMillisecondsSinceEpoch((m['t'] as num?)?.toInt() ?? 0));
+      if (d != day) continue;
+    }
+    if (q.isNotEmpty) {
+      final hay = '${m['h']} ${m['ti'] ?? ''} ${(m['us'] as List? ?? const []).join(' ')}'.toLowerCase();
+      if (!hay.contains(q)) continue;
+    }
+    out.add(m);
+  }
+  out.sort((a, b) => ((b['t'] as num?) ?? 0).compareTo((a['t'] as num?) ?? 0));
+  return out;
+}
+
+/// أكتر المواقع زيارة (عدد الزيارات + الوقت التقريبي)
+List<({String host, int visits, int ms})> linkTopSites(List<Map> sites, {int limit = 15}) {
+  final acc = <String, List<int>>{};
+  for (final s in sites) {
+    final r = acc.putIfAbsent('${s['h']}', () => [0, 0]);
+    r[0]++;
+    final t = (s['t'] as num?)?.toInt() ?? 0, e = (s['e'] as num?)?.toInt() ?? t;
+    r[1] += max(0, e - t);
+  }
+  final l = [for (final e in acc.entries) (host: e.key, visits: e.value[0], ms: e.value[1])]..sort((a, b) => b.visits.compareTo(a.visits));
+  return l.length > limit ? l.sublist(0, limit) : l;
+}
+
+/// تنبيه الحد الشهري: 80% ثم 100% (مرة واحدة لكل واحدة في الشهر). already = آخر نسبة اتبعت في الشهر ده
+int? linkLimitDue(int used, int limitBytes, int already) {
+  if (limitBytes <= 0) return null;
+  final pct = used * 100 / limitBytes;
+  if (pct >= 100 && already < 100) return 100;
+  if (pct >= 80 && already < 80) return 80;
+  return null;
+}
+
+/// الصلاحيات اللي كانت شغالة واتقفلت
+List<String> linkPermLost(Map? before, Map? now) {
+  if (before == null || now == null) return const [];
+  return [
+    if (before['usage'] == true && now['usage'] == false) 'الوصول لبيانات الاستخدام',
+    if (before['access'] == true && now['access'] == false) 'تسهيل الاستخدام (المواقع)',
+  ];
+}
+
+List<String> linkPermMissing(Map? p) => p == null
+    ? const []
+    : [
+        if (p['usage'] == false) 'الوصول لبيانات الاستخدام',
+        if (p['access'] == false) 'تسهيل الاستخدام (المواقع)',
+      ];
+
+String linkAgo(int ms, DateTime now) {
+  if (ms <= 0) return 'لسه متسحبش';
+  final d = now.difference(DateTime.fromMillisecondsSinceEpoch(ms));
+  if (d.inMinutes < 1) return 'دلوقتي';
+  if (d.inMinutes < 60) return 'من ${d.inMinutes} دقيقة';
+  if (d.inHours < 24) return 'من ${d.inHours} ساعة';
+  return 'من ${d.inDays} يوم';
+}
+
+String linkDur(int ms) {
+  final m = ms ~/ 60000;
+  if (m < 60) return '$m د';
+  return '${m ~/ 60} س ${m % 60} د';
+}
+
+String linkHm(int ms) {
+  final t = DateTime.fromMillisecondsSinceEpoch(ms);
+  return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+}
+
+// ---------------- التخزين ----------------
+class LinkStore {
+  static List<LinkDev> get devs {
+    try {
+      return [for (final e in (jsonDecode(Store.p.getString('link_devs') ?? '[]') as List)) LinkDev.fromJson(e as Map)];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static Future<void> saveDevs(List<LinkDev> l) => Store.p.setString('link_devs', jsonEncode([for (final d in l) d.toJson()]));
+
+  static Future<void> upsert(LinkDev d) async {
+    final l = devs..removeWhere((x) => x.id == d.id || (x.host == d.host && x.kind == d.kind && x.kind == 'pc'));
+    l.add(d);
+    await saveDevs(l);
+  }
+
+  static Future<void> remove(String id) async {
+    await saveDevs(devs..removeWhere((x) => x.id == id));
+    try {
+      await (await _file(id)).delete();
+    } catch (_) {}
+    await Store.p.remove('link_lim_$id');
+    await Store.p.remove('link_seen_$id');
+  }
+
+  /// الحد الشهري بالجيجا (0 = من غير حد)
+  static double limitGb(String id) => Store.p.getDouble('link_lim_$id') ?? 0;
+  static Future<void> setLimitGb(String id, double gb) => gb <= 0 ? Store.p.remove('link_lim_$id') : Store.p.setDouble('link_lim_$id', gb);
+  static bool countMobileOnly(String id) => Store.p.getBool('link_limm_$id') ?? false;
+  static Future<void> setCountMobileOnly(String id, bool v) => Store.p.setBool('link_limm_$id', v);
+
+  /// آخر سحبة ناجحة (ms)
+  static int seen(String id) => Store.p.getInt('link_seen_$id') ?? 0;
+
+  static Future<File> _file(String id) async {
+    final d = Directory('${(await getApplicationSupportDirectory()).path}/link');
+    await d.create(recursive: true);
+    return File('${d.path}/${id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_')}.json');
+  }
+
+  static Future<Map<String, dynamic>?> snap(String id) async {
+    try {
+      final f = await _file(id);
+      if (!await f.exists()) return null;
+      return Map<String, dynamic>.from(jsonDecode(await f.readAsString()) as Map);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> saveSnap(String id, Map<String, dynamic> m) async {
+    final f = await _file(id);
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(jsonEncode(m));
+    await tmp.rename(f.path);
+  }
+}
+
+// ---------------- الاتصال ----------------
+class LinkClient {
+  final String host;
+  final int port;
+  String? token;
+  final HttpClient _h = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+  LinkClient(this.host, {this.port = kLinkHttpPort, this.token});
+
+  Future<Map<String, dynamic>> _json(String method, String p, {Map<String, String>? q, Object? json, Duration timeout = const Duration(seconds: 25)}) async {
+    final r = await _h.openUrl(method, Uri(scheme: 'http', host: host, port: port, path: p, queryParameters: q)).timeout(timeout);
+    if (token != null) r.headers.set('X-A2R-Token', token!);
+    if (json != null) {
+      final b = utf8.encode(jsonEncode(json));
+      r.headers.contentType = ContentType.json;
+      r.contentLength = b.length;
+      r.add(b);
+    }
+    final res = await r.close().timeout(timeout);
+    final t = await utf8.decoder.bind(res).join().timeout(timeout);
+    final m = t.isEmpty ? <String, dynamic>{} : Map<String, dynamic>.from(jsonDecode(t) as Map);
+    if (res.statusCode == 401) throw StateError(linkErrAr('need_pair'));
+    if (res.statusCode >= 400) throw StateError(linkErrAr('${m['error'] ?? res.statusCode}'));
+    return m;
+  }
+
+  Future<({String token, String name, String id})> pair(String code) async {
+    final m = await _json('POST', '/pair', json: {'code': code.trim(), 'device': 'A2R Home'}, timeout: const Duration(seconds: 8));
+    return (token: '${m['token']}', name: '${m['name'] ?? host}', id: '${m['id'] ?? host}');
+  }
+
+  Future<Map<String, dynamic>> usage({int days = 31, int since = 0}) => _json('GET', '/usage', q: {'days': '$days', 'since': '$since'});
+
+  void close() => _h.close(force: true);
+
+  /// يدوّر على أجهزة A2R Link (broadcast) ولو محدش رد: فحص الشبكة كلها على 47810
+  static Future<List<({String host, String name, String id, int port})>> discover({Duration wait = const Duration(seconds: 3)}) async {
+    final out = <String, ({String host, String name, String id, int port})>{};
+    String prefix = '';
+    await Native.multicastLock(true);
+    RawDatagramSocket? s;
+    try {
+      s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      s.broadcastEnabled = true;
+      s.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final d = s!.receive();
+        if (d == null) return;
+        final p = parseLinkReply(d.address.address, utf8.decode(d.data, allowMalformed: true));
+        if (p != null) out[p.host] = p;
+      });
+      final msg = utf8.encode('A2R-LINK?');
+      var targets = const ['255.255.255.255'];
+      try {
+        final n = await readPhoneNet();
+        targets = pcDiscoverTargets(n.broadcast, n.prefix);
+        prefix = n.prefix;
+      } catch (_) {}
+      for (var i = 0; i < 3; i++) {
+        for (final t in targets) {
+          try {
+            s.send(msg, InternetAddress(t), kLinkUdpPort);
+          } catch (_) {}
+        }
+        await Future.delayed(wait ~/ 3);
+      }
+    } catch (e) {
+      AppLog.add('LINK', 'discover $e');
+    } finally {
+      s?.close();
+      await Native.multicastLock(false);
+    }
+    if (out.isEmpty && prefix.isNotEmpty) {
+      final hc = HttpClient()..connectionTimeout = const Duration(milliseconds: 500);
+      final hosts = [for (var i = 1; i <= 254; i++) '$prefix.$i'];
+      var next = 0;
+      Future<void> worker() async {
+        while (next < hosts.length) {
+          final h = hosts[next++];
+          try {
+            final rq = await hc.getUrl(Uri(scheme: 'http', host: h, port: kLinkHttpPort, path: '/hello')).timeout(const Duration(seconds: 1));
+            final rs = await rq.close().timeout(const Duration(seconds: 1));
+            final p = parseLinkReply(h, await utf8.decoder.bind(rs).join().timeout(const Duration(seconds: 1)));
+            if (p != null) out[h] = p;
+          } catch (_) {}
+        }
+      }
+
+      await Future.wait([for (var i = 0; i < 48; i++) worker()]);
+      hc.close(force: true);
+    }
+    return out.values.toList();
+  }
+}
+
+class LinkUsage {
+  /// الكمبيوتر المربوط في تبويب الكمبيوتر بيظهر هنا لوحده
+  static List<LinkDev> allDevs() {
+    final l = LinkStore.devs;
+    final pc = PcSaved.get();
+    if (pc != null && !l.any((d) => d.kind == 'pc')) {
+      l.add(LinkDev(id: 'pc', host: pc.host, name: pc.name, token: pc.token, kind: 'pc', port: kPcHttpPort));
+    }
+    return l;
+  }
+
+  /// يسحب من جهاز واحد ويدمج ويحفظ. بيرجع الصلاحيات اللي اتقفلت (لو فيه)
+  static Future<({Map<String, dynamic> snap, List<String> lost})> pull(LinkDev d) async {
+    final old = await LinkStore.snap(d.id);
+    final firstDays = old == null ? kLinkKeepDays : 3;
+    Map<String, dynamic> fresh;
+    if (d.kind == 'pc') {
+      // نفس توكن تبويب الكمبيوتر (لو اتربط تاني من هناك ناخد التوكن الجديد)
+      final pc = PcSaved.get();
+      final c = PcClient(pc?.host ?? d.host, token: pc?.token ?? d.token);
+      try {
+        fresh = await c._json('GET', '/usage', q: {'days': '$firstDays', 'since': '${linkSitesSince(old)}'});
+      } on PcAuthError {
+        throw StateError('الكمبيوتر لغى الربط — اربطه تاني من تبويب الكمبيوتر');
+      } finally {
+        c.close();
+      }
+    } else {
+      final c = LinkClient(d.host, port: d.port, token: d.token);
+      try {
+        fresh = await c.usage(days: firstDays, since: linkSitesSince(old));
+      } finally {
+        c.close();
+      }
+    }
+    final lost = linkPermLost(old?['perm'] as Map?, fresh['perm'] as Map?);
+    final m = linkMerge(old, fresh, DateTime.now());
+    await LinkStore.saveSnap(d.id, m);
+    await Store.p.setInt('link_seen_${d.id}', DateTime.now().millisecondsSinceEpoch);
+    return (snap: m, lost: lost);
+  }
+
+  /// الحد الشهري: بيبعت إشعار عند 80% و100%
+  static Future<void> checkLimit(LinkDev d, Map<String, dynamic> snap) async {
+    final gb = LinkStore.limitGb(d.id);
+    if (gb <= 0) return;
+    final now = DateTime.now();
+    final t = linkTotals(snap, now);
+    final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
+    final period = dayKey(now).substring(0, 7);
+    final s = (Store.p.getString('link_alert_${d.id}') ?? '').split(':');
+    final already = s.length == 2 && s[0] == period ? int.tryParse(s[1]) ?? 0 : 0;
+    final due = linkLimitDue(used, (gb * 1024 * 1024 * 1024).round(), already);
+    if (due == null) return;
+    await Store.p.setString('link_alert_${d.id}', '$period:$due');
+    await Native.notify('${d.name}: $due% من الحد', 'استهلك ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا الشهر ده${due >= 100 ? ' — عدّى الحد!' : ''}');
+  }
+
+  /// من الخلفية كل ساعة تقريبًا
+  static Future<String> backgroundPull() async {
+    final l = allDevs();
+    if (l.isEmpty) return 'مفيش أجهزة';
+    var ok = 0;
+    for (final d in l) {
+      try {
+        final r = await pull(d).timeout(const Duration(seconds: 12));
+        ok++;
+        if (r.lost.isNotEmpty) await Native.notify('${d.name}: صلاحية اتقفلت', '${r.lost.join(' و ')} اتقفلت على الجهاز ده — افتح A2R Link عليه وفعّلها تاني');
+        await checkLimit(d, r.snap);
+      } catch (_) {}
+    }
+    return 'سحب $ok من ${l.length}';
+  }
+
+  static Future<String> rearm() async {
+    if (allDevs().isEmpty) {
+      await Native4.cancelAlarm(1010);
+      return 'مفيش أجهزة';
+    }
+    await Native4.setAlarm(1010, DateTime.now().add(const Duration(hours: 1)), {'type': 'link'}, exact: false);
+    return 'كل ساعة';
+  }
+}
+
+// ---------------- الشاشات ----------------
+class LinkUsagePage extends StatefulWidget {
+  const LinkUsagePage({super.key});
+  @override
+  State<LinkUsagePage> createState() => _LinkUsagePageState();
+}
+
+class _LinkUsagePageState extends State<LinkUsagePage> {
+  List<LinkDev> devs = [];
+  final snaps = <String, Map<String, dynamic>?>{};
+  final errs = <String, String>{};
+  final busy = <String>{};
+  bool adding = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load(refresh: true);
+  }
+
+  Future<void> _load({bool refresh = false}) async {
+    devs = LinkUsage.allDevs();
+    for (final d in devs) {
+      snaps[d.id] = await LinkStore.snap(d.id);
+    }
+    if (mounted) setState(() {});
+    if (refresh) await Future.wait([for (final d in devs) _pull(d)]);
+    unawaited(LinkUsage.rearm());
+  }
+
+  Future<void> _pull(LinkDev d) async {
+    if (busy.contains(d.id)) return;
+    setState(() => busy.add(d.id));
+    try {
+      final r = await LinkUsage.pull(d);
+      snaps[d.id] = r.snap;
+      errs.remove(d.id);
+      await LinkUsage.checkLimit(d, r.snap);
+    } catch (e) {
+      errs[d.id] = e is StateError ? e.message : (e is TimeoutException || e is SocketException ? 'الجهاز مش باين على الشبكة (مقفول أو مش على الواي فاي)' : '$e');
+    }
+    if (mounted) setState(() => busy.remove(d.id));
+  }
+
+  Future<void> _add() async {
+    setState(() => adding = true);
+    final found = await LinkClient.discover();
+    if (!mounted) return;
+    setState(() => adding = false);
+    final known = {for (final d in devs) d.id};
+    final ipC = TextEditingController();
+    final pick = await showModalBottomSheet<({String host, String name, String id, int port})>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.of(c).viewInsets.bottom),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('ضيف جهاز', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 4),
+            const Text('افتح A2R Link على الجهاز التاني وخليه على نفس الواي فاي.', style: TextStyle(color: kMuted)),
+            const SizedBox(height: 8),
+            if (found.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('ملقيتش أجهزة — اكتب عنوان الجهاز اللي ظاهر في شاشة A2R Link', style: TextStyle(color: kMuted))),
+            for (final f in found)
+              ListTile(
+                leading: const Icon(Icons.phone_android_rounded, color: kGold),
+                title: Text(f.name),
+                subtitle: Text(f.host + (known.contains(f.id) ? '  •  مربوط قبل كده' : '')),
+                onTap: () => Navigator.pop(c, f),
+              ),
+            Row(children: [
+              Expanded(child: TextField(controller: ipC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'أو اكتب العنوان (مثلاً 192.168.7.20)'))),
+              const SizedBox(width: 8),
+              FilledButton(onPressed: () => Navigator.pop(c, (host: ipC.text.trim(), name: ipC.text.trim(), id: '', port: kLinkHttpPort)), child: const Text('كمّل')),
+            ]),
+          ]),
+        ),
+      ),
+    );
+    ipC.dispose();
+    if (pick == null || pick.host.isEmpty || !mounted) return;
+    final codeC = TextEditingController();
+    final code = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('الربط مع ${pick.name}'),
+        content: TextField(controller: codeC, autofocus: true, keyboardType: TextInputType.number, maxLength: 6, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'الكود اللي في شاشة A2R Link'), onSubmitted: (v) => Navigator.pop(c, v)),
+        actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')), FilledButton(onPressed: () => Navigator.pop(c, codeC.text), child: const Text('اربط'))],
+      ),
+    );
+    codeC.dispose();
+    if (code == null || code.trim().isEmpty || !mounted) return;
+    final cl = LinkClient(pick.host, port: pick.port);
+    try {
+      final r = await cl.pair(code);
+      final d = LinkDev(id: r.id.isEmpty ? pick.host : r.id, host: pick.host, name: r.name, token: r.token, port: pick.port);
+      await LinkStore.upsert(d);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('اتربط ✓ ${r.name}')));
+      await _load();
+      await _pull(d);
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e is StateError ? e.message : 'مقدرتش أوصل للجهاز: $e')));
+    } finally {
+      cl.close();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('استهلاك الأجهزة'), actions: [
+          IconButton(tooltip: 'حدّث الكل', onPressed: () => _load(refresh: true), icon: const Icon(Icons.refresh_rounded)),
+        ]),
+        floatingActionButton: FloatingActionButton.extended(
+          onPressed: adding ? null : _add,
+          icon: adding ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.add_link_rounded),
+          label: Text(adding ? 'بيدوّر…' : 'ضيف جهاز'),
+        ),
+        body: RefreshIndicator(
+          onRefresh: () => _load(refresh: true),
+          child: ListView(padding: const EdgeInsets.fromLTRB(12, 8, 12, 96), children: [
+            if (devs.isEmpty)
+              const Card(
+                  child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('لسه مفيش أجهزة.\n• على كل موبايل/تابلت: نزّل A2R Link، اكتب اسم الجهاز، وفعّل الصلاحيات.\n• هنا: دوس «ضيف جهاز» واكتب الكود اللي ظاهر على الجهاز.\n• الكمبيوتر: اربطه من تبويب الكمبيوتر (A2R-PC 1.4) وهيظهر هنا لوحده.',
+                    style: TextStyle(color: kMuted, height: 1.6)),
+              )),
+            for (final d in devs) _card(d, now),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _card(LinkDev d, DateTime now) {
+    final s = snaps[d.id];
+    final t = linkTotals(s, now);
+    final seen = LinkStore.seen(d.id);
+    final online = errs[d.id] == null && seen > 0 && now.millisecondsSinceEpoch - seen < 5 * 60000;
+    final miss = d.kind == 'pc' ? const <String>[] : linkPermMissing(s?['perm'] as Map?);
+    final gb = LinkStore.limitGb(d.id);
+    final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
+    final lim = gb * 1024 * 1024 * 1024;
+    return Card(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () async {
+          await Navigator.push(context, MaterialPageRoute(builder: (_) => LinkDevicePage(dev: d)));
+          _load();
+        },
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(d.kind == 'pc' ? Icons.computer_rounded : Icons.phone_android_rounded, color: kGold),
+              const SizedBox(width: 8),
+              Expanded(child: Text(d.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+              if (busy.contains(d.id)) const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+              const SizedBox(width: 6),
+              Icon(Icons.circle, size: 10, color: online ? kOk : kMuted),
+              const SizedBox(width: 4),
+              Text(online ? 'متصل' : linkAgo(seen, now), style: const TextStyle(color: kMuted, fontSize: 12)),
+            ]),
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(child: _num('النهارده', t.todayW, t.todayM, d.kind == 'pc')),
+              Expanded(child: _num('الشهر ده', t.monthW, t.monthM, d.kind == 'pc')),
+            ]),
+            if (gb > 0) ...[
+              const SizedBox(height: 8),
+              LinearProgressIndicator(value: (used / lim).clamp(0, 1).toDouble(), color: used >= lim ? kBad : (used >= lim * 0.8 ? Colors.orange : kGold), backgroundColor: kSurface2),
+              const SizedBox(height: 2),
+              Text('الحد: ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا', style: const TextStyle(color: kMuted, fontSize: 12)),
+            ],
+            if (miss.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}', style: const TextStyle(color: kBad, fontSize: 12.5))),
+            if (errs[d.id] != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(errs[d.id]!, style: const TextStyle(color: kBad, fontSize: 12.5))),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _num(String label, int w, int m, bool pc) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(label, style: const TextStyle(color: kMuted, fontSize: 12)),
+        Text(fmtBytes(w + m), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kGold)),
+        Text(pc ? 'كابل/واي فاي ${fmtBytes(w)}${m > 0 ? ' • مودم ${fmtBytes(m)}' : ''}' : 'واي فاي ${fmtBytes(w)} • باقة ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 11.5)),
+      ]);
+}
+
+class LinkDevicePage extends StatefulWidget {
+  final LinkDev dev;
+  const LinkDevicePage({super.key, required this.dev});
+  @override
+  State<LinkDevicePage> createState() => _LinkDevicePageState();
+}
+
+class _LinkDevicePageState extends State<LinkDevicePage> {
+  Map<String, dynamic>? snap;
+  bool busy = false;
+  String? err;
+  int tab = 0; // 0 النت، 1 وقت الشاشة، 2 المواقع، 3 كل الدومينات (كمبيوتر)
+  String? day; // null = الشهر ده
+  final q = TextEditingController();
+  int chartDays = 30;
+
+  LinkDev get d => widget.dev;
+  bool get pc => d.kind == 'pc';
+
+  @override
+  void initState() {
+    super.initState();
+    LinkStore.snap(d.id).then((s) {
+      if (mounted) setState(() => snap = s);
+      _refresh();
+    });
+  }
+
+  @override
+  void dispose() {
+    q.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    setState(() => busy = true);
+    try {
+      final r = await LinkUsage.pull(d);
+      snap = r.snap;
+      err = null;
+    } catch (e) {
+      err = e is StateError ? e.message : 'الجهاز مش باين على الشبكة دلوقتي — دي آخر بيانات اتسحبت';
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  List<String> get _days {
+    final l = [for (final x in (snap?['days'] as List? ?? const [])) '${(x as Map)['d']}']..sort();
+    return l.reversed.toList();
+  }
+
+  String _dayLabel(String k) {
+    final now = DateTime.now();
+    if (k == dayKey(now)) return 'النهارده';
+    if (k == dayKey(now.subtract(const Duration(days: 1)))) return 'امبارح';
+    final p = k.split('-');
+    return '${p[2]}/${p[1]}';
+  }
+
+  Future<void> _limit() async {
+    final c = TextEditingController(text: LinkStore.limitGb(d.id) > 0 ? LinkStore.limitGb(d.id).toString() : '');
+    var mob = LinkStore.countMobileOnly(d.id);
+    final r = await showDialog<double>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, ss) => AlertDialog(
+          title: const Text('الحد الشهري'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: c, autofocus: true, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'كام جيجا في الشهر؟ (فاضي = من غير حد)')),
+            if (!pc)
+              CheckboxListTile(contentPadding: EdgeInsets.zero, value: mob, onChanged: (v) => ss(() => mob = v ?? false), title: const Text('احسب الباقة بس (من غير الواي فاي)')),
+            const Text('هيجيلك إشعار عند 80% و100%.', style: TextStyle(color: kMuted, fontSize: 12.5)),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, double.tryParse(c.text.trim().replaceAll(',', '.')) ?? 0), child: const Text('حفظ')),
+          ],
+        ),
+      ),
+    );
+    c.dispose();
+    if (r == null) return;
+    await LinkStore.setLimitGb(d.id, r);
+    await LinkStore.setCountMobileOnly(d.id, mob);
+    await Store.p.remove('link_alert_${d.id}');
+    if (r > 0) await Native.askNotifyPermission();
+    if (snap != null) await LinkUsage.checkLimit(d, snap!);
+    await LinkUsage.rearm();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _menu(String v) async {
+    if (v == 'limit') return _limit();
+    if (v == 'rename') {
+      final c = TextEditingController(text: d.name);
+      final n = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(title: const Text('اسم الجهاز'), content: TextField(controller: c, autofocus: true), actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+                FilledButton(onPressed: () => Navigator.pop(ctx, c.text.trim()), child: const Text('حفظ')),
+              ]));
+      c.dispose();
+      if (n == null || n.isEmpty) return;
+      d.name = n;
+      if (!pc || LinkStore.devs.any((x) => x.id == d.id)) await LinkStore.upsert(d);
+      if (mounted) setState(() {});
+    }
+    if (v == 'remove') {
+      final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+                content: Text(pc ? 'تمسح بيانات استهلاك الكمبيوتر المحفوظة هنا؟ (الربط بتاع تبويب الكمبيوتر هيفضل)' : 'تمسح ${d.name} من القايمة؟ بياناته المحفوظة هنا هتتمسح، وهتحتاج الكود تاني علشان تربطه.'),
+                actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('امسح'))],
+              ));
+      if (ok != true) return;
+      if (!pc) {
+        try {
+          final c = LinkClient(d.host, port: d.port, token: d.token);
+          await c._json('POST', '/unpair', timeout: const Duration(seconds: 3));
+          c.close();
+        } catch (_) {}
+      }
+      await LinkStore.remove(d.id);
+      await LinkUsage.rearm();
+      if (mounted) Navigator.pop(context);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    final t = linkTotals(snap, now);
+    final perm = snap?['perm'] as Map?;
+    final miss = pc ? const <String>[] : linkPermMissing(perm);
+    final month = dayKey(now).substring(0, 7);
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        appBar: AppBar(title: Text(d.name), actions: [
+          IconButton(onPressed: busy ? null : _refresh, icon: busy ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.refresh_rounded)),
+          PopupMenuButton<String>(onSelected: _menu, itemBuilder: (_) => [
+                const PopupMenuItem(value: 'limit', child: Text('الحد الشهري + تنبيه')),
+                const PopupMenuItem(value: 'rename', child: Text('غيّر الاسم')),
+                PopupMenuItem(value: 'remove', child: Text(pc ? 'امسح البيانات المحفوظة' : 'امسح الجهاز')),
+              ]),
+        ]),
+        body: ListView(padding: const EdgeInsets.fromLTRB(12, 8, 12, 40), children: [
+          if (err != null) Card(color: kSurface2, child: Padding(padding: const EdgeInsets.all(10), child: Text(err!, style: const TextStyle(color: kBad)))),
+          if (miss.isNotEmpty)
+            Card(
+                color: const Color(0x33FF6B6B),
+                child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}\nافتح A2R Link على الجهاز ده وفعّلها تاني — من غيرها ${perm?['usage'] == false ? 'تفاصيل التطبيقات ووقت الشاشة' : 'المواقع'} مش هتتسجل.',
+                        style: const TextStyle(height: 1.5)))),
+          if (snap == null && !busy) const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('لسه مفيش بيانات', style: TextStyle(color: kMuted)))),
+          if (snap != null) ...[
+            Card(
+                child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  Expanded(child: _big('النهارده', t.todayW, t.todayM)),
+                  Expanded(child: _big('الشهر ده', t.monthW, t.monthM)),
+                ]),
+                const SizedBox(height: 10),
+                Row(children: [
+                  const Text('كل يوم', style: TextStyle(color: kMuted)),
+                  const Spacer(),
+                  _legend(kGold, pc ? 'كابل/واي فاي' : 'واي فاي'),
+                  const SizedBox(width: 10),
+                  _legend(const Color(0xFF5AA9FF), pc ? 'مودم' : 'باقة'),
+                  const SizedBox(width: 6),
+                  DropdownButton<int>(
+                      value: chartDays,
+                      underline: const SizedBox(),
+                      items: const [DropdownMenuItem(value: 7, child: Text('7 أيام')), DropdownMenuItem(value: 30, child: Text('30 يوم')), DropdownMenuItem(value: 60, child: Text('60 يوم'))],
+                      onChanged: (v) => setState(() => chartDays = v ?? 30)),
+                ]),
+                LinkBarChart(data: linkDaily(snap, now, chartDays), selected: day, onTap: (k) => setState(() => day = day == k ? null : k)),
+                const SizedBox(height: 4),
+                Text('${perm?['mobileApps'] == false && !pc ? 'الباقة لكل تطبيق مش متاحة على الجهاز ده (بيظهر إجمالي الباقة بس). ' : ''}دوس على أي يوم في الرسم علشان تشوف تفاصيله.',
+                    style: const TextStyle(color: kMuted, fontSize: 11.5)),
+              ]),
+            )),
+            const SizedBox(height: 6),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(children: [
+                for (final (i, l) in [(0, 'النت'), if (!pc) (1, 'وقت الشاشة'), (2, 'المواقع'), if (pc) (3, 'كل الدومينات (DNS)')])
+                  Padding(padding: const EdgeInsetsDirectional.only(end: 6), child: ChoiceChip(label: Text(l), selected: tab == i, onSelected: (_) => setState(() => tab = i))),
+              ]),
+            ),
+            const SizedBox(height: 6),
+            Row(children: [
+              const Text('اليوم: ', style: TextStyle(color: kMuted)),
+              DropdownButton<String?>(
+                value: day,
+                items: [const DropdownMenuItem<String?>(value: null, child: Text('الشهر ده كله')), for (final k in _days.take(62)) DropdownMenuItem<String?>(value: k, child: Text(_dayLabel(k)))],
+                onChanged: (v) => setState(() => day = v),
+              ),
+            ]),
+            if (tab == 0) ..._apps(month, false),
+            if (tab == 1) ..._apps(month, true),
+            if (tab == 2 || tab == 3) ..._sites(month, tab == 3 ? 'dns' : 'sites'),
+          ],
+        ]),
+      ),
+    );
+  }
+
+  Widget _legend(Color c, String l) => Row(mainAxisSize: MainAxisSize.min, children: [Container(width: 10, height: 10, decoration: BoxDecoration(color: c, borderRadius: BorderRadius.circular(3))), const SizedBox(width: 4), Text(l, style: const TextStyle(fontSize: 11.5, color: kMuted))]);
+
+  Widget _big(String label, int w, int m) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(label, style: const TextStyle(color: kMuted)),
+        Text(fmtBytes(w + m), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: kGold)),
+        Text('${pc ? 'كابل/واي فاي' : 'واي فاي'} ${fmtBytes(w)}', style: const TextStyle(color: kMuted, fontSize: 12)),
+        Text('${pc ? 'مودم' : 'باقة'} ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 12)),
+      ]);
+
+  List<Widget> _apps(String month, bool byTime) {
+    if (pc && !byTime) {
+      // الكمبيوتر: كروت الشبكة بدل التطبيقات
+      final acc = <String, List<int>>{};
+      for (final a in (snap?['adapters'] as List? ?? const [])) {
+        final m = a as Map;
+        final k = '${m['d']}';
+        if (day != null ? k != day : !k.startsWith(month)) continue;
+        final r = acc.putIfAbsent('${m['n']}${m['k'] == 'v' ? ' (افتراضي — مش محسوب)' : ''}', () => [0, 0]);
+        r[0] += (m['rx'] as num?)?.toInt() ?? 0;
+        r[1] += (m['tx'] as num?)?.toInt() ?? 0;
+      }
+      final l = acc.entries.toList()..sort((a, b) => (b.value[0] + b.value[1]).compareTo(a.value[0] + a.value[1]));
+      return [
+        if (l.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('لسه مفيش بيانات لكروت الشبكة', style: TextStyle(color: kMuted))),
+        for (final e in l)
+          Card(child: ListTile(leading: const Icon(Icons.settings_ethernet_rounded, color: kGold), title: Text(e.key), subtitle: Text('نازل ${fmtBytes(e.value[0])} • طالع ${fmtBytes(e.value[1])}'), trailing: Text(fmtBytes(e.value[0] + e.value[1]), style: const TextStyle(fontWeight: FontWeight.bold)))),
+        const Padding(padding: EdgeInsets.all(8), child: Text('الكمبيوتر: الاستهلاك لكل كارت شبكة (مش لكل برنامج).', style: TextStyle(color: kMuted, fontSize: 12))),
+      ];
+    }
+    final l = linkTopApps(snap, day: day, month: day == null ? month : null, byTime: byTime);
+    if (l.isEmpty) {
+      return [
+        Padding(
+            padding: const EdgeInsets.all(16),
+            child: Text((snap?['perm'] as Map?)?['usage'] == false ? 'محتاج «الوصول لبيانات الاستخدام» على الجهاز' : 'مفيش بيانات لليوم ده', style: const TextStyle(color: kMuted))),
+      ];
+    }
+    final top = byTime ? l.first.fg : l.first.w + l.first.m;
+    return [
+      for (final a in l)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text(a.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600))),
+                Text(byTime ? linkDur(a.fg) : fmtBytes(a.w + a.m), style: const TextStyle(fontWeight: FontWeight.bold, color: kGold)),
+              ]),
+              const SizedBox(height: 4),
+              ClipRRect(borderRadius: BorderRadius.circular(4), child: LinearProgressIndicator(value: top <= 0 ? 0 : (byTime ? a.fg : a.w + a.m) / top, minHeight: 5, color: kGold, backgroundColor: kSurface2)),
+              const SizedBox(height: 2),
+              Text(byTime ? (a.w + a.m > 0 ? 'استهلك ${fmtBytes(a.w + a.m)}' : '') : 'واي فاي ${fmtBytes(a.w)} • باقة ${fmtBytes(a.m)}${a.fg > 0 ? ' • ${linkDur(a.fg)} شاشة' : ''}',
+                  style: const TextStyle(color: kMuted, fontSize: 11.5)),
+            ]),
+          ),
+        ),
+    ];
+  }
+
+  List<Widget> _sites(String month, String key) {
+    var l = linkSitesFilter(snap, query: q.text, day: day, key: key);
+    if (day == null) l = l.where((m) => (m['d'] != null ? '${m['d']}' : dayKey(DateTime.fromMillisecondsSinceEpoch((m['t'] as num?)?.toInt() ?? 0))).startsWith(month)).toList();
+    final top = linkTopSites(l, limit: 8);
+    final shown = l.take(400).toList();
+    return [
+      TextField(controller: q, onChanged: (_) => setState(() {}), decoration: const InputDecoration(prefixIcon: Icon(Icons.search_rounded), hintText: 'دوّر على موقع…', isDense: true)),
+      const SizedBox(height: 6),
+      if (key == 'sites' && !pc && (snap?['perm'] as Map?)?['access'] == false) const Padding(padding: EdgeInsets.all(8), child: Text('تسهيل الاستخدام مقفول على الجهاز — المواقع مش بتتسجل', style: TextStyle(color: kBad))),
+      if (key == 'sites' && pc && (snap?['perm'] as Map?)?['history'] == false) const Padding(padding: EdgeInsets.all(8), child: Text('ملقيتش كروم ولا إيدج على الكمبيوتر', style: TextStyle(color: kMuted))),
+      if (key == 'dns') const Padding(padding: EdgeInsets.all(6), child: Text('دي كل العناوين اللي الكمبيوتر كلّمها (من أي برنامج، مش المتصفح بس) — فيها حاجات كتير خاصة بالويندوز والبرامج.', style: TextStyle(color: kMuted, fontSize: 12))),
+      if (l.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('مفيش مواقع', style: TextStyle(color: kMuted))),
+      if (top.length > 1 && q.text.isEmpty && key == 'sites')
+        Card(
+            child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('أكتر المواقع', style: TextStyle(color: kMuted)),
+            for (final s in top) Padding(padding: const EdgeInsets.only(top: 3), child: Row(children: [Expanded(child: Text(s.host, textDirection: TextDirection.ltr, textAlign: TextAlign.right)), Text('${s.visits} مرة${s.ms >= 60000 ? ' • ${linkDur(s.ms)}' : ''}', style: const TextStyle(color: kMuted, fontSize: 12))])),
+          ]),
+        )),
+      for (final s in shown)
+        Card(
+          child: ExpansionTile(
+            tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+            title: Text('${s['h']}', textDirection: TextDirection.ltr, textAlign: TextAlign.right, style: const TextStyle(fontWeight: FontWeight.w600)),
+            subtitle: Text(
+                key == 'dns'
+                    ? '${_dayLabel('${s['d']}')}  •  أول مرة ${linkHm((s['t'] as num).toInt())} • آخر مرة ${linkHm(((s['e'] ?? s['t']) as num).toInt())} • ${s['n'] ?? 1} مرة'
+                    : '${_dayLabel(dayKey(DateTime.fromMillisecondsSinceEpoch((s['t'] as num).toInt())))}  ${linkHm((s['t'] as num).toInt())}${(s['e'] ?? s['t']) != s['t'] ? '–${linkHm((s['e'] as num).toInt())}' : ''}  •  ${s['b'] ?? ''}${(s['ti'] ?? '').toString().isNotEmpty ? '\n${s['ti']}' : ''}',
+                style: const TextStyle(color: kMuted, fontSize: 12)),
+            children: [
+              for (final u in (s['us'] as List? ?? const []))
+                ListTile(
+                  dense: true,
+                  title: Text('$u', textDirection: TextDirection.ltr, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                  trailing: IconButton(
+                      icon: const Icon(Icons.copy_rounded, size: 18),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: '$u'));
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('اتنسخ')));
+                      }),
+                ),
+              if ((s['us'] as List? ?? const []).isEmpty) const Padding(padding: EdgeInsets.all(8), child: Text('الرابط الكامل مكانش باين (المتصفح كان بيعرض اسم الموقع بس)', style: TextStyle(color: kMuted, fontSize: 12))),
+            ],
+          ),
+        ),
+      if (l.length > shown.length) Padding(padding: const EdgeInsets.all(8), child: Text('ظاهر ${shown.length} من ${l.length} — استخدم البحث أو اختار يوم', style: const TextStyle(color: kMuted, fontSize: 12))),
+    ];
+  }
+}
+
+/// رسم أعمدة (واي فاي + باقة فوق بعض) مرسوم في الكود
+class LinkBarChart extends StatelessWidget {
+  final List<({String day, int w, int m})> data;
+  final String? selected;
+  final void Function(String day)? onTap;
+  final double height;
+  const LinkBarChart({super.key, required this.data, this.selected, this.onTap, this.height = 150});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (c, box) {
+      final w = box.maxWidth;
+      return GestureDetector(
+        onTapUp: (e) {
+          if (data.isEmpty || onTap == null) return;
+          // الرسم من الشمال لليمين (الأقدم شمال) حتى في RTL
+          final i = (e.localPosition.dx / w * data.length).floor().clamp(0, data.length - 1);
+          onTap!(data[i].day);
+        },
+        child: SizedBox(width: w, height: height, child: CustomPaint(painter: _LinkBarPainter(data, selected))),
+      );
+    });
+  }
+}
+
+class _LinkBarPainter extends CustomPainter {
+  final List<({String day, int w, int m})> data;
+  final String? selected;
+  _LinkBarPainter(this.data, this.selected);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (data.isEmpty) return;
+    const bottom = 16.0, top = 14.0;
+    final h = size.height - bottom - top;
+    final mx = data.fold<int>(0, (a, b) => max(a, b.w + b.m));
+    final slot = size.width / data.length;
+    final bw = max(2.0, slot * 0.7);
+    final gold = Paint()..color = kGold;
+    final blue = Paint()..color = const Color(0xFF5AA9FF);
+    final line = Paint()
+      ..color = kLine
+      ..strokeWidth = 1;
+    canvas.drawLine(Offset(0, top + h), Offset(size.width, top + h), line);
+    void label(String t, Offset at, {Color color = kMuted, double fs = 9.5}) {
+      final tp = TextPainter(text: TextSpan(text: t, style: TextStyle(color: color, fontSize: fs)), textDirection: TextDirection.ltr)..layout();
+      tp.paint(canvas, Offset((at.dx - tp.width / 2).clamp(0, max(0, size.width - tp.width)).toDouble(), at.dy));
+    }
+
+    if (mx <= 0) {
+      label('مفيش استهلاك', Offset(size.width / 2, top + h / 2 - 6), fs: 12);
+      return;
+    }
+    label('أعلى يوم ${fmtBytes(mx)}', Offset(size.width / 2, 0));
+    for (var i = 0; i < data.length; i++) {
+      final d = data[i];
+      final x = slot * i + (slot - bw) / 2;
+      final hw = h * d.w / mx, hm = h * d.m / mx;
+      final sel = d.day == selected;
+      if (sel) canvas.drawRect(Rect.fromLTWH(slot * i, top, slot, h), Paint()..color = const Color(0x22E6B24A));
+      if (hw > 0) canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(x, top + h - hw, bw, hw), const Radius.circular(2)), gold);
+      if (hm > 0) canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(x, top + h - hw - hm, bw, hm), const Radius.circular(2)), blue);
+      final every = data.length <= 7 ? 1 : (data.length <= 31 ? 5 : 10);
+      if (i % every == 0 || i == data.length - 1) label(d.day.substring(8), Offset(slot * i + slot / 2, top + h + 2), color: sel ? kGold : kMuted);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _LinkBarPainter o) => o.data != data || o.selected != selected;
 }

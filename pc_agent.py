@@ -6,6 +6,7 @@
 - أي أمر لازم يكون معاه التوكن اللي اتاخد بالكود. 5 أكواد غلط = قفل دقيقة.
 - بيقبل بس أجهزة من الشبكة الداخلية (192.168.x / 10.x / 172.16-31.x).
 - الملفات اللي جاية من الموبايل بتتحفظ في Downloads\\A2R.
+- v1.4: استهلاك النت لكل كارت شبكة في اليوم + المواقع (كاش DNS + تاريخ كروم/إيدج) لشاشة «استهلاك الأجهزة».
 
 مكتبات: stdlib + mss + Pillow (الاتنين بيتجمعوا جوه الـ exe).
 """
@@ -24,7 +25,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote
 
-VERSION = "1.3"
+VERSION = "1.4"
 HTTP_PORT = 47800
 UDP_PORT = 47801
 IS_WIN = sys.platform == "win32"
@@ -995,6 +996,10 @@ class Handler(BaseHTTPRequestHandler):
                                         "mons": GRAB.monitors(), "admin": SELF_ADMIN})
             if u.path == "/sysinfo":
                 return self._json(200, sysinfo())
+            if u.path == "/usage":
+                days = int(q["days"]) if q.get("days", "").isdigit() else 31
+                since = int(q["since"]) if q.get("since", "").isdigit() else 0
+                return self._json(200, Usage.report(max(1, min(days, USAGE_KEEP_DAYS)), since))
             if u.path == "/clip":
                 return self._json(200, {"text": clip_get()})
             if u.path == "/procs":
@@ -1201,6 +1206,323 @@ def local_ips():
     return sorted(ip for ip in ips if not ip.startswith("127."))
 
 
+# ---------------------------------------------------------------- استهلاك النت + المواقع (v1.4 — لشاشة «استهلاك الأجهزة» في A2R Home)
+# - كل 3 دقايق: عدّادات كروت الشبكة (Get-NetAdapterStatistics) + كاش الـ DNS (Get-DnsClientCache) في أمر PowerShell واحد مستخبي.
+# - تاريخ كروم وإيدج بيتقري وقت الطلب بس (من نسخة من ملف History، علشان الملف بيبقى مقفول والمتصفح مفتوح).
+# - كل حاجة بتتحفظ على الكمبيوتر ده بس (APPDATA\A2R-PC\usage.json) وبتتبعت لـ A2R Home على الشبكة الداخلية بالتوكن.
+
+USAGE_KEEP_DAYS = 62
+USAGE_EVERY_S = 180
+_VIRTUAL = re.compile(r"hyper-v|virtual|vmware|vbox|virtualbox|loopback|tap-|tap |wintun|wireguard|vethernet|pseudo|wan miniport|bluetooth|teredo|isatap|npcap|kernel debug", re.I)
+_DNS_SKIP = re.compile(r"(\.in-addr\.arpa|\.ip6\.arpa|\.local|\.lan|\.home|\.localdomain|^localhost|^wpad|^isatap)\.?$", re.I)
+_HOST_OK = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
+
+PS_USAGE = (
+    "$ErrorActionPreference='SilentlyContinue';"
+    "$a=@(Get-NetAdapter | ForEach-Object { $s = $_ | Get-NetAdapterStatistics;"
+    " [pscustomobject]@{n=$_.Name; d=$_.InterfaceDescription; m=[string]$_.PhysicalMediaType; up=[string]$_.Status;"
+    " rx=[int64]$s.ReceivedBytes; tx=[int64]$s.SentBytes} });"
+    "$d=@(Get-DnsClientCache | Select-Object -ExpandProperty Entry -Unique);"
+    "[pscustomobject]@{a=$a; d=$d} | ConvertTo-Json -Compress -Depth 4"
+)
+
+
+def day_key(t=None):
+    return time.strftime("%Y-%m-%d", time.localtime(time.time() if t is None else t))
+
+
+def adapter_kind(desc, media):
+    """w = واي فاي، e = كابل، m = موبايل/مودم، v = افتراضي (مش بيتحسب)"""
+    s = "%s %s" % (desc or "", media or "")
+    if _VIRTUAL.search(s):
+        return "v"
+    if re.search(r"802\.11|wi-?fi|wireless lan|\bwlan\b", s, re.I):
+        return "w"
+    if re.search(r"wireless wan|mobile broadband|\bwwan\b|\blte\b|\b[45]g\b|broadband modem|\brndis\b|remote ndis", s, re.I):
+        return "m"
+    return "e"
+
+
+def parse_ps_usage(text):
+    """رد PowerShell → (كروت [(name, desc, kind, rx, tx)], [دومينات])"""
+    try:
+        o = json.loads((text or "").strip() or "{}")
+    except ValueError:
+        return [], []
+    if not isinstance(o, dict):
+        return [], []
+    a = o.get("a") or []
+    if isinstance(a, dict):  # PowerShell بيرجع عنصر واحد من غير []
+        a = [a]
+    out = []
+    for x in a:
+        if not isinstance(x, dict) or not x.get("n"):
+            continue
+        try:
+            rx, tx = int(x.get("rx") or 0), int(x.get("tx") or 0)
+        except (TypeError, ValueError):
+            continue
+        out.append((str(x["n"]), str(x.get("d") or ""), adapter_kind(x.get("d"), x.get("m")), rx, tx))
+    d = o.get("d") or []
+    if isinstance(d, str):
+        d = [d]
+    hosts = []
+    for h in d:
+        h = norm_host(h)
+        if h and h not in hosts:
+            hosts.append(h)
+    return out, hosts
+
+
+def norm_host(h):
+    h = str(h or "").strip().lower().rstrip(".")
+    if h.startswith("www."):
+        h = h[4:]
+    if not h or _DNS_SKIP.search(h + ".") or _DNS_SKIP.search(h) or not _HOST_OK.match(h):
+        return ""
+    return h
+
+
+def counter_delta(last, cur):
+    """العدّاد بيتصفّر لما الكمبيوتر يعمل ريستارت أو الكارت يتفصل → الجديد كله"""
+    if cur < 0 or last is None or last < 0:
+        return 0
+    return cur - last if cur >= last else cur
+
+
+def usage_apply(st, adapters, hosts, now):
+    """يحدّث الحالة المحفوظة بلقطة جديدة. st = {"last": {name: [rx, tx]}, "days": {day: {"ad": {...}, "dns": {...}}}}"""
+    dk = day_key(now)
+    days = st.setdefault("days", {})
+    day = days.setdefault(dk, {})
+    ad = day.setdefault("ad", {})
+    last = st.get("last") or {}
+    first_run = "last" not in st
+    new_last = {}
+    for name, desc, kind, rx, tx in adapters:
+        prev = last.get(name)
+        if not first_run:
+            if prev is None:
+                drx, dtx = 0, 0  # كارت جديد ظهر: نبدأ نعد من دلوقتي
+            else:
+                drx, dtx = counter_delta(prev[0], rx), counter_delta(prev[1], tx)
+            if drx or dtx:
+                e = ad.setdefault(name, {"k": kind, "d": desc[:80], "rx": 0, "tx": 0})
+                e["rx"] += drx
+                e["tx"] += dtx
+                e["k"] = kind
+        new_last[name] = [rx, tx]
+    st["last"] = new_last
+    dns = day.setdefault("dns", {})
+    t = int(now * 1000)
+    for h in hosts:
+        e = dns.get(h)
+        if e is None:
+            if len(dns) < 3000:
+                dns[h] = [t, t, 1]
+        else:
+            e[1] = t
+            e[2] += 1
+    cut = day_key(now - USAGE_KEEP_DAYS * 86400)
+    for k in [k for k in days if k < cut]:
+        del days[k]
+    st["t"] = t
+    return st
+
+
+def chrome_time_ms(v):
+    """وقت كروم = ميكروثانية من 1601 → ميلي ثانية من 1970"""
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, v // 1000 - 11644473600000)
+
+
+def ms_to_chrome(ms):
+    return (int(ms) + 11644473600000) * 1000
+
+
+def url_host(u):
+    try:
+        p = urlparse(u)
+    except ValueError:
+        return ""
+    if p.scheme not in ("http", "https"):
+        return ""
+    return norm_host(p.hostname or "") or (p.hostname or "")
+
+
+def browser_profiles(local_appdata):
+    """كل ملفات History لكروم وإيدج (كل البروفايلات)"""
+    out = []
+    for b, rel in (("Chrome", ("Google", "Chrome", "User Data")), ("Edge", ("Microsoft", "Edge", "User Data")),
+                   ("Brave", ("BraveSoftware", "Brave-Browser", "User Data"))):
+        base = os.path.join(local_appdata, *rel)
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for n in names:
+            if n == "Default" or n.startswith("Profile "):
+                h = os.path.join(base, n, "History")
+                if os.path.isfile(h):
+                    out.append((b, n, h))
+    return out
+
+
+def read_history(path, since_ms, limit=4000, tmp_dir=None):
+    """ينسخ ملف History ويقرا الزيارات من بعد since_ms. بيرجع [(ms, url, title)]"""
+    import shutil
+    import sqlite3
+    import tempfile
+    tmp_dir = tmp_dir or tempfile.gettempdir()
+    cp = os.path.join(tmp_dir, "a2r_hist_%d_%d.db" % (os.getpid(), threading.get_ident()))
+    rows = []
+    try:
+        shutil.copyfile(path, cp)
+        for ext in ("-wal", "-journal"):
+            if os.path.isfile(path + ext):
+                try:
+                    shutil.copyfile(path + ext, cp + ext)
+                except OSError:
+                    pass
+        con = sqlite3.connect("file:%s?mode=ro" % cp.replace("\\", "/"), uri=True, timeout=3)
+        try:
+            cur = con.execute(
+                "SELECT v.visit_time, u.url, u.title FROM visits v JOIN urls u ON u.id = v.url "
+                "WHERE v.visit_time > ? ORDER BY v.visit_time DESC LIMIT ?", (ms_to_chrome(since_ms), int(limit)))
+            for vt, url, title in cur:
+                rows.append((chrome_time_ms(vt), url or "", title or ""))
+        finally:
+            con.close()
+    except Exception:
+        pass
+    finally:
+        for f in (cp, cp + "-wal", cp + "-journal"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    rows.reverse()
+    return rows
+
+
+def history_sites(rows, browser, max_url=500):
+    """زيارات متتالية لنفس الموقع (في خلال 10 دقايق) = زيارة واحدة فيها كل الروابط"""
+    out = []
+    for ms, url, title in rows:
+        h = url_host(url)
+        if not h:
+            continue
+        c = out[-1] if out else None
+        if c and c["h"] == h and 0 <= ms - c["e"] <= 600000:
+            c["e"] = ms
+            if url not in c["us"] and len(c["us"]) < 20:
+                c["us"].append(url[:max_url])
+            if title and not c.get("ti"):
+                c["ti"] = title[:120]
+        else:
+            out.append({"t": ms, "e": ms, "h": h, "b": browser, "us": [url[:max_url]], "ti": title[:120]})
+    return out
+
+
+def usage_report(st, days, sites, now_ms, name):
+    """الرد اللي A2R Home بياخده (نفس شكل A2R Link)"""
+    keys = sorted(st.get("days", {}))[-max(1, days):]
+    darr, adapters, dns = [], [], []
+    for k in keys:
+        d = st["days"][k]
+        w = m = 0
+        for an, e in (d.get("ad") or {}).items():
+            tot = int(e.get("rx", 0)) + int(e.get("tx", 0))
+            if e.get("k") == "v":
+                continue
+            if e.get("k") == "m":
+                m += tot
+            else:
+                w += tot
+            adapters.append({"d": k, "n": an, "k": e.get("k"), "rx": e.get("rx", 0), "tx": e.get("tx", 0)})
+        darr.append({"d": k, "w": w, "m": m, "appsM": False})
+        for h, e in (d.get("dns") or {}).items():
+            dns.append({"d": k, "h": h, "t": e[0], "e": e[1], "n": e[2]})
+    return {"a2r": "pc", "v": VERSION, "id": "pc-" + re.sub(r"[^a-z0-9]", "", name.lower())[:20], "name": name,
+            "model": "Windows", "now": now_ms, "kind": "pc",
+            "perm": {"usage": True, "access": True, "history": bool(sites is not None)},
+            "days": darr, "apps": [], "adapters": adapters, "dns": dns, "sites": sites or []}
+
+
+class Usage:
+    lock = threading.Lock()
+    file = None
+    st = None
+    last_err = ""
+
+    @classmethod
+    def load(cls):
+        cls.file = os.path.join(APP_DIR, "usage.json")
+        try:
+            with open(cls.file, "r", encoding="utf-8") as f:
+                cls.st = json.load(f)
+            if not isinstance(cls.st, dict):
+                cls.st = {}
+        except Exception:
+            cls.st = {}
+
+    @classmethod
+    def save(cls):
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            tmp = cls.file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cls.st, f, ensure_ascii=False)
+            os.replace(tmp, cls.file)
+        except Exception:
+            pass
+
+    @classmethod
+    def sample(cls):
+        if not IS_WIN:
+            return
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS_USAGE],
+                               capture_output=True, timeout=60, creationflags=0x08000000)
+            ads, hosts = parse_ps_usage(decode_console(r.stdout))
+            if not ads and not hosts:
+                cls.last_err = "powershell: no data"
+                return
+            with cls.lock:
+                usage_apply(cls.st, ads, hosts, time.time())
+                cls.save()
+            cls.last_err = ""
+        except Exception as e:
+            cls.last_err = str(e)[:200]
+
+    @classmethod
+    def loop(cls):
+        if cls.st is None:
+            cls.load()
+        while True:
+            cls.sample()
+            time.sleep(USAGE_EVERY_S)
+
+    @classmethod
+    def report(cls, days, since_ms):
+        if cls.st is None:
+            cls.load()
+        sites = []
+        la = os.environ.get("LOCALAPPDATA") or ""
+        ok = False
+        floor = int(time.time() * 1000) - min(days, USAGE_KEEP_DAYS) * 86400000
+        for b, prof, path in browser_profiles(la) if la else []:
+            ok = True
+            sites += history_sites(read_history(path, max(since_ms, floor)), b if prof == "Default" else "%s (%s)" % (b, prof))
+        sites.sort(key=lambda s: s["t"])
+        with cls.lock:
+            st = json.loads(json.dumps(cls.st))
+        return usage_report(st, days, sites[-6000:] if ok else None, int(time.time() * 1000), socket.gethostname())
+
+
 # ---------------------------------------------------------------- الجدار الناري + التشغيل مع ويندوز (v1.3)
 FW_RULE = "A2R PC"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -1315,6 +1637,7 @@ def main():
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     threading.Thread(target=udp_loop, daemon=True).start()
+    threading.Thread(target=Usage.loop, daemon=True, name="a2r-usage").start()
 
     root = tk.Tk()
     root.title("A2R PC")
