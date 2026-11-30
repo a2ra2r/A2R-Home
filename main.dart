@@ -887,6 +887,13 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
           final m = await Schedule.syncRouter(router: router);
           if (m.startsWith('تم')) blockedMacs = (await router!.blockList()).macs;
         }
+        // v1.1: قطع/رجوع النت بتاع «استهلاك الأجهزة» اللي مستني (لو الخلفية مقدرتش تدخل الراوتر)
+        if (LinkCut.anyPending) {
+          final m = await LinkCut.runPending(router: router);
+          AppLog.add('CUT', 'network page: $m');
+          await LinkCut.rearm();
+          blockedMacs = (await router!.blockList()).macs;
+        }
       }
     } catch (e) {
       AppLog.add('ROUTER', 'v4 refresh $e');
@@ -10895,10 +10902,15 @@ class Bg {
         await Quota.rearm();
         await NetWatch.rearm();
         await LinkUsage.rearm();
+        await LinkCut.rearm();
         return 'rearm';
       case 'link':
         final r = await LinkUsage.backgroundPull();
         await LinkUsage.rearm();
+        return r;
+      case 'linkcut':
+        final r = await LinkCut.runPending(background: true);
+        if (!LinkCut.anyPending) await LinkCut.rearm();
         return r;
       case 'watch':
         final r = await NetWatch.backgroundCheck();
@@ -20925,6 +20937,7 @@ class LinkStore {
     } catch (_) {}
     await Store.p.remove('link_lim_$id');
     await Store.p.remove('link_seen_$id');
+    await LinkCut.forget(id);
   }
 
   /// الحد الشهري بالجيجا (0 = من غير حد)
@@ -21025,6 +21038,22 @@ class LinkClient {
         }
         await Future.delayed(wait ~/ 3);
       }
+      // v1.1: A2R Link على نفس الموبايل — الـ broadcast ممكن ميرجعش للموبايل نفسه، فنسأله مباشرة على عنوانه
+      try {
+        final me = (await readPhoneNet()).ip ?? '';
+        if (me.isNotEmpty && !out.containsKey(me)) {
+          final hc = HttpClient()..connectionTimeout = const Duration(seconds: 1);
+          try {
+            final rq = await hc.getUrl(Uri(scheme: 'http', host: me, port: kLinkHttpPort, path: '/hello')).timeout(const Duration(seconds: 2));
+            final rs = await rq.close().timeout(const Duration(seconds: 2));
+            final p = parseLinkReply(me, await utf8.decoder.bind(rs).join().timeout(const Duration(seconds: 2)));
+            if (p != null) out[me] = p;
+          } catch (_) {
+          } finally {
+            hc.close(force: true);
+          }
+        }
+      } catch (_) {}
     } catch (e) {
       AppLog.add('LINK', 'discover $e');
     } finally {
@@ -21123,8 +21152,14 @@ class LinkUsage {
         ok++;
         if (r.lost.isNotEmpty) await Native.notify('${d.name}: صلاحية اتقفلت', '${r.lost.join(' و ')} اتقفلت على الجهاز ده — افتح A2R Link عليه وفعّلها تاني');
         await checkLimit(d, r.snap);
-      } catch (_) {}
+        await LinkCut.evaluate(d, r.snap, online: true); // v1.1
+      } catch (_) {
+        try {
+          await LinkCut.evaluate(d, await LinkStore.snap(d.id)); // v1.1: أول الشهر بيرجع حتى لو الجهاز مقفول
+        } catch (_) {}
+      }
     }
+    await LinkCut.rearm(); // v1.1: القطع/الرجوع بيتعمل في مهمة لوحدها بعد دقيقة
     return 'سحب $ok من ${l.length}';
   }
 
@@ -21135,6 +21170,601 @@ class LinkUsage {
     }
     await Native4.setAlarm(1010, DateTime.now().add(const Duration(hours: 1)), {'type': 'link'}, exact: false);
     return 'كل ساعة';
+  }
+}
+
+// ---------------- v1.1: قطع النت لما الحد الشهري يخلص ----------------
+// القطع على واي فاي البيت بس، بنفس كود الحظر اللي في التطبيق (قايمة الأكسس TOTOLINK أو القايمة السودا بتاعة الـ ZTE).
+// بنعرف الجهاز من عنوانه (IP) اللي A2R Link بيرد منه → MAC من قايمة الأكسس/الراوتر في نفس اللحظة.
+// الحظر اللي القطع عمله بيتسجل لوحده (link_cut_<id>) — الحظر اليدوي عمره ما بيتفك من هنا.
+
+/// القرار (pure — عليه اختبارات). rec = الحظر اللي اتعمل (لو فيه)، hold = الشهر اللي رجّعت فيه النت بإيدك
+String linkCutDecide({required bool enabled, required int limitBytes, required int used, required String period, Map? rec, String hold = '', bool online = false, int nowMs = 0}) {
+  final over = enabled && limitBytes > 0 && used >= limitBytes;
+  if (rec != null) {
+    if ('${rec['p']}' != period) return 'restore'; // شهر جديد
+    // حظر اتبعت ومتأكدناش منه (التطبيق اتقفل في النص)؟ نراجعه الأول
+    if ((rec['b'] as List? ?? const []).any((b) => b is Map && b['pend'] == true)) return over ? 'extend' : 'restore';
+    if (!over) return 'restore'; // الحد اتشال/زاد أو القطع اتقفل
+    // الجهاز اتسحب منه دلوقتي = لسه على شبكة البيت (لف من طريق تاني) → نحظره من الطريق ده كمان
+    final at = (rec['at'] as num?)?.toInt() ?? 0;
+    if (online && nowMs - at > 3 * 60000) return 'extend';
+    return 'none';
+  }
+  if (over && hold != period) return 'cut';
+  return 'none';
+}
+
+/// الحظر اللي احنا عملناه بس (اللي كان محظور قبلنا بإيدك ميتفكّش أبدًا) — pure
+List<Map> linkCutOwned(Map? rec) => [
+      for (final x in (rec?['b'] as List? ?? const []))
+        if (x is Map && x['o'] == true) Map.from(x)
+    ];
+
+/// الجهاز ده على الراوتر فين؟ (pure — عليه اختبارات)
+/// refuse: me = الموبايل ده نفسه، infra = الراوتر/الأكسس/الريسيفر، wired = كابل، notfound = مش لاقيه
+({String? refuse, String via, String mac}) linkCutTarget({
+  required String ip,
+  String savedMac = '',
+  List<({String mac, String ip, bool wifi})> zte = const [],
+  List<({String mac, String ip})> toto = const [],
+  String myIp = '',
+  Set<String> myMacs = const {},
+  String gwIp = '',
+  String apIp = '',
+  String receiverIp = '',
+  Set<String> apSelfMacs = const {},
+  Set<String> shared = const {},
+  Set<String> skip = const {}, // (via|mac) اتحظر قبل كده
+}) {
+  final mine = myMacs.map(normMac).toSet();
+  final apSelf = apSelfMacs.map(normMac).toSet();
+  final sh = shared.map(normMac).toSet();
+  if (ip.isNotEmpty && ip == myIp) return (refuse: 'me', via: '', mac: '');
+  if (ip.isNotEmpty && (ip == gwIp || ip == apIp || ip == receiverIp)) return (refuse: 'infra', via: '', mac: '');
+  ({String? refuse, String via, String mac})? check(String via, String m0, {bool wifi = true}) {
+    final m = normMac(m0);
+    if (m.length != 17) return null;
+    if (mine.contains(m)) return (refuse: 'me', via: '', mac: '');
+    if (apSelf.contains(m)) return null;
+    if (via == 'zte' && sh.contains(m)) return null; // ده MAC الأكسس اللي الراوتر شايف بيه اللي وراه
+    if (skip.contains('$via|$m')) return null;
+    if (via == 'zte' && !wifi) return (refuse: 'wired', via: '', mac: '');
+    return (refuse: null, via: via, mac: m);
+  }
+
+  if (ip.isNotEmpty) {
+    for (final c in toto) {
+      if (c.ip == ip) {
+        final r = check('toto', c.mac);
+        if (r != null) return r;
+      }
+    }
+    for (final s in zte) {
+      if (s.ip == ip) {
+        final r = check('zte', s.mac, wifi: s.wifi);
+        if (r != null) return r;
+      }
+    }
+  }
+  final sm = savedMac.isEmpty ? '' : normMac(savedMac);
+  if (sm.length == 17) {
+    if (toto.any((c) => normMac(c.mac) == sm)) {
+      final r = check('toto', sm);
+      if (r != null) return r;
+    }
+    for (final s in zte) {
+      if (normMac(s.mac) == sm) {
+        final r = check('zte', sm, wifi: s.wifi);
+        if (r != null) return r;
+      }
+    }
+  }
+  return (refuse: 'notfound', via: '', mac: '');
+}
+
+/// الأكسس من غير شاشة: دخول بالباسورد المحفوظ (محاولة واحدة)، قراية صفحات الأجهزة + التحكم بالـ MAC، وحظر/رجوع
+/// بنفس دوال صفحة الأكسس بالظبط (planTotoBlock + totoAclPreflight + submit(only: 'acl') + قراية تانية للتأكد).
+class TotoHeadless {
+  final TotoDevice dev;
+  TotoHeadless._(this.dev);
+  List<TotoClient> clients = [];
+  TotoAcl? acl;
+
+  static Future<({TotoHeadless? t, String? err})> open() async {
+    final ip = TotoStore.ip;
+    if (!isIpv4(ip)) return (t: null, err: null); // مفيش أكسس متسجل
+    final pw = await TotoStore.pass();
+    if (pw == null) return (t: null, err: 'باسورد الأكسس مش محفوظ — ادخل صفحة الأكسس مرة');
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - TotoStore.lastFail < 30 * 60000) return (t: null, err: 'آخر دخول للأكسس فشل — هجرب تاني بعد شوية');
+    final d = TotoDevice(ip);
+    try {
+      final err = await d.login(TotoStore.user, pw).timeout(const Duration(seconds: 15));
+      if (err != null) {
+        TotoStore.lastFail = now;
+        d.close();
+        AppLog.add('CUT', 'toto login ✗ $err');
+        return (t: null, err: 'دخول الأكسس فشل: $err');
+      }
+      final t = TotoHeadless._(d);
+      await t.read();
+      return (t: t, err: null);
+    } catch (e) {
+      d.close();
+      return (t: null, err: 'الأكسس مردّش: $e');
+    }
+  }
+
+  /// قراية: صفحة التحكم بالـ MAC (لو معروفة) + صفحات جدول الأجهزة. لو ملقيناش الفورم → قراية كاملة زي صفحة الأكسس.
+  Future<void> read() async {
+    dev.pages.removeWhere((k, v) => k != '/home.htm');
+    final aclPage = Store.p.getString('toto_acl_page') ?? '';
+    final want = <String>{'/home.htm', if (aclPage.isNotEmpty) aclPage, ...TotoStore.clientPages, '/wlstatbl.htm'};
+    for (final p in want) {
+      if (!totoPageSafe(p)) continue;
+      try {
+        final r = await dev.get(p);
+        if (r.status == 200 && detectLogin(r.status, null, r.body, p).kind == 'none') dev.pages[p] = r.body;
+      } catch (e) {
+        AppLog.add('CUT', 'toto GET $p ✗ $e');
+      }
+    }
+    acl = totoAclFrom(dev.forms, dev.pages);
+    if (acl == null) {
+      await dev.crawl();
+      acl = totoAclFrom(dev.forms, dev.pages);
+    }
+    if (acl != null) await Store.p.setString('toto_acl_page', acl!.page);
+    final cl = <String, TotoClient>{};
+    for (final e in dev.pages.entries) {
+      final l = e.key.toLowerCase();
+      if (l.contains('ac') && l.contains('ctrl') || l.contains('filter') || (acl != null && e.key == acl!.page)) continue;
+      if (RegExp(r'sta|client|dhcp|tbl', caseSensitive: false).hasMatch(l)) {
+        for (final c in clientsFromRows(tableRows(e.value), e.key)) {
+          final ex = cl[c.mac];
+          if (ex == null) {
+            cl[c.mac] = c;
+          } else if (ex.ip.isEmpty) {
+            ex.ip = c.ip;
+          }
+        }
+      }
+    }
+    clients = cl.values.where((c) => !TotoStore.selfMacs.contains(c.mac)).toList();
+    if (clients.isNotEmpty) TotoStore.macs = {for (final c in clients) c.mac};
+    TotoStore.lastRead = DateTime.now().millisecondsSinceEpoch;
+    TotoStore.lastFail = 0;
+  }
+
+  /// محظور دلوقتي على الأكسس؟ (null = مش معروف)
+  bool? blocked(String mac) {
+    final a = acl;
+    if (a == null) return null;
+    switch (a.mode) {
+      case 'allow':
+        return !a.has(mac);
+      case 'deny':
+        return a.has(mac);
+      case 'off':
+        return false;
+    }
+    return null;
+  }
+
+  /// نفس خطوات _aclEdit في صفحة الأكسس — من غير سؤال (القطع التلقائي إنت اللي شغّلته من «الحد الشهري»)
+  Future<({bool ok, String msg})> apply(String mac, String name, bool block, {Set<String> myMacs = const {}}) async {
+    final a = acl;
+    if (a == null || a.addForm == null) return (ok: false, msg: 'ملقتش فورم التحكم بالـ MAC على الأكسس');
+    if (block && a.mode == 'off') {
+      // زي الراوتر: مش هنشغّل التحكم بالـ MAC لوحدنا من الخلفية
+      return (ok: false, msg: 'التحكم بالـ MAC على الأكسس مقفول — مش هشغّله لوحدي. احظر أي جهاز مرة من صفحة الأكسس');
+    }
+    final plan = planTotoBlock(a, mac, block, myMacs: myMacs);
+    AppLog.add('CUT', 'toto mode=${a.mode} ${block ? 'block' : 'unblock'} $mac → ${plan.refuse ?? plan.op}');
+    if (plan.refuse != null) return (ok: false, msg: plan.refuse!);
+    HtmlForm form;
+    Map<String, String> ch;
+    String? btn;
+    if (plan.op == 'remove') {
+      final r = findMacDelete(dev.forms, mac);
+      if (r == null) return (ok: false, msg: 'ملقتش زرار «Delete Selected» جنب الجهاز في الأكسس');
+      form = r.form;
+      ch = {r.checkbox: 'ON'};
+      btn = r.delBtn;
+    } else {
+      final r = findMacAddForm(dev.forms)!;
+      form = r.form;
+      ch = <String, String>{r.mac.name: macForField(mac, r.mac)};
+      if (r.comment != null) {
+        final cm = name.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
+        ch[r.comment!.name] = cm.isEmpty ? 'A2R' : (cm.length > 16 ? cm.substring(0, 16) : cm);
+      }
+      if (r.mode != null) ch[r.mode!.name] = a.modeValue; // نفس الوضع الحالي بالظبط
+      btn = r.addBtn;
+    }
+    final why = totoAclPreflight(form, dev.pages[form.page] ?? '', ch.keys.toSet());
+    if (why != null) return (ok: false, msg: 'مش هقدر أعملها بأمان: $why');
+    final body = formPayload(form, ch, submit: btn);
+    AppLog.add('CUT', 'toto POST ${form.action} ${totoMask(body.entries.map((e) => '${e.key}=${e.value}').join('&'))}');
+    final code = await dev.submit(form, body, only: 'acl');
+    if (code >= 400) return (ok: false, msg: 'الأكسس رد HTTP $code');
+    await Future.delayed(const Duration(seconds: 2));
+    await read();
+    final after = acl;
+    final listed = after?.has(mac) ?? false;
+    final good = after != null && after.mode == a.mode && listed == (plan.op == 'add');
+    AppLog.add('CUT', 'toto بعد القراية: mode=${after?.mode} listed=$listed → ${good ? 'تمام' : 'مش متأكد'}');
+    return good ? (ok: true, msg: block ? 'اتشال من الأكسس ✓' : 'رجع للأكسس ✓') : (ok: false, msg: 'اتبعت بس لما قريت تاني مش متأكد إنه اتنفذ');
+  }
+
+  void close() => dev.close();
+}
+
+class LinkCut {
+  static bool enabled(String id) => Store.p.getBool('link_cut_on_$id') ?? false;
+  static Future<void> setEnabled(String id, bool v) => Store.p.setBool('link_cut_on_$id', v);
+
+  /// الحظر اللي القطع عمله: {p: الشهر, at: ms, gb, b: [{v: toto|zte, m: MAC, o: true لو احنا اللي حظرناه}]}
+  static Map? rec(String id) {
+    try {
+      final s = Store.p.getString('link_cut_$id');
+      return s == null ? null : jsonDecode(s) as Map;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> _setRec(String id, Map? r) => r == null ? Store.p.remove('link_cut_$id') : Store.p.setString('link_cut_$id', jsonEncode(r));
+  static String need(String id) => Store.p.getString('link_cut_need_$id') ?? '';
+  static Future<void> _setNeed(String id, String v) => v.isEmpty ? Store.p.remove('link_cut_need_$id') : Store.p.setString('link_cut_need_$id', v);
+  static String note(String id) => Store.p.getString('link_cut_note_$id') ?? '';
+  static Future<void> _setNote(String id, String v) => v.isEmpty ? Store.p.remove('link_cut_note_$id') : Store.p.setString('link_cut_note_$id', v);
+  static String hold(String id) => Store.p.getString('link_cut_hold_$id') ?? '';
+  static Future<void> clearHold(String id) => Store.p.remove('link_cut_hold_$id');
+  static String savedMac(String id) => Store.p.getString('link_cut_mac_$id') ?? '';
+  static bool isCut(String id) => rec(id) != null;
+
+  static String _period(DateTime now) => dayKey(now).substring(0, 7);
+
+  static ({int used, int limit}) _usage(LinkDev d, Map<String, dynamic>? snap, DateTime now) {
+    final gb = LinkStore.limitGb(d.id);
+    final t = linkTotals(snap, now);
+    final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
+    return (used: used, limit: (gb * 1024 * 1024 * 1024).round());
+  }
+
+  /// إشعار مرة واحدة لكل سبب في الشهر
+  static Future<void> _notifyOnce(String id, String code, String title, String body) async {
+    final k = '${_period(DateTime.now())}:$code';
+    if (Store.p.getString('link_cut_ntf_$id') == k) return;
+    await Store.p.setString('link_cut_ntf_$id', k);
+    await Native.notify(title, body);
+  }
+
+  /// بعد كل سحبة (أو تغيير الحد): نحسب المطلوب ونسيبه «مستني» — التنفيذ في runPending
+  static Future<String> evaluate(LinkDev d, Map<String, dynamic>? snap, {bool online = false}) async {
+    final now = DateTime.now();
+    final u = _usage(d, snap, now);
+    final r = rec(d.id);
+    final a = linkCutDecide(
+        enabled: enabled(d.id), limitBytes: u.limit, used: u.used, period: _period(now), rec: r, hold: hold(d.id), online: online, nowMs: now.millisecondsSinceEpoch);
+    final cur = need(d.id);
+    if (a == 'none' && r == null && cur.isEmpty && hold(d.id) != _period(now) && note(d.id).isNotEmpty) await _setNote(d.id, ''); // شهر جديد
+    if (a == 'none') {
+      // كان مستني قطع والحد اتشال؟ نلغيه
+      if (cur == 'cut' && r == null) {
+        await _setNeed(d.id, '');
+        await _setNote(d.id, '');
+      }
+      return 'none';
+    }
+    if (a == 'extend' && cur == 'restore') return cur;
+    await _setNeed(d.id, a);
+    return a;
+  }
+
+  static bool get anyPending => LinkUsage.allDevs().any((d) => need(d.id).isNotEmpty);
+
+  /// ينفّذ اللي مستني (قطع/رجوع). background: من غير شاشة (حد زمني ~35 ثانية)
+  static bool _running = false;
+  static Future<String> runPending({ZteRouter? router, bool background = false}) async {
+    if (_running) return 'شغال';
+    _running = true;
+    try {
+      return await _runPending(router: router, background: background);
+    } finally {
+      _running = false;
+    }
+  }
+
+  static Future<String> _runPending({ZteRouter? router, bool background = false}) async {
+    final l = [for (final d in LinkUsage.allDevs()) if (need(d.id).isNotEmpty) d];
+    if (l.isEmpty) return 'مفيش';
+    final sw = Stopwatch()..start();
+    ZteRouter? r = router;
+    var ownRouter = false;
+    TotoHeadless? toto;
+    String? totoErr;
+    var totoTried = false;
+    PhoneNet? net;
+    try {
+      net = await readPhoneNet();
+    } catch (_) {}
+    final out = <String>[];
+    try {
+      for (final d in l) {
+        if (background && sw.elapsed.inSeconds > 12) {
+          out.add('${d.name}: الوقت خلص — المرة الجاية');
+          continue;
+        }
+        if (r == null && !ownRouter) {
+          ownRouter = true;
+          r = await Bg.router();
+        }
+        if (!totoTried && TotoStore.ip.isNotEmpty) {
+          totoTried = true;
+          final o = await TotoHeadless.open().catchError((e) => (t: null, err: '$e'));
+          toto = o.t;
+          totoErr = o.err;
+        }
+        final n = need(d.id);
+        try {
+          out.add(n == 'restore'
+              ? await _restore(d, r, toto, totoErr, background: background)
+              : await _cut(d, r, toto, totoErr, net, extend: n == 'extend', background: background));
+        } catch (e) {
+          AppLog.add('CUT', '${d.name} ✗ $e');
+          out.add('${d.name}: $e');
+        }
+      }
+    } finally {
+      toto?.close();
+      if (ownRouter) r?.close();
+    }
+    if (background && anyPending) await rearm(soon: true);
+    return out.join(' • ');
+  }
+
+  static Future<String> _cut(LinkDev d, ZteRouter? r, TotoHeadless? toto, String? totoErr, PhoneNet? net, {bool extend = false, bool background = false}) async {
+    var ext = extend;
+    final period = _period(DateTime.now());
+    var zte = <RouterStation>[];
+    if (r != null) {
+      try {
+        zte = await r.stations();
+      } catch (e) {
+        AppLog.add('CUT', 'stations ✗ $e');
+      }
+    }
+    var old = rec(d.id);
+    // مراجعة الحظر اللي اتبعت ومتأكدناش منه
+    if (old != null && (old['b'] as List? ?? const []).any((b) => b is Map && b['pend'] == true)) {
+      final keep = <Map>[];
+      for (final x in (old['b'] as List)) {
+        final b = Map.from(x as Map);
+        if (b['pend'] == true) {
+          bool? isB;
+          if (b['v'] == 'toto') {
+            isB = toto?.blocked('${b['m']}');
+          } else if (r != null) {
+            try {
+              isB = (await r.readAcl()).activeBlocked.contains('${b['m']}');
+            } catch (_) {}
+          }
+          if (isB == null) {
+            keep.add(b); // مش عارفين لسه — نسيبه زي ما هو
+            continue;
+          }
+          if (!isB) continue; // متنفذش — نشيله ونحاول تاني
+          b.remove('pend');
+        }
+        keep.add(b);
+      }
+      old = keep.isEmpty ? null : {...old, 'b': keep};
+      await _setRec(d.id, old);
+      if (old == null) ext = false;
+      if (old != null && (old['b'] as List).any((b) => b is Map && b['pend'] == true)) {
+        await _setNote(d.id, 'مستني أتأكد من الحظر اللي اتبعت — هحاول تاني');
+        return '${d.name}: مش قادر أتأكد دلوقتي';
+      }
+    }
+    final skip = <String>{for (final b in (old?['b'] as List? ?? const [])) '${(b as Map)['v']}|${b['m']}'};
+    final myIp = net?.ip ?? '';
+    final mine = <String>{
+      for (final s in zte) if (myIp.isNotEmpty && s.ip == myIp) normMac(s.mac),
+      for (final c in toto?.clients ?? const <TotoClient>[]) if (myIp.isNotEmpty && c.ip == myIp) normMac(c.mac),
+    };
+    final t = linkCutTarget(
+      ip: d.host,
+      savedMac: savedMac(d.id),
+      zte: [for (final s in zte) (mac: s.mac, ip: s.ip, wifi: s.wifi)],
+      toto: [for (final c in toto?.clients ?? const <TotoClient>[]) (mac: c.mac, ip: c.ip)],
+      myIp: myIp,
+      myMacs: mine,
+      gwIp: r?.host ?? net?.gateway ?? '',
+      apIp: TotoStore.ip,
+      receiverIp: Store.receiverIp ?? '',
+      apSelfMacs: TotoStore.selfMacs,
+      shared: sharedMacsOf(zte, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs),
+      skip: skip,
+    );
+    AppLog.add('CUT', '${d.name} ${d.host} → ${t.refuse ?? '${t.via} ${t.mac}'}${ext ? ' (تاني)' : ''}');
+    if (t.refuse == 'me' || t.refuse == 'infra') {
+      await _setNeed(d.id, '');
+      await Store.p.setString('link_cut_hold_${d.id}', period); // مش هنحاول تاني الشهر ده
+      final msg = t.refuse == 'me' ? 'ده الموبايل اللي عليه A2R Home — مش هقطع النت عنه' : 'ده الراوتر أو الأكسس أو الريسيفر — مش هقطع النت عنه';
+      await _setNote(d.id, msg);
+      await _notifyOnce(d.id, t.refuse!, '${d.name}: خلص الحد', msg);
+      return '${d.name}: $msg';
+    }
+    if (t.refuse != null) {
+      if (ext) {
+        await _setNeed(d.id, ''); // مقطوع من طريق واحد على الأقل
+        await _notifyOnce(d.id, 'still', '${d.name}: لسه على الشبكة', 'النت اتقطع عنه بس لسه باين على شبكة البيت — ممكن يكون لسه متوصل. افتح صفحة الشبكة واتأكد.');
+        return '${d.name}: لسه باين بس ملقتش طريق تاني';
+      }
+      final why = t.refuse == 'wired'
+          ? 'الجهاز ده على كابل — القطع بيشتغل على الواي فاي بس'
+          : (r == null && (toto == null))
+              ? 'مقدرتش أدخل الراوتر ولا الأكسس${totoErr != null ? ' ($totoErr)' : ''} — هحاول تاني لما تفتح التطبيق'
+              : 'مقدرتش ألاقي الجهاز على الراوتر — هحاول تاني في السحبة الجاية';
+      await _setNote(d.id, why);
+      if (r == null && toto == null) {
+        await _notifyOnce(d.id, 'login', '${d.name}: خلص الحد', why);
+      } else {
+        await _notifyOnce(d.id, t.refuse!, '${d.name}: خلص الحد', t.refuse == 'wired' ? why : 'مقدرتش ألاقي الجهاز على الراوتر — النت لسه شغال عنده');
+      }
+      if (t.refuse == 'wired') await _setNeed(d.id, '');
+      return '${d.name}: $why';
+    }
+    // حظر
+    bool owned = true;
+    String msg;
+    bool ok;
+    if (t.via == 'toto') {
+      if (toto == null) return '${d.name}: الأكسس مش متاح';
+      final already = toto.blocked(t.mac) == true;
+      if (already) {
+        owned = false;
+        ok = true;
+        msg = 'محظور أصلًا على الأكسس';
+      } else {
+        final res = await _guarded(d, t.via, t.mac, old, () => toto.apply(t.mac, d.name, true, myMacs: mine));
+        ok = res.ok;
+        msg = res.msg;
+      }
+    } else {
+      if (r == null) return '${d.name}: الراوتر مش متاح';
+      final cur = await r.readAcl();
+      if (cur.activeBlocked.contains(t.mac)) {
+        owned = false;
+        ok = true;
+        msg = 'محظور أصلًا على الراوتر';
+      } else {
+        final res = await _guarded(d, t.via, t.mac, old, () => r.blockDevice(t.mac, d.name, true).then((x) => (ok: x.ok, msg: x.needsEnable ? '__enable__' : x.msg))); // مش بنشغّل القايمة السودا لوحدنا
+        ok = res.ok;
+        msg = res.msg == '__enable__' ? 'فلتر الـ MAC على الراوتر مقفول — احظر أي جهاز مرة من صفحة الشبكة ووافق على «القايمة السودا»، وبعدها القطع هيشتغل لوحده' : res.msg;
+      }
+    }
+    AppLog.add('CUT', '${d.name} ${t.via} ${t.mac}: ok=$ok owned=$owned $msg');
+    if (!ok) {
+      await _setNote(d.id, 'القطع متمش: $msg');
+      await _notifyOnce(d.id, 'fail', '${d.name}: خلص الحد', 'القطع متمش: $msg');
+      return '${d.name}: $msg';
+    }
+    await Store.p.setString('link_cut_mac_${d.id}', t.mac);
+    final gb = LinkStore.limitGb(d.id);
+    final b = [...(old?['b'] as List? ?? const []), {'v': t.via, 'm': t.mac, 'o': owned}];
+    await _setRec(d.id, {'p': period, 'at': DateTime.now().millisecondsSinceEpoch, 'gb': gb, 'b': b});
+    await _setNeed(d.id, '');
+    await _setNote(d.id, '');
+    if (!ext) {
+      await Native.notify('اتقطع النت عن ${d.name}', 'خلص ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا — هيرجع لوحده أول الشهر أو لما تدوس «رجّع النت»');
+    }
+    return '${d.name}: اتقطع ✓';
+  }
+
+  /// قبل ما نبعت الحظر بنسجّله «مستني تأكيد» — لو التطبيق اتقفل في النص، المرة الجاية نراجعه بدل ما نفتكره حظر يدوي
+  static Future<({bool ok, String msg})> _guarded(LinkDev d, String via, String mac, Map? old, Future<({bool ok, String msg})> Function() f) async {
+    final period = _period(DateTime.now());
+    final prov = {'v': via, 'm': mac, 'o': true, 'pend': true};
+    await _setRec(d.id, {'p': period, 'at': DateTime.now().millisecondsSinceEpoch, 'gb': LinkStore.limitGb(d.id), 'b': [...(old?['b'] as List? ?? const []), prov]});
+    ({bool ok, String msg}) res;
+    try {
+      res = await f();
+    } catch (e) {
+      res = (ok: false, msg: '$e');
+    }
+    // نرجّع السجل زي ما كان (لو نجح _cut هيكتبه تاني من غير «مستني»)
+    await _setRec(d.id, old);
+    return res;
+  }
+
+  static Future<String> _restore(LinkDev d, ZteRouter? r, TotoHeadless? toto, String? totoErr, {bool background = false, bool manual = false}) async {
+    final old = rec(d.id);
+    if (old == null) {
+      await _setNeed(d.id, '');
+      return '${d.name}: مش مقطوع';
+    }
+    final left = <Map>[];
+    final errs = <String>[];
+    for (final b in linkCutOwned(old)) {
+      final mac = '${b['m']}';
+      if (b['v'] == 'toto') {
+        if (toto == null) {
+          left.add(b);
+          errs.add(totoErr ?? 'الأكسس مش متاح');
+          continue;
+        }
+        if (toto.blocked(mac) == false) continue; // راجع أصلًا
+        final res = await toto.apply(mac, d.name, false);
+        if (!res.ok) {
+          left.add(b);
+          errs.add(res.msg);
+        }
+      } else {
+        if (r == null) {
+          left.add(b);
+          errs.add('مقدرتش أدخل الراوتر');
+          continue;
+        }
+        try {
+          if (!(await r.readAcl()).black.contains(normMac(mac))) continue; // مش في القايمة أصلًا
+        } catch (_) {}
+        final res = await r.blockDevice(mac, d.name, false);
+        if (!res.ok) {
+          left.add(b);
+          errs.add(res.msg);
+        }
+      }
+    }
+    if (left.isNotEmpty) {
+      await _setRec(d.id, {...old, 'b': left});
+      final why = 'النت لسه مقطوع — ${errs.first}';
+      await _setNote(d.id, '$why${manual ? '' : ' (هحاول تاني)'}');
+      await _notifyOnce(d.id, 'rfail', '${d.name}', why);
+      return '${d.name}: $why';
+    }
+    await _setRec(d.id, null);
+    await _setNeed(d.id, '');
+    await _setNote(d.id, '');
+    await Native.notify('رجع النت لـ ${d.name}', manual ? 'رجّعته بإيدك' : 'شهر جديد أو الحد اتغيّر');
+    return '${d.name}: رجع ✓';
+  }
+
+  /// زرار «رجّع النت» — مش هيتقطع تاني الشهر ده إلا لو غيّرت الحد
+  static Future<String> manualRestore(LinkDev d, {ZteRouter? router}) async {
+    await Store.p.setString('link_cut_hold_${d.id}', _period(DateTime.now()));
+    if (!isCut(d.id)) {
+      await _setNeed(d.id, '');
+      return 'مش مقطوع';
+    }
+    await _setNeed(d.id, 'restore');
+    final r = router ?? await Bg.router();
+    final o = await TotoHeadless.open().catchError((e) => (t: null, err: '$e'));
+    try {
+      final res = await _restore(d, r, o.t, o.err, manual: true);
+      if (isCut(d.id)) await _setNeed(d.id, 'restore');
+      return res;
+    } finally {
+      o.t?.close();
+      if (router == null) r?.close();
+    }
+  }
+
+  static Future<void> forget(String id) async {
+    for (final k in ['link_cut_on_', 'link_cut_', 'link_cut_need_', 'link_cut_note_', 'link_cut_hold_', 'link_cut_mac_', 'link_cut_ntf_']) {
+      await Store.p.remove('$k$id');
+    }
+  }
+
+  static Future<void> rearm({bool soon = false}) async {
+    if (!anyPending) {
+      await Native4.cancelAlarm(1011);
+      return;
+    }
+    await Native4.setAlarm(1011, DateTime.now().add(Duration(minutes: soon ? 3 : 1)), {'type': 'linkcut'}, exact: false);
   }
 }
 
@@ -21166,6 +21796,7 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
     if (mounted) setState(() {});
     if (refresh) await Future.wait([for (final d in devs) _pull(d)]);
     unawaited(LinkUsage.rearm());
+    if (refresh) await _runCut();
   }
 
   Future<void> _pull(LinkDev d) async {
@@ -21176,10 +21807,36 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
       snaps[d.id] = r.snap;
       errs.remove(d.id);
       await LinkUsage.checkLimit(d, r.snap);
+      await LinkCut.evaluate(d, r.snap, online: true);
     } catch (e) {
       errs[d.id] = e is StateError ? e.message : (e is TimeoutException || e is SocketException ? 'الجهاز مش باين على الشبكة (مقفول أو مش على الواي فاي)' : '$e');
+      await LinkCut.evaluate(d, snaps[d.id]);
     }
     if (mounted) setState(() => busy.remove(d.id));
+  }
+
+  /// v1.1: القطع/الرجوع اللي مستني (بيدخل الراوتر/الأكسس بالباسورد المحفوظ)
+  bool cutting = false;
+  Future<void> _runCut() async {
+    if (!LinkCut.anyPending || cutting) return;
+    setState(() => cutting = true);
+    try {
+      final m = await LinkCut.runPending();
+      AppLog.add('CUT', 'app: $m');
+    } catch (e) {
+      AppLog.add('CUT', 'app ✗ $e');
+    }
+    await LinkCut.rearm();
+    if (mounted) setState(() => cutting = false);
+  }
+
+  Future<void> _restoreNow(LinkDev d) async {
+    setState(() => cutting = true);
+    final m = await LinkCut.manualRestore(d).catchError((e) => '$e');
+    if (mounted) {
+      setState(() => cutting = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+    }
   }
 
   Future<void> _add() async {
@@ -21317,6 +21974,19 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
               const SizedBox(height: 2),
               Text('الحد: ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا', style: const TextStyle(color: kMuted, fontSize: 12)),
             ],
+            if (LinkCut.isCut(d.id))
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(children: [
+                  const Icon(Icons.wifi_off_rounded, color: kBad, size: 18),
+                  const SizedBox(width: 6),
+                  const Expanded(child: Text('النت مقطوع — خلص الحد', style: TextStyle(color: kBad, fontWeight: FontWeight.bold))),
+                  TextButton.icon(onPressed: cutting ? null : () => _restoreNow(d), icon: const Icon(Icons.wifi_rounded, size: 18), label: const Text('رجّع النت')),
+                ]),
+              ),
+            if (LinkCut.note(d.id).isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(LinkCut.note(d.id), style: const TextStyle(color: Colors.orange, fontSize: 12.5))),
+            if (LinkCut.need(d.id).isNotEmpty && !LinkCut.isCut(d.id) && LinkCut.note(d.id).isEmpty)
+              Padding(padding: const EdgeInsets.only(top: 4), child: Text(cutting ? 'بقطع النت…' : 'خلص الحد — النت هيتقطع', style: const TextStyle(color: Colors.orange, fontSize: 12.5))),
             if (miss.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}', style: const TextStyle(color: kBad, fontSize: 12.5))),
             if (errs[d.id] != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(errs[d.id]!, style: const TextStyle(color: kBad, fontSize: 12.5))),
           ]),
@@ -21372,6 +22042,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
       final r = await LinkUsage.pull(d);
       snap = r.snap;
       err = null;
+      await LinkCut.evaluate(d, r.snap, online: true);
     } catch (e) {
       err = e is StateError ? e.message : 'الجهاز مش باين على الشبكة دلوقتي — دي آخر بيانات اتسحبت';
     }
@@ -21394,6 +22065,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
   Future<void> _limit() async {
     final c = TextEditingController(text: LinkStore.limitGb(d.id) > 0 ? LinkStore.limitGb(d.id).toString() : '');
     var mob = LinkStore.countMobileOnly(d.id);
+    var cut = LinkCut.enabled(d.id);
     final r = await showDialog<double>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -21403,7 +22075,12 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
             TextField(controller: c, autofocus: true, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'كام جيجا في الشهر؟ (فاضي = من غير حد)')),
             if (!pc)
               CheckboxListTile(contentPadding: EdgeInsets.zero, value: mob, onChanged: (v) => ss(() => mob = v ?? false), title: const Text('احسب الباقة بس (من غير الواي فاي)')),
-            const Text('هيجيلك إشعار عند 80% و100%.', style: TextStyle(color: kMuted, fontSize: 12.5)),
+            SwitchListTile(contentPadding: EdgeInsets.zero, value: cut, onChanged: (v) => ss(() => cut = v), title: const Text('اقطع النت لما يخلص الحد')),
+            Text(
+                cut
+                    ? 'هيجيلك إشعار عند 80%، وعند 100% النت هيتقطع عنه من واي فاي البيت (الأكسس أو الراوتر) ويرجع لوحده أول الشهر.\n⚠ باقة الموبايل (بيانات الشريحة) مقدرش أقطعها — القطع على واي فاي البيت بس. (تجريبي)'
+                    : 'هيجيلك إشعار عند 80% و100%.',
+                style: const TextStyle(color: kMuted, fontSize: 12.5, height: 1.5)),
           ]),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
@@ -21416,15 +22093,36 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     if (r == null) return;
     await LinkStore.setLimitGb(d.id, r);
     await LinkStore.setCountMobileOnly(d.id, mob);
+    await LinkCut.setEnabled(d.id, cut && r > 0);
+    await LinkCut.clearHold(d.id); // حد جديد = نبدأ من الأول
     await Store.p.remove('link_alert_${d.id}');
     if (r > 0) await Native.askNotifyPermission();
     if (snap != null) await LinkUsage.checkLimit(d, snap!);
     await LinkUsage.rearm();
+    await LinkCut.evaluate(d, snap);
     if (mounted) setState(() {});
+    if (LinkCut.need(d.id).isNotEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(LinkCut.need(d.id) == 'restore' ? 'برجّع النت…' : 'خلص الحد — بقطع النت…')));
+      final m = await LinkCut.runPending().catchError((e) => '$e');
+      await LinkCut.rearm();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+        setState(() {});
+      }
+    }
   }
 
   Future<void> _menu(String v) async {
     if (v == 'limit') return _limit();
+    if (v == 'restore') {
+      setState(() => busy = true);
+      final m = await LinkCut.manualRestore(d).catchError((e) => '$e');
+      if (mounted) {
+        setState(() => busy = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+      }
+      return;
+    }
     if (v == 'rename') {
       final c = TextEditingController(text: d.name);
       final n = await showDialog<String>(
@@ -21447,6 +22145,14 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                 actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('امسح'))],
               ));
       if (ok != true) return;
+      if (LinkCut.isCut(d.id)) {
+        final m = await LinkCut.manualRestore(d).catchError((e) => '$e');
+        if (LinkCut.isCut(d.id)) {
+          if (!mounted) return;
+          final go = await confirm(context, 'مقدرتش أرجّع النت للجهاز ده ($m).\nلو مسحته دلوقتي هيفضل محظور لحد ما تفكّه بإيدك من صفحة الشبكة أو الأكسس. أمسحه برضه؟');
+          if (!go) return;
+        }
+      }
       if (!pc) {
         try {
           final c = LinkClient(d.host, port: d.port, token: d.token);
@@ -21473,7 +22179,8 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
         appBar: AppBar(title: Text(d.name), actions: [
           IconButton(onPressed: busy ? null : _refresh, icon: busy ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.refresh_rounded)),
           PopupMenuButton<String>(onSelected: _menu, itemBuilder: (_) => [
-                const PopupMenuItem(value: 'limit', child: Text('الحد الشهري + تنبيه')),
+                const PopupMenuItem(value: 'limit', child: Text('الحد الشهري + تنبيه + قطع')),
+                if (LinkCut.isCut(d.id)) const PopupMenuItem(value: 'restore', child: Text('رجّع النت')),
                 const PopupMenuItem(value: 'rename', child: Text('غيّر الاسم')),
                 PopupMenuItem(value: 'remove', child: Text(pc ? 'امسح البيانات المحفوظة' : 'امسح الجهاز')),
               ]),
