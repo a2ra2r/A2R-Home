@@ -8050,7 +8050,7 @@ class ZteRouter {
   /// fix19: حظر/فك جهاز واحد متوصل بالراوتر مباشرة.
   /// [enableBlack] لازم تبقى true لو الفلتر مقفول (المستخدم وافق إن الفلتر يتشغّل بنظام القايمة السودا).
   /// بعد الأمر: بنقرا تاني، ولو حظر بنستنى لحد 15 ثانية نشوف الجهاز فصل ولا لأ.
-  Future<ZteBlockResult> blockDevice(String mac, String name, bool block, {bool enableBlack = false}) async {
+  Future<ZteBlockResult> blockDevice(String mac, String name, bool block, {bool enableBlack = false, bool waitGone = true}) async {
     final m = normMac(mac);
     if (!ZteAclLearn.fields.learned) await ZteAclLearn.learn(host);
     final cur = await readAcl();
@@ -8078,6 +8078,7 @@ class ZteRouter {
       if (after.kind != 'black' || !listed) {
         return ZteBlockResult(false, 'الراوتر رد «$res» بس لما قريت تاني: الوضع ${after.kindAr}${listed ? '' : ' والجهاز مش في القايمة'} — يعني الأمر متنفذش. ابعتلي السجل.');
       }
+      if (!waitGone) return ZteBlockResult(true, 'اتضاف للقايمة السودا على الراوتر ✓'); // v1.3: القطع التلقائي مش بيستنى 15 ثانية (وقت الخلفية قليل)
       for (var k = 0; k < 5; k++) {
         await Future.delayed(const Duration(seconds: 3));
         final st = await stations();
@@ -20811,11 +20812,71 @@ int linkSitesSince(Map<String, dynamic>? snap) {
   return m == 0 ? 0 : m - 1;
 }
 
-/// إجمالي النهارده والشهر ده (الشهر = من أول الشهر لآخره)
-({int todayW, int todayM, int monthW, int monthM}) linkTotals(Map<String, dynamic>? snap, DateTime now) {
+// ---------------- v1.2: يوم بداية الباقة (الشهر = من يوم البداية لليوم اللي قبله في الشهر اللي بعده) ----------------
+/// بداية الفترة الحالية (pure). startDay 1 = أول الشهر زي الأول بالظبط؛ 29-31 في الشهور القصيرة = آخر يوم
+DateTime linkCycleStart(DateTime now, int startDay) => quotaPeriodStart(now, startDay.clamp(1, 31));
+
+/// بداية الفترة اللي بعدها (= نهاية الحالية، مش داخلة فيها)
+DateTime linkCycleEnd(DateTime now, int startDay) {
+  final s = linkCycleStart(now, startDay);
+  final sd = startDay.clamp(1, 31);
+  final ny = s.month == 12 ? s.year + 1 : s.year, nm = s.month == 12 ? 1 : s.month + 1;
+  return DateTime(ny, nm, min(sd, DateTime(ny, nm + 1, 0).day));
+}
+
+/// مفتاح الفترة (للتنبيهات والقطع والرجوع). يوم 1 = "yyyy-MM" زي الأول بالظبط (علشان اللي متسجل قبل كده يفضل صح)
+String linkCycleKey(DateTime now, int startDay) {
+  final sd = startDay.clamp(1, 31);
+  return sd == 1 ? dayKey(now).substring(0, 7) : dayKey(linkCycleStart(now, sd));
+}
+
+/// الأيام اللي في الفترة: from <= يوم < to
+({String from, String to}) linkCycleRange(DateTime now, int startDay) => (from: dayKey(linkCycleStart(now, startDay)), to: dayKey(linkCycleEnd(now, startDay)));
+
+bool linkInRange(String dayK, ({String from, String to}) r) => dayK.compareTo(r.from) >= 0 && dayK.compareTo(r.to) < 0;
+
+/// «الشهر ده» لو البداية يوم 1، غير كده «من 15/11 لـ 14/12»
+String linkCycleLabel(DateTime now, int startDay) {
+  if (startDay.clamp(1, 31) == 1) return 'الشهر ده';
+  final s = linkCycleStart(now, startDay);
+  final e = linkCycleEnd(now, startDay).subtract(const Duration(days: 1));
+  return 'من ${s.day}/${s.month} لـ ${e.day}/${e.month}';
+}
+
+/// لما يوم البداية يتغير: القيم المتسجلة بمفتاح الفترة القديمة تتنقل للجديدة (علشان القطع ميترجعش ويتقطع تاني من غير سبب)
+String linkRekey(String v, String oldK, String newK) {
+  if (oldK == newK || v.isEmpty) return v;
+  if (v == oldK) return newK;
+  if (v.startsWith('$oldK:')) return '$newK${v.substring(oldK.length)}';
+  return v;
+}
+
+/// كام يوم نطلب من الجهاز: أول مرة (أو صلاحية الاستخدام كانت مقفولة) = كل المتاح؛
+/// غير كده من آخر سحبة ناجحة + يومين (لو الجهاز غاب كام يوم مايضيعش استهلاكه)، أقل حاجة 3
+int linkPullDays({required bool first, required int seenMs, required int nowMs, bool permWasOff = false}) {
+  if (first || permWasOff || seenMs <= 0) return kLinkKeepDays;
+  final gap = ((nowMs - seenMs) / 86400000).ceil() + 2;
+  return gap.clamp(3, kLinkKeepDays);
+}
+
+/// أول يوم فيه بيانات عند الجهاز (null = مفيش)
+String? linkFirstDataDay(Map<String, dynamic>? snap) {
+  String? f;
+  for (final d in (snap?['days'] as List? ?? const [])) {
+    final m = d as Map;
+    final v = ((m['w'] as num?)?.toInt() ?? 0) + ((m['m'] as num?)?.toInt() ?? 0);
+    if (v <= 0) continue;
+    final k = '${m['d']}';
+    if (f == null || k.compareTo(f) < 0) f = k;
+  }
+  return f;
+}
+
+/// إجمالي النهارده والفترة دي (الفترة = من يوم بداية الباقة؛ startDay 1 = الشهر من أوله لآخره)
+({int todayW, int todayM, int monthW, int monthM}) linkTotals(Map<String, dynamic>? snap, DateTime now, {int startDay = 1}) {
   var tw = 0, tm = 0, mw = 0, mm = 0;
   final today = dayKey(now);
-  final month = today.substring(0, 7);
+  final range = linkCycleRange(now, startDay);
   for (final d in (snap?['days'] as List? ?? const [])) {
     final m = d as Map;
     final k = '${m['d']}';
@@ -20824,7 +20885,7 @@ int linkSitesSince(Map<String, dynamic>? snap) {
       tw += w;
       tm += mo;
     }
-    if (k.startsWith(month)) {
+    if (linkInRange(k, range)) {
       mw += w;
       mm += mo;
     }
@@ -20845,7 +20906,7 @@ List<({String day, int w, int m})> linkDaily(Map<String, dynamic>? snap, DateTim
 }
 
 /// أكتر التطبيقات: day = يوم معين، أو month = "yyyy-MM"، أو الاتنين null = كله
-List<({String pkg, String name, int w, int m, int fg})> linkTopApps(Map<String, dynamic>? snap, {String? day, String? month, bool byTime = false, int limit = 30}) {
+List<({String pkg, String name, int w, int m, int fg})> linkTopApps(Map<String, dynamic>? snap, {String? day, String? month, ({String from, String to})? range, bool byTime = false, int limit = 30}) {
   final acc = <String, List<int>>{};
   final names = <String, String>{};
   for (final a in (snap?['apps'] as List? ?? const [])) {
@@ -20853,6 +20914,7 @@ List<({String pkg, String name, int w, int m, int fg})> linkTopApps(Map<String, 
     final d = '${m['d']}';
     if (day != null && d != day) continue;
     if (month != null && !d.startsWith(month)) continue;
+    if (range != null && !linkInRange(d, range)) continue;
     final p = '${m['p']}';
     names[p] = '${m['n'] ?? p}';
     final r = acc.putIfAbsent(p, () => [0, 0, 0]);
@@ -20970,6 +21032,29 @@ class LinkStore {
     await Store.p.remove('link_lim_$id');
     await Store.p.remove('link_seen_$id');
     await LinkCut.forget(id);
+  }
+
+  /// v1.2: يوم بداية الباقة لكل الأجهزة (1 = أول الشهر)
+  static int get cycleDay => (Store.p.getInt('link_cycle_day') ?? 1).clamp(1, 31);
+  static bool get cycleDaySet => Store.p.getInt('link_cycle_day') != null;
+
+  /// بيغيّر اليوم وبينقل التنبيهات/القطع/«رجّعته بإيدك» المتسجلين للفترة الجديدة
+  static Future<void> setCycleDay(int day) async {
+    final now = DateTime.now();
+    final oldK = linkCycleKey(now, cycleDay), newK = linkCycleKey(now, day.clamp(1, 31));
+    await Store.p.setInt('link_cycle_day', day.clamp(1, 31));
+    if (oldK == newK) return;
+    for (final d in LinkUsage.allDevs()) {
+      for (final k in ['link_alert_${d.id}', 'link_cut_hold_${d.id}', 'link_cut_ntf_${d.id}']) {
+        final v = Store.p.getString(k);
+        if (v != null) {
+          final nv = linkRekey(v, oldK, newK);
+          if (nv != v) await Store.p.setString(k, nv);
+        }
+      }
+      final r = LinkCut.rec(d.id);
+      if (r != null && '${r['p']}' == oldK) await LinkCut._setRec(d.id, Map.from(r)..['p'] = newK);
+    }
   }
 
   /// الحد الشهري بالجيجا (0 = من غير حد)
@@ -21129,7 +21214,9 @@ class LinkUsage {
   /// يسحب من جهاز واحد ويدمج ويحفظ. بيرجع الصلاحيات اللي اتقفلت (لو فيه)
   static Future<({Map<String, dynamic> snap, List<String> lost})> pull(LinkDev d) async {
     final old = await LinkStore.snap(d.id);
-    final firstDays = old == null ? kLinkKeepDays : 3;
+    // v1.2: أول مرة = كل الأيام اللي فاتت (أندرويد 7+ بيجيبها من عدّاد أندرويد نفسه، حتى قبل ما A2R Link يتسطب)
+    final firstDays = linkPullDays(
+        first: old == null, seenMs: LinkStore.seen(d.id), nowMs: DateTime.now().millisecondsSinceEpoch, permWasOff: d.kind != 'pc' && (old?['perm'] as Map?)?['usage'] == false);
     Map<String, dynamic> fresh;
     if (d.kind == 'pc') {
       // نفس توكن تبويب الكمبيوتر (لو اتربط تاني من هناك ناخد التوكن الجديد)
@@ -21162,15 +21249,15 @@ class LinkUsage {
     final gb = LinkStore.limitGb(d.id);
     if (gb <= 0) return;
     final now = DateTime.now();
-    final t = linkTotals(snap, now);
+    final t = linkTotals(snap, now, startDay: LinkStore.cycleDay);
     final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
-    final period = dayKey(now).substring(0, 7);
+    final period = linkCycleKey(now, LinkStore.cycleDay);
     final s = (Store.p.getString('link_alert_${d.id}') ?? '').split(':');
     final already = s.length == 2 && s[0] == period ? int.tryParse(s[1]) ?? 0 : 0;
     final due = linkLimitDue(used, (gb * 1024 * 1024 * 1024).round(), already);
     if (due == null) return;
     await Store.p.setString('link_alert_${d.id}', '$period:$due');
-    await Native.notify('${d.name}: $due% من الحد', 'استهلك ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا الشهر ده${due >= 100 ? ' — عدّى الحد!' : ''}');
+    await Native.notify('${d.name}: $due% من الحد', 'استهلك ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا ${LinkStore.cycleDay == 1 ? 'الشهر ده' : 'من بداية الباقة'}${due >= 100 ? ' — عدّى الحد!' : ''}');
   }
 
   /// من الخلفية كل ساعة تقريبًا
@@ -21232,6 +21319,62 @@ List<Map> linkCutOwned(Map? rec) => [
       for (final x in (rec?['b'] as List? ?? const []))
         if (x is Map && x['o'] == true) Map.from(x)
     ];
+
+/// v1.3: القطع على الطريقين مرة واحدة (الراوتر + الأكسس) — pure (عليه اختبارات)
+/// macs = كل الـ MACs اللي نعرفها للجهاز (اللي لقيناه دلوقتي + اللي اتحظرت قبل كده + المحفوظة)
+/// بيرجّع الحظر المطلوب على كل طريق، من غير اللي اتعمل قبل كده (skip = via|mac)
+List<({String via, String mac})> linkCutRoutes({
+  required List<String> macs,
+  bool toto = false,
+  List<({String mac, String ip, bool wifi})> zteSt = const [],
+  Set<String> myMacs = const {},
+  Set<String> apSelfMacs = const {},
+  Set<String> shared = const {},
+  Set<String> skip = const {},
+}) {
+  final mine = myMacs.map(normMac).toSet();
+  final apSelf = apSelfMacs.map(normMac).toSet();
+  final sh = shared.map(normMac).toSet();
+  final wired = {for (final s in zteSt) if (!s.wifi) normMac(s.mac)};
+  final seen = <String>{};
+  final out = <({String via, String mac})>[];
+  for (final m0 in macs) {
+    final m = normMac(m0);
+    if (m.length != 17 || !seen.add(m) || seen.length > 4) continue;
+    if (mine.contains(m) || apSelf.contains(m)) continue; // الموبايل ده أو الأكسس نفسه — أبدًا
+    if (!sh.contains(m) && !wired.contains(m) && !skip.contains('zte|$m')) out.add((via: 'zte', mac: m));
+    if (toto && !skip.contains('toto|$m')) out.add((via: 'toto', mac: m));
+  }
+  return out;
+}
+
+/// v1.3: بعد محاولة القطع على الطريقين — نعمل إيه؟ (pure — عليه اختبارات)
+/// newOk = كام حظر جديد نجح دلوقتي، hadBefore = كان مقطوع من طريق قبل كده،
+/// temp = أخطاء مؤقتة (الراوتر/الأكسس مردّش) → نحاول تاني (لحد 5 مرات)، perm = {zte|toto: سبب} مش هيتصلّح لوحده
+/// need: '' | 'cut' | 'extend' • notices: cut, fail, totooff, totomac, ztemac
+({String need, List<String> notices, int rt}) linkCutAfter({
+  required int newOk,
+  required bool hadBefore,
+  List<String> temp = const [],
+  Map<String, String> perm = const {},
+  bool totoConfigured = true,
+  int rt = 0,
+}) {
+  final n = <String>[];
+  final retry = temp.isNotEmpty && rt < 5;
+  if (newOk == 0 && !hadBefore) {
+    // ولا طريق نجح — زي الأول: خطأ مؤقت = نحاول تاني قريب، خطأ ثابت = نستنى السحبة الجاية
+    n.add('fail');
+    if (perm.containsKey('toto')) n.add('totomac');
+    if (perm.containsKey('zte')) n.add('ztemac');
+    return (need: temp.isNotEmpty ? 'cut' : '', notices: n, rt: rt);
+  }
+  if (newOk > 0 && !hadBefore) n.add('cut');
+  if (perm.containsKey('toto')) n.add('totomac');
+  if (perm.containsKey('zte')) n.add('ztemac');
+  if (!totoConfigured) n.add('totooff');
+  return (need: retry ? 'extend' : '', notices: n, rt: retry ? rt + 1 : rt);
+}
 
 /// الجهاز ده على الراوتر فين؟ (pure — عليه اختبارات)
 /// refuse: me = الموبايل ده نفسه، infra = الراوتر/الأكسس/الريسيفر، wired = كابل، notfound = مش لاقيه
@@ -21302,6 +21445,7 @@ class TotoHeadless {
   TotoHeadless._(this.dev);
   List<TotoClient> clients = [];
   TotoAcl? acl;
+  bool lastPerm = false; // v1.3: آخر فشل مش هيتصلّح لوحده (التحكم بالـ MAC مقفول/ملقتش الفورم/مرفوض)
 
   static Future<({TotoHeadless? t, String? err})> open() async {
     final ip = TotoStore.ip;
@@ -21387,6 +21531,7 @@ class TotoHeadless {
   /// نفس خطوات _aclEdit في صفحة الأكسس — من غير سؤال (القطع التلقائي إنت اللي شغّلته من «الحد الشهري»)
   Future<({bool ok, String msg})> apply(String mac, String name, bool block, {Set<String> myMacs = const {}}) async {
     final a = acl;
+    lastPerm = true;
     if (a == null || a.addForm == null) return (ok: false, msg: 'ملقتش فورم التحكم بالـ MAC على الأكسس');
     if (block && a.mode == 'off') {
       // زي الراوتر: مش هنشغّل التحكم بالـ MAC لوحدنا من الخلفية
@@ -21395,6 +21540,7 @@ class TotoHeadless {
     final plan = planTotoBlock(a, mac, block, myMacs: myMacs);
     AppLog.add('CUT', 'toto mode=${a.mode} ${block ? 'block' : 'unblock'} $mac → ${plan.refuse ?? plan.op}');
     if (plan.refuse != null) return (ok: false, msg: plan.refuse!);
+    lastPerm = false;
     HtmlForm form;
     Map<String, String> ch;
     String? btn;
@@ -21457,20 +21603,40 @@ class LinkCut {
   static String savedMac(String id) => Store.p.getString('link_cut_mac_$id') ?? '';
   static bool isCut(String id) => rec(id) != null;
 
-  static String _period(DateTime now) => dayKey(now).substring(0, 7);
+  /// v1.3: كل الـ MACs اللي الجهاز ظهر بيها (الموبايلات ممكن تاخد MAC مختلف لكل شبكة) — آخر 4
+  static List<String> savedMacs(String id) {
+    try {
+      return [for (final x in jsonDecode(Store.p.getString('link_cut_macs_$id') ?? '[]') as List) '$x'];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static Future<void> _addSavedMac(String id, String mac) async {
+    final m = normMac(mac);
+    if (m.length != 17) return;
+    final l = [m, ...savedMacs(id).where((x) => normMac(x) != m)].take(4).toList();
+    await Store.p.setString('link_cut_macs_$id', jsonEncode(l));
+  }
+
+  static String _period(DateTime now) => linkCycleKey(now, LinkStore.cycleDay); // v1.2: حسب يوم بداية الباقة
 
   static ({int used, int limit}) _usage(LinkDev d, Map<String, dynamic>? snap, DateTime now) {
     final gb = LinkStore.limitGb(d.id);
-    final t = linkTotals(snap, now);
+    final t = linkTotals(snap, now, startDay: LinkStore.cycleDay);
     final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
     return (used: used, limit: (gb * 1024 * 1024 * 1024).round());
   }
 
   /// إشعار مرة واحدة لكل سبب في الشهر
   static Future<void> _notifyOnce(String id, String code, String title, String body) async {
-    final k = '${_period(DateTime.now())}:$code';
-    if (Store.p.getString('link_cut_ntf_$id') == k) return;
-    await Store.p.setString('link_cut_ntf_$id', k);
+    // v1.3: كذا سبب في نفس الفترة («p:code1,code2») — كل سبب مرة واحدة بس
+    final p = _period(DateTime.now());
+    final v = Store.p.getString('link_cut_ntf_$id') ?? '';
+    final codes = v.startsWith('$p:') ? v.substring(p.length + 1).split(',') : <String>[];
+    if (codes.contains(code)) return;
+    codes.add(code);
+    await Store.p.setString('link_cut_ntf_$id', '$p:${codes.join(',')}');
     await Native.notify(title, body);
   }
 
@@ -21601,16 +21767,19 @@ class LinkCut {
         return '${d.name}: مش قادر أتأكد دلوقتي';
       }
     }
-    final skip = <String>{for (final b in (old?['b'] as List? ?? const [])) '${(b as Map)['v']}|${b['m']}'};
+    final skip = <String>{for (final b in (old?['b'] as List? ?? const [])) '${(b as Map)['v']}|${normMac('${b['m']}')}'};
     final myIp = net?.ip ?? '';
     final mine = <String>{
       for (final s in zte) if (myIp.isNotEmpty && s.ip == myIp) normMac(s.mac),
       for (final c in toto?.clients ?? const <TotoClient>[]) if (myIp.isNotEmpty && c.ip == myIp) normMac(c.mac),
     };
+    final shared = sharedMacsOf(zte, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs);
+    final zteSt = [for (final s in zte) (mac: s.mac, ip: s.ip, wifi: s.wifi)];
+    // v1.3: بنعرف الجهاز (من غير ما نستبعد اللي اتحظر) — والطريقين بيتحسبوا تحت في linkCutRoutes
     final t = linkCutTarget(
       ip: d.host,
       savedMac: savedMac(d.id),
-      zte: [for (final s in zte) (mac: s.mac, ip: s.ip, wifi: s.wifi)],
+      zte: zteSt,
       toto: [for (final c in toto?.clients ?? const <TotoClient>[]) (mac: c.mac, ip: c.ip)],
       myIp: myIp,
       myMacs: mine,
@@ -21618,8 +21787,7 @@ class LinkCut {
       apIp: TotoStore.ip,
       receiverIp: Store.receiverIp ?? '',
       apSelfMacs: TotoStore.selfMacs,
-      shared: sharedMacsOf(zte, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs),
-      skip: skip,
+      shared: shared,
     );
     AppLog.add('CUT', '${d.name} ${d.host} → ${t.refuse ?? '${t.via} ${t.mac}'}${ext ? ' (تاني)' : ''}');
     if (t.refuse == 'me' || t.refuse == 'infra') {
@@ -21630,12 +21798,9 @@ class LinkCut {
       await _notifyOnce(d.id, t.refuse!, '${d.name}: خلص الحد', msg);
       return '${d.name}: $msg';
     }
-    if (t.refuse != null) {
-      if (ext) {
-        await _setNeed(d.id, ''); // مقطوع من طريق واحد على الأقل
-        await _notifyOnce(d.id, 'still', '${d.name}: لسه على الشبكة', 'النت اتقطع عنه بس لسه باين على شبكة البيت — ممكن يكون لسه متوصل. افتح صفحة الشبكة واتأكد.');
-        return '${d.name}: لسه باين بس ملقتش طريق تاني';
-      }
+    final hadBefore = old != null && (old['b'] as List? ?? const []).isNotEmpty;
+    if (t.refuse != null && !hadBefore) {
+      // زي الأول: من غير ما نلاقي الجهاز دلوقتي مفيش حظر أعمى
       final why = t.refuse == 'wired'
           ? 'الجهاز ده على كابل — القطع بيشتغل على الواي فاي بس'
           : (r == null && (toto == null))
@@ -21650,51 +21815,135 @@ class LinkCut {
       if (t.refuse == 'wired') await _setNeed(d.id, '');
       return '${d.name}: $why';
     }
-    // حظر
-    bool owned = true;
-    String msg;
-    bool ok;
-    if (t.via == 'toto') {
-      if (toto == null) return '${d.name}: الأكسس مش متاح';
-      final already = toto.blocked(t.mac) == true;
-      if (already) {
-        owned = false;
-        ok = true;
-        msg = 'محظور أصلًا على الأكسس';
-      } else {
-        final res = await _guarded(d, t.via, t.mac, old, () => toto.apply(t.mac, d.name, true, myMacs: mine));
-        ok = res.ok;
-        msg = res.msg;
+    // v1.3: نفس الـ MAC على الراوتر والأكسس مرة واحدة (+ أي MAC تاني الجهاز ظهر بيه قبل كده)
+    final known = <String>[
+      if (t.refuse == null) t.mac,
+      for (final b in (old?['b'] as List? ?? const [])) '${(b as Map)['m']}',
+      if (t.refuse == null || hadBefore) ...savedMacs(d.id),
+    ];
+    final totoConf = isIpv4(TotoStore.ip);
+    final plan = linkCutRoutes(
+      macs: known,
+      toto: totoConf,
+      zteSt: zteSt,
+      myMacs: mine,
+      apSelfMacs: TotoStore.selfMacs,
+      shared: shared,
+      skip: skip,
+    );
+    AppLog.add('CUT', '${d.name} الخطة: ${plan.isEmpty ? '(مفيش جديد)' : plan.map((p) => '${p.via} ${p.mac}').join(' + ')}${totoConf ? '' : ' • الأكسس مش متظبط'}');
+    if (plan.isEmpty) {
+      await _setNeed(d.id, '');
+      if (ext || hadBefore) {
+        await _notifyOnce(d.id, 'still', '${d.name}: لسه على الشبكة', 'النت اتقطع عنه من الراوتر${totoConf ? ' والأكسس' : ''} بس لسه باين على شبكة البيت — ممكن يكون لسه متوصل. افتح صفحة الشبكة واتأكد.');
+        return '${d.name}: لسه باين بس ملقتش طريق تاني';
       }
-    } else {
-      if (r == null) return '${d.name}: الراوتر مش متاح';
-      final cur = await r.readAcl();
-      if (cur.activeBlocked.contains(t.mac)) {
-        owned = false;
-        ok = true;
-        msg = 'محظور أصلًا على الراوتر';
-      } else {
-        final res = await _guarded(d, t.via, t.mac, old, () => r.blockDevice(t.mac, d.name, true).then((x) => (ok: x.ok, msg: x.needsEnable ? '__enable__' : x.msg))); // مش بنشغّل القايمة السودا لوحدنا
-        ok = res.ok;
-        msg = res.msg == '__enable__' ? 'فلتر الـ MAC على الراوتر مقفول — احظر أي جهاز مرة من صفحة الشبكة ووافق على «القايمة السودا»، وبعدها القطع هيشتغل لوحده' : res.msg;
-      }
+      return '${d.name}: مفيش حاجة أحظرها';
     }
-    AppLog.add('CUT', '${d.name} ${t.via} ${t.mac}: ok=$ok owned=$owned $msg');
-    if (!ok) {
-      await _setNote(d.id, 'القطع متمش: $msg');
-      await _notifyOnce(d.id, 'fail', '${d.name}: خلص الحد', 'القطع متمش: $msg');
-      return '${d.name}: $msg';
-    }
-    await Store.p.setString('link_cut_mac_${d.id}', t.mac);
     final gb = LinkStore.limitGb(d.id);
-    final b = [...(old?['b'] as List? ?? const []), {'v': t.via, 'm': t.mac, 'o': owned}];
-    await _setRec(d.id, {'p': period, 'at': DateTime.now().millisecondsSinceEpoch, 'gb': gb, 'b': b});
-    await _setNeed(d.id, '');
-    await _setNote(d.id, '');
-    if (!ext) {
-      await Native.notify('اتقطع النت عن ${d.name}', 'خلص ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا — هيرجع لوحده أول الشهر أو لما تدوس «رجّع النت»');
+    final cur = <Map>[for (final x in (old?['b'] as List? ?? const [])) Map.from(x as Map)];
+    Map? curRec() => cur.isEmpty ? null : {...?old, 'p': period, 'at': (old?['at'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch, 'gb': gb, 'b': cur};
+    final temp = <String>[];
+    final perm = <String, String>{};
+    var newOk = 0;
+    for (final p in plan) {
+      var ok = false, owned = true;
+      String msg;
+      if (p.via == 'toto') {
+        if (toto == null) {
+          temp.add(totoErr ?? 'الأكسس مش متاح');
+          continue;
+        }
+        if (toto.blocked(p.mac) == true) {
+          ok = true;
+          owned = false; // محظور قبلنا (أو مش في قايمة المسموح أصلًا) — عمره ما هيتفك من هنا
+          msg = 'محظور أصلًا على الأكسس';
+        } else {
+          final res = await _guarded(d, 'toto', p.mac, curRec(), () => toto.apply(p.mac, d.name, true, myMacs: mine));
+          ok = res.ok;
+          msg = res.msg;
+          if (!ok) {
+            if (toto.lastPerm) {
+              perm['toto'] = msg;
+            } else {
+              temp.add(msg);
+            }
+          }
+        }
+      } else {
+        if (r == null) {
+          temp.add('مقدرتش أدخل الراوتر');
+          continue;
+        }
+        ZteAcl acl;
+        try {
+          acl = await r.readAcl();
+        } catch (e) {
+          temp.add('الراوتر مردّش: $e');
+          continue;
+        }
+        if (acl.activeBlocked.contains(p.mac)) {
+          ok = true;
+          owned = false;
+          msg = 'محظور أصلًا على الراوتر';
+        } else {
+          final res = await _guarded(d, 'zte', p.mac, curRec(),
+              () => r.blockDevice(p.mac, d.name, true, waitGone: false).then((x) => (ok: x.ok, msg: x.needsEnable ? '__enable__' : x.msg))); // مش بنشغّل القايمة السودا لوحدنا
+          ok = res.ok;
+          msg = res.msg == '__enable__' ? 'فلتر الـ MAC على الراوتر مقفول — احظر أي جهاز مرة من صفحة الشبكة ووافق على «القايمة السودا»، وبعدها القطع هيشتغل لوحده' : res.msg;
+          if (!ok) {
+            if (res.msg == '__enable__' || acl.kind == 'white') {
+              perm['zte'] = msg;
+            } else {
+              temp.add(msg);
+            }
+          }
+        }
+      }
+      AppLog.add('CUT', '${d.name} ${p.via} ${p.mac}: ok=$ok owned=$owned $msg');
+      if (!ok) continue;
+      newOk++;
+      cur.add({'v': p.via, 'm': p.mac, 'o': owned});
+      await _setRec(d.id, {...?curRec(), 'at': DateTime.now().millisecondsSinceEpoch}); // كل طريق نجح بيتسجل على طول
     }
-    return '${d.name}: اتقطع ✓';
+    final after = linkCutAfter(newOk: newOk, hadBefore: hadBefore, temp: temp, perm: perm, totoConfigured: totoConf, rt: (old?['rt'] as num?)?.toInt() ?? 0);
+    AppLog.add('CUT', '${d.name} نجح=$newOk مؤقت=${temp.length} ثابت=${perm.keys.join(',')} → need=${after.need.isEmpty ? '-' : after.need} محاولة=${after.rt}');
+    if (newOk > 0 && t.refuse == null) {
+      await Store.p.setString('link_cut_mac_${d.id}', t.mac);
+      await _addSavedMac(d.id, t.mac);
+    }
+    final rr = rec(d.id);
+    if (rr != null && after.rt != ((rr['rt'] as num?)?.toInt() ?? 0)) await _setRec(d.id, {...rr, 'rt': after.rt});
+    await _setNeed(d.id, after.need);
+    final errs = [...perm.values, ...temp];
+    final firstErr = errs.isEmpty ? '' : errs.first;
+    for (final n in after.notices) {
+      switch (n) {
+        case 'fail':
+          await _notifyOnce(d.id, 'fail', '${d.name}: خلص الحد', 'القطع متمش: $firstErr');
+        case 'totomac':
+          await _notifyOnce(d.id, 'totomac', '${d.name}: الأكسس', '${perm['toto']} — لو الجهاز اتنقل على الأكسس هياخد نت.');
+        case 'ztemac':
+          await _notifyOnce(d.id, 'ztemac', '${d.name}: الراوتر', '${perm['zte']}');
+        case 'totooff':
+          await _notifyOnce(d.id, 'totooff', '${d.name}: الأكسس مش متظبط', 'اتقطع من الراوتر بس — الأكسس (التوتولينك) مش متسجل في التطبيق، فلو الجهاز اتنقل عليه هياخد نت. ادخل صفحة الأكسس مرة.');
+        case 'cut':
+          await Native.notify('اتقطع النت عن ${d.name}',
+              'خلص ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا — اتحظر على الراوتر${totoConf ? ' والأكسس' : ''}. هيرجع لوحده ${LinkStore.cycleDay == 1 ? 'أول الشهر' : 'يوم ${LinkStore.cycleDay} (بداية الباقة)'} أو لما تدوس «رجّع النت»');
+      }
+    }
+    if (newOk == 0 && !hadBefore) {
+      await _setNote(d.id, 'القطع متمش: $firstErr');
+      return '${d.name}: $firstErr';
+    }
+    if (temp.isNotEmpty) {
+      await _setNote(d.id, after.need.isEmpty ? 'اتقطع من طريق واحد — التاني مردّش: ${temp.first}' : 'اتقطع من طريق — بحاول في التاني: ${temp.first}');
+    } else if (perm.isNotEmpty) {
+      await _setNote(d.id, 'اتقطع من طريق واحد — ${perm.values.first}');
+    } else {
+      await _setNote(d.id, '');
+    }
+    return '${d.name}: ${newOk > 0 ? 'اتقطع ✓' : 'مفيش جديد'}';
   }
 
   /// قبل ما نبعت الحظر بنسجّله «مستني تأكيد» — لو التطبيق اتقفل في النص، المرة الجاية نراجعه بدل ما نفتكره حظر يدوي
@@ -21761,7 +22010,7 @@ class LinkCut {
     await _setRec(d.id, null);
     await _setNeed(d.id, '');
     await _setNote(d.id, '');
-    await Native.notify('رجع النت لـ ${d.name}', manual ? 'رجّعته بإيدك' : 'شهر جديد أو الحد اتغيّر');
+    await Native.notify('رجع النت لـ ${d.name}', manual ? 'رجّعته بإيدك' : '${LinkStore.cycleDay == 1 ? 'شهر جديد' : 'باقة جديدة'} أو الحد اتغيّر');
     return '${d.name}: رجع ✓';
   }
 
@@ -21786,7 +22035,7 @@ class LinkCut {
   }
 
   static Future<void> forget(String id) async {
-    for (final k in ['link_cut_on_', 'link_cut_', 'link_cut_need_', 'link_cut_note_', 'link_cut_hold_', 'link_cut_mac_', 'link_cut_ntf_']) {
+    for (final k in ['link_cut_on_', 'link_cut_', 'link_cut_need_', 'link_cut_note_', 'link_cut_hold_', 'link_cut_mac_', 'link_cut_macs_', 'link_cut_ntf_']) {
       await Store.p.remove('$k$id');
     }
   }
@@ -21845,6 +22094,51 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
       await LinkCut.evaluate(d, snaps[d.id]);
     }
     if (mounted) setState(() => busy.remove(d.id));
+  }
+
+  /// v1.2: يوم بداية الباقة — الحد والتنبيهات والقطع والرجوع كلهم بيتحسبوا منه
+  Future<void> _cycleDay() async {
+    final cur = LinkStore.cycleDaySet ? LinkStore.cycleDay : (Quota.resetDay > 1 ? Quota.resetDay : 1);
+    final c = TextEditingController(text: '$cur');
+    final r = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('يوم بداية الباقة'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          TextField(
+              controller: c,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              maxLength: 2,
+              decoration: const InputDecoration(labelText: 'الباقة بتتجدد يوم كام في الشهر؟ (1-31)'),
+              onSubmitted: (v) => Navigator.pop(ctx, int.tryParse(v.trim()))),
+          Text(
+              'مثلاً 15 = من يوم 15 لحد يوم 14 في الشهر اللي بعده.\nالاستهلاك والحد الشهري والتنبيهات والقطع كلهم هيتحسبوا من اليوم ده، والنت المقطوع هيرجع لوحده في اليوم ده.\nلو الشهر مفيهوش اليوم ده (زي 30 في فبراير) بيبقى آخر يوم في الشهر.${!LinkStore.cycleDaySet && Quota.resetDay > 1 ? '\n(كتبتلك نفس يوم تجديد باقة الراوتر)' : ''}',
+              style: const TextStyle(color: kMuted, fontSize: 12.5, height: 1.5)),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, int.tryParse(c.text.trim())), child: const Text('حفظ')),
+        ],
+      ),
+    );
+    c.dispose();
+    if (r == null || !mounted) return;
+    if (r < 1 || r > 31) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('اكتب رقم من 1 لـ 31')));
+      return;
+    }
+    await LinkStore.setCycleDay(r);
+    AppLog.add('LINK', 'cycle day = $r (${linkCycleLabel(DateTime.now(), r)})');
+    // نراجع كل الأجهزة على طول بالحساب الجديد
+    for (final d in devs) {
+      final sn = snaps[d.id];
+      if (sn != null) await LinkUsage.checkLimit(d, sn);
+      await LinkCut.evaluate(d, sn);
+    }
+    if (mounted) setState(() {});
+    await _runCut();
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('اتحفظ ✓ ${linkCycleLabel(DateTime.now(), r)}')));
   }
 
   /// v1.1: القطع/الرجوع اللي مستني (بيدخل الراوتر/الأكسس بالباسورد المحفوظ)
@@ -21943,6 +22237,11 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
       child: Scaffold(
         appBar: AppBar(title: const Text('استهلاك الأجهزة'), actions: [
           IconButton(tooltip: 'حدّث الكل', onPressed: () => _load(refresh: true), icon: const Icon(Icons.refresh_rounded)),
+          PopupMenuButton<String>(
+              onSelected: (v) {
+                if (v == 'cycle') _cycleDay();
+              },
+              itemBuilder: (_) => [PopupMenuItem(value: 'cycle', child: Text('يوم بداية الباقة (${LinkStore.cycleDay})'))]),
         ]),
         floatingActionButton: FloatingActionButton.extended(
           onPressed: adding ? null : _add,
@@ -21959,6 +22258,16 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
                 child: Text('لسه مفيش أجهزة.\n• على كل موبايل/تابلت: نزّل A2R Link، اكتب اسم الجهاز، وفعّل الصلاحيات.\n• هنا: دوس «ضيف جهاز» واكتب الكود اللي ظاهر على الجهاز.\n• الكمبيوتر: اربطه من تبويب الكمبيوتر (A2R-PC 1.4) وهيظهر هنا لوحده.',
                     style: TextStyle(color: kMuted, height: 1.6)),
               )),
+            if (devs.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+                child: InkWell(
+                  onTap: _cycleDay,
+                  child: Text(
+                      LinkStore.cycleDay == 1 ? 'الحساب من أول الشهر لآخره • دوس هنا لو باقتك بتبدأ يوم تاني' : 'الباقة: ${linkCycleLabel(now, LinkStore.cycleDay)} (بتبدأ يوم ${LinkStore.cycleDay}) • دوس للتغيير',
+                      style: const TextStyle(color: kMuted, fontSize: 12)),
+                ),
+              ),
             for (final d in devs) _card(d, now),
           ]),
         ),
@@ -21968,7 +22277,7 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
 
   Widget _card(LinkDev d, DateTime now) {
     final s = snaps[d.id];
-    final t = linkTotals(s, now);
+    final t = linkTotals(s, now, startDay: LinkStore.cycleDay);
     final seen = LinkStore.seen(d.id);
     final online = errs[d.id] == null && seen > 0 && now.millisecondsSinceEpoch - seen < 5 * 60000;
     final miss = d.kind == 'pc' ? const <String>[] : linkPermMissing(s?['perm'] as Map?);
@@ -21998,7 +22307,7 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
             const SizedBox(height: 8),
             Row(children: [
               Expanded(child: _num('النهارده', t.todayW, t.todayM, d.kind == 'pc')),
-              Expanded(child: _num('الشهر ده', t.monthW, t.monthM, d.kind == 'pc')),
+              Expanded(child: _num(linkCycleLabel(now, LinkStore.cycleDay), t.monthW, t.monthM, d.kind == 'pc')),
             ]),
             if (gb > 0) ...[
               const SizedBox(height: 8),
@@ -22110,7 +22419,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
             SwitchListTile(contentPadding: EdgeInsets.zero, value: cut, onChanged: (v) => ss(() => cut = v), title: const Text('اقطع النت لما يخلص الحد')),
             Text(
                 cut
-                    ? 'هيجيلك إشعار عند 80%، وعند 100% النت هيتقطع عنه من واي فاي البيت (الأكسس أو الراوتر) ويرجع لوحده أول الشهر.\n⚠ باقة الموبايل (بيانات الشريحة) مقدرش أقطعها — القطع على واي فاي البيت بس. (تجريبي)'
+                    ? 'هيجيلك إشعار عند 80%، وعند 100% النت هيتقطع عنه من واي فاي البيت — بيتحظر على الراوتر والأكسس مع بعض، فلو اتنقل بينهم برضه مقطوع — ويرجع لوحده ${LinkStore.cycleDay == 1 ? 'أول الشهر' : 'يوم ${LinkStore.cycleDay} (بداية الباقة)'}.\n⚠ باقة الموبايل (بيانات الشريحة) مقدرش أقطعها — القطع على واي فاي البيت بس. (تجريبي)'
                     : 'هيجيلك إشعار عند 80% و100%.',
                 style: const TextStyle(color: kMuted, fontSize: 12.5, height: 1.5)),
           ]),
@@ -22201,10 +22510,14 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
-    final t = linkTotals(snap, now);
+    final cd = LinkStore.cycleDay;
+    final t = linkTotals(snap, now, startDay: cd);
     final perm = snap?['perm'] as Map?;
     final miss = pc ? const <String>[] : linkPermMissing(perm);
-    final month = dayKey(now).substring(0, 7);
+    final month = linkCycleRange(now, cd);
+    // v1.2: أندرويد 5/6 بيعدّ من وقت ما A2R Link اتسطب بس
+    final first = linkFirstDataDay(snap);
+    final lateStart = !pc && ((snap?['sdk'] as num?)?.toInt() ?? 99) < 24 && first != null && first.compareTo(month.from) > 0;
     return Directionality(
       textDirection: TextDirection.rtl,
       child: Scaffold(
@@ -22234,8 +22547,10 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Row(children: [
                   Expanded(child: _big('النهارده', t.todayW, t.todayM)),
-                  Expanded(child: _big('الشهر ده', t.monthW, t.monthM)),
+                  Expanded(child: _big(linkCycleLabel(now, cd), t.monthW, t.monthM)),
                 ]),
+                if (lateStart)
+                  Padding(padding: const EdgeInsets.only(top: 6), child: Text('الجهاز ده بيعد من وقت ما اتسطب (من ${_dayLabel(first)}) — اللي قبل كده مش محسوب', style: const TextStyle(color: Colors.orange, fontSize: 11.5))),
                 const SizedBox(height: 10),
                 Row(children: [
                   const Text('كل يوم', style: TextStyle(color: kMuted)),
@@ -22269,7 +22584,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
               const Text('اليوم: ', style: TextStyle(color: kMuted)),
               DropdownButton<String?>(
                 value: day,
-                items: [const DropdownMenuItem<String?>(value: null, child: Text('الشهر ده كله')), for (final k in _days.take(62)) DropdownMenuItem<String?>(value: k, child: Text(_dayLabel(k)))],
+                items: [DropdownMenuItem<String?>(value: null, child: Text(cd == 1 ? 'الشهر ده كله' : 'الباقة كلها (${linkCycleLabel(now, cd)})')), for (final k in _days.take(62)) DropdownMenuItem<String?>(value: k, child: Text(_dayLabel(k)))],
                 onChanged: (v) => setState(() => day = v),
               ),
             ]),
@@ -22291,14 +22606,14 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
         Text('${pc ? 'مودم' : 'باقة'} ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 12)),
       ]);
 
-  List<Widget> _apps(String month, bool byTime) {
+  List<Widget> _apps(({String from, String to}) month, bool byTime) {
     if (pc && !byTime) {
       // الكمبيوتر: كروت الشبكة بدل التطبيقات
       final acc = <String, List<int>>{};
       for (final a in (snap?['adapters'] as List? ?? const [])) {
         final m = a as Map;
         final k = '${m['d']}';
-        if (day != null ? k != day : !k.startsWith(month)) continue;
+        if (day != null ? k != day : !linkInRange(k, month)) continue;
         final r = acc.putIfAbsent('${m['n']}${m['k'] == 'v' ? ' (افتراضي — مش محسوب)' : ''}', () => [0, 0]);
         r[0] += (m['rx'] as num?)?.toInt() ?? 0;
         r[1] += (m['tx'] as num?)?.toInt() ?? 0;
@@ -22311,7 +22626,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
         const Padding(padding: EdgeInsets.all(8), child: Text('الكمبيوتر: الاستهلاك لكل كارت شبكة (مش لكل برنامج).', style: TextStyle(color: kMuted, fontSize: 12))),
       ];
     }
-    final l = linkTopApps(snap, day: day, month: day == null ? month : null, byTime: byTime);
+    final l = linkTopApps(snap, day: day, range: day == null ? month : null, byTime: byTime);
     if (l.isEmpty) {
       return [
         Padding(
@@ -22341,9 +22656,9 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     ];
   }
 
-  List<Widget> _sites(String month, String key) {
+  List<Widget> _sites(({String from, String to}) month, String key) {
     var l = linkSitesFilter(snap, query: q.text, day: day, key: key);
-    if (day == null) l = l.where((m) => (m['d'] != null ? '${m['d']}' : dayKey(DateTime.fromMillisecondsSinceEpoch((m['t'] as num?)?.toInt() ?? 0))).startsWith(month)).toList();
+    if (day == null) l = l.where((m) => linkInRange(m['d'] != null ? '${m['d']}' : dayKey(DateTime.fromMillisecondsSinceEpoch((m['t'] as num?)?.toInt() ?? 0)), month)).toList();
     final top = linkTopSites(l, limit: 8);
     final shown = l.take(400).toList();
     return [
