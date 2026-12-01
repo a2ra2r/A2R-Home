@@ -1025,6 +1025,14 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
 
   bool _blocked(LanHost h) => h.mac.isNotEmpty && blockedMacs.contains(normMac(h.mac));
 
+  /// 2026-12-01: عدد المحظورين على الراوتر (من آخر قراية لقايمة الراوتر) — والمحظورين اللي مش متوصلين (مش ظاهرين في الأجهزة)
+  int get blockedCount => acl == null ? blockedMacs.length : zteBlackEntries(acl!).length;
+  int get blockedOffline {
+    final online = {for (final h in hosts.values) if (h.mac.isNotEmpty) normMac(h.mac)};
+    final l = acl == null ? blockedMacs : zteBlackEntries(acl!).map((e) => e.mac).toList();
+    return l.where((m) => !online.contains(normMac(m))).length;
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -1116,6 +1124,19 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             ]),
           ),
         ),
+        if (filter == 'blocked' && blockedOffline > 0)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.block_rounded, color: Colors.redAccent),
+              title: Text('في $blockedOffline محظور${blockedOffline == 1 ? '' : 'ين'} مش متوصل${blockedOffline == 1 ? '' : 'ين'}'),
+              subtitle: const Text('الجهاز المحظور بيفصل ومش بيظهر هنا — افتح القايمة علشان تفك الحظر'),
+              trailing: const Icon(Icons.chevron_left_rounded),
+              onTap: () async {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => BlockedListPage(router: router)));
+                if (mounted) await refresh(quiet: true);
+              },
+            ),
+          ),
         section('direct', 'مباشر على الراوتر', Icons.router),
         section('ap', 'عن طريق الأكسس (TOTOLINK)', Icons.wifi_tethering_rounded),
         section('unknown', 'مش معروف متوصل منين', Icons.help_outline_rounded),
@@ -1139,11 +1160,15 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   Widget _infoCard() {
     final n = net;
     final smsNew = '${st['sms_unread_num'] ?? ''}';
-    // v1.0.44: أهم الأدوات ظاهرة برا (أول 11)، والباقي في «المزيد» متقسم
+    // v1.0.44: أهم الأدوات ظاهرة برا (أول 12 — 2026-12-01: + المحظورين)، والباقي في «المزيد» متقسم
     final tools = <ToolItem>[
       ToolItem(Icons.monitor_heart_rounded, 'مراقبة الأجهزة', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => DeviceWatchPage(hosts: hosts.values.toList(), labelOf: label)));
         if (mounted) setState(() {});
+      }),
+      ToolItem(Icons.block_rounded, blockedCount > 0 ? 'المحظورين ($blockedCount)' : 'المحظورين', () async {
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => BlockedListPage(router: router)));
+        if (mounted) await refresh(quiet: true);
       }),
       ToolItem(Icons.schedule_rounded, 'مواعيد الحظر', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => SchedulePage(router: router, devices: [
@@ -1193,7 +1218,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             padding: EdgeInsets.only(bottom: 8),
             child: Text('أهم الأدوات', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white70)),
           ),
-          ToolGrid(items: tools, main: 11, title: 'أدوات تانية'),
+          ToolGrid(items: tools, main: 12, title: 'أدوات تانية'),
         ]),
       ),
     );
@@ -7894,6 +7919,20 @@ Map<String, String> zteDacRequest(ZteAcl cur, {List<(String, String)> add = cons
   };
 }
 
+/// 2026-12-01: جسم الطلب بترتيب setMacFilterStatus (Vr في service.js): isTest, goformId, AclMode, WhiteMacList, BlackMacList, WhiteNameList, BlackNameList. (pure)
+Map<String, String> zteDacBody(Map<String, String> req) => <String, String>{
+      'isTest': 'false',
+      'goformId': 'setDeviceAccessControlList',
+      'AclMode': req['AclMode'] ?? '',
+      'WhiteMacList': req['WhiteMacList'] ?? '',
+      'BlackMacList': req['BlackMacList'] ?? '',
+      'WhiteNameList': req['WhiteNameList'] ?? '',
+      'BlackNameList': req['BlackNameList'] ?? '',
+    };
+
+/// سطر السجل: الطلب كامل بس الـ AD مخفي. (pure)
+String zteDacLogLine(Map<String, String> body) => body.entries.map((e) => '${e.key}=${e.key == 'AD' ? '***' : e.value}').join('&');
+
 /// v1.5: هل الـ WPS شغال؟ (الصفحة بترفض أي تغيير في الفلتر والـ WPS شغال). رد queryWpsStatus → ResponseList. (pure)
 bool zteWpsOn(Map<String, dynamic> j) {
   final l = j['ResponseList'];
@@ -8143,6 +8182,21 @@ class ZteRouter {
     } catch (e) {
       AppLog.add('ACL', 'queryDeviceAccessControlList ✗ $e');
     }
+    // 2026-12-01: لو الرد مفيهوش AclMode (زي {"queryDeviceAccessControlList":""} في سجله 05:16:11 — مشغول أو الجلسة وقعت) → نتأكد من الدخول، ندخل تاني مرة واحدة، ونقرا تاني
+    if (!j.containsKey('AclMode')) {
+      AppLog.add('ACL', 'رد القايمة مفيهوش AclMode — المفاتيح: ${j.keys.join(',')}');
+      final ok = await isLoggedIn().catchError((_) => false);
+      if (!ok) {
+        final re = await relogin();
+        AppLog.add('ACL', 'الجلسة كانت واقعة → دخول تاني: ${re ? 'تمام' : 'فشل'}');
+      }
+      await Future.delayed(const Duration(milliseconds: 1500)); // رد {"queryDeviceAccessControlList":""} = الراوتر مشغول
+      try {
+        j = await get(['queryDeviceAccessControlList']);
+      } catch (e) {
+        AppLog.add('ACL', 'queryDeviceAccessControlList (تاني) ✗ $e');
+      }
+    }
     final acl = ZteAcl.fromDac(j);
     AppLog.add('ACL', 'AclMode="${acl.modeRaw}" (${acl.kindAr}) black=${acl.black.length} white=${acl.white.length} BlackMacList="${acl.rawBlack}" BlackNameList="${acl.rawBlackNames}" WhiteMacList="${acl.rawWhite}"');
     return acl;
@@ -8155,7 +8209,58 @@ class ZteRouter {
   }
 
   /// v1.5: نفس setMacFilterStatus بتاع الصفحة (goformId, isTest, AclMode, WhiteMacList, BlackMacList, WhiteNameList, BlackNameList) — من غير AD زي الصفحة
-  Future<Map<String, dynamic>> _sendDac(Map<String, String> req) => set('setDeviceAccessControlList', req, withAd: false, goformFirst: true);
+  /// 2026-12-01 (سجل أحمد 05:16–05:19): الطلب من غير AD رجع failure مرتين. كل أمر نجح قبل كده على راوتره (WIFI_MAC_FILTER، APN_PROC_EX، LOGIN)
+  /// كان فيه AD — يعني الفيرموير بيطلب AD رغم إن config الأساسي مكتوب فيه ACCESSIBLE_ID_SUPPORT=false.
+  /// فبنبعت بترتيب setMacFilterStatus بتاع الصفحة (isTest, goformId, AclMode, WhiteMacList, BlackMacList, WhiteNameList, BlackNameList)
+  /// + AD جديد آخر حقل (md5(md5(inner+cr)+RD)، الـ RD بيتقرا قبلها على طول). لو فشل: مفيش تجربة من غير AD —
+  /// بس لو الجلسة واقعة: دخول تاني مرة واحدة ونفس الطلب بـ AD جديد (القايمة كاملة — تكراره آمن).
+  Future<Map<String, dynamic>> _sendDac(Map<String, String> req) async {
+    final r1 = await _postDac(req, withAd: true);
+    if (_okRes(r1)) return r1;
+    final ok = await isLoggedIn().catchError((_) => false);
+    if (!ok && await relogin()) {
+      AppLog.add('ACL', 'setDeviceAccessControlList رجع «${r1['result']}» والجلسة كانت واقعة → دخلت تاني وهبعت نفس الطلب مرة واحدة');
+      return _postDac(req, withAd: true);
+    }
+    AppLog.add('ACL', 'setDeviceAccessControlList بـ AD رجع «${r1['result']}» (الجلسة ${ok ? 'شغالة' : 'واقعة والدخول فشل'}) — وقفت، مفيش تجربة تانية');
+    return r1;
+  }
+
+  Future<Map<String, dynamic>> _postDac(Map<String, String> req, {required bool withAd}) async {
+    final body = zteDacBody(req);
+    if (withAd) {
+      final info = await get(['wa_inner_version', 'cr_version', 'RD']).catchError((_) => <String, dynamic>{});
+      final inner = '${info['wa_inner_version'] ?? ''}'.isEmpty ? innerVersion : '${info['wa_inner_version']}';
+      final cr = '${info['cr_version'] ?? ''}'.isEmpty ? crVersion : '${info['cr_version']}';
+      final rd = '${info['RD'] ?? ''}';
+      if (rd.isNotEmpty && inner.isNotEmpty) body['AD'] = md5Hex(md5Hex('$inner$cr') + rd);
+    }
+    AppLog.add('ACL', 'POST (${withAd ? 'بـ AD' : 'من غير AD'}) ${zteDacLogLine(body)}');
+    final r = await _c
+        .post(Uri.parse('$base/goform/goform_set_cmd_process'),
+            headers: {..._headers, 'Origin': base, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'}, body: body)
+        .timeout(const Duration(seconds: 12));
+    _takeCookie(r);
+    final txt = utf8.decode(r.bodyBytes, allowMalformed: true);
+    AppLog.add('ACL', '← ${r.statusCode} $txt');
+    try {
+      final d = jsonDecode(txt);
+      if (d is Map<String, dynamic>) return d;
+    } catch (_) {}
+    return {'result': txt};
+  }
+
+  /// دخول تاني بالباسورد المحفوظ (مرة واحدة بس — الراوتر بيقفل بعد كام غلطة)
+  Future<bool> relogin() async {
+    final pw = await Store.routerPassword();
+    if (pw == null || pw.isEmpty) return false;
+    try {
+      final res = await login(pw, force: schemeFromName(Store.loginScheme)).timeout(const Duration(seconds: 15));
+      return res.ok;
+    } catch (_) {
+      return false;
+    }
+  }
 
   static bool _okRes(Map<String, dynamic> r) => '${r['result']}' == 'success' || '${r['result']}' == '0';
 
@@ -23397,4 +23502,354 @@ class _LinkBarPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _LinkBarPainter o) => o.data != data || o.selected != selected;
+}
+
+
+// ---------------- 2026-12-01: قايمة «المحظورين» ----------------
+// الجهاز المحظور على الراوتر بيفصل ويختفي من قايمة الأجهزة، فمكانش ينفع تفكّه من التطبيق.
+// القايمة دي بتقرا قايمة الراوتر نفسها (queryDeviceAccessControlList — نفس قراية الحظر) + قايمة الأكسس لو متسجل،
+// وبتعرض كل جهاز محظور حتى لو مش متوصل، وجنبه «فك الحظر» بنفس طريق الفك العادي.
+
+/// أزواج (MAC، الاسم على الراوتر) من القايمة السودا — بنفس تقسيم zteDacRequest بالظبط (الاسم رقم i للـ MAC رقم i). (pure)
+List<({String mac, String routerName})> zteBlackEntries(ZteAcl a) {
+  final macs = zteDacSplit(a.rawBlack);
+  final names = zteDacSplit(a.rawBlackNames);
+  final out = <({String mac, String routerName})>[];
+  final seen = <String>{};
+  for (var i = 0; i < macs.length; i++) {
+    final m = normMac(macs[i].trim());
+    if (m.length != 17 || !seen.add(m)) continue;
+    out.add((mac: m, routerName: i < names.length ? names[i].trim() : ''));
+  }
+  return out;
+}
+
+/// أول اسم مش فاضي من المرشحين بالترتيب، وإلا الـ MAC. (pure)
+String blockedPickName(List<String?> candidates, String mac) {
+  for (final c in candidates) {
+    final t = (c ?? '').trim();
+    if (t.isNotEmpty) return t;
+  }
+  return normMac(mac);
+}
+
+class BlockedItem {
+  final String mac;
+  bool zte, toto;
+  String routerName, totoName;
+  BlockedItem(this.mac, {this.zte = false, this.toto = false, this.routerName = '', this.totoName = ''});
+  String get whereAr => zte && toto ? 'الراوتر + الأكسس' : (zte ? 'الراوتر' : 'الأكسس');
+}
+
+/// يدمج قايمة الراوتر وقايمة الأكسس في صف واحد لكل MAC (الراوتر الأول بترتيبه، وبعدين الأكسس). (pure)
+List<BlockedItem> mergeBlocked(List<({String mac, String routerName})> zte, List<({String mac, String name})> toto) {
+  final by = <String, BlockedItem>{};
+  final order = <String>[];
+  for (final e in zte) {
+    final m = normMac(e.mac);
+    if (m.length != 17) continue;
+    final it = by.putIfAbsent(m, () {
+      order.add(m);
+      return BlockedItem(m);
+    });
+    it.zte = true;
+    if (it.routerName.isEmpty) it.routerName = e.routerName;
+  }
+  for (final e in toto) {
+    final m = normMac(e.mac);
+    if (m.length != 17) continue;
+    final it = by.putIfAbsent(m, () {
+      order.add(m);
+      return BlockedItem(m);
+    });
+    it.toto = true;
+    if (it.totoName.isEmpty) it.totoName = e.name.trim();
+  }
+  return [for (final m in order) by[m]!];
+}
+
+class BlockedListPage extends StatefulWidget {
+  final ZteRouter? router;
+  const BlockedListPage({super.key, required this.router});
+  @override
+  State<BlockedListPage> createState() => _BlockedListPageState();
+}
+
+class _BlockedListPageState extends State<BlockedListPage> {
+  bool loading = true, busy = false;
+  String msg = '';
+  String totoMsg = '';
+  ZteAcl? acl;
+  TotoHeadless? toto;
+  List<BlockedItem> items = [];
+  String myMac = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    toto?.close();
+    super.dispose();
+  }
+
+  /// MAC → جهاز «استهلاك الأجهزة» اللي القطع بتاعه عامل الحظر ده (أي طريق)
+  ({LinkDev dev, bool owned, Set<String> routes})? _cutOf(String mac) {
+    final m = normMac(mac);
+    for (final d in LinkUsage.allDevs()) {
+      final r = LinkCut.rec(d.id);
+      if (r == null) continue;
+      var owned = false;
+      final routes = <String>{};
+      for (final x in (r['b'] as List? ?? const [])) {
+        if (x is Map && normMac('${x['m']}') == m) {
+          routes.add('${x['v']}');
+          if (x['o'] == true) owned = true;
+        }
+      }
+      if (routes.isNotEmpty) return (dev: d, owned: owned, routes: routes);
+    }
+    return null;
+  }
+
+  List<BlockRule> _rulesOf(String mac) => Schedule.rules.where((r) => normMac(r.mac) == normMac(mac)).toList();
+
+  String _name(BlockedItem it) {
+    final m = it.mac;
+    final cut = _cutOf(m);
+    final rules = _rulesOf(m);
+    final cache = NameCache.of(m);
+    final hist = DeviceHistory.all[m];
+    return blockedPickName([
+      Store.deviceNames[m],
+      cut?.dev.name,
+      rules.isEmpty ? null : rules.first.name,
+      cache?.name,
+      hist?.name,
+      isBadHostName(it.routerName) ? null : it.routerName,
+      it.totoName,
+      it.routerName,
+    ], m);
+  }
+
+  String _whyAr(BlockedItem it) {
+    final cut = _cutOf(it.mac);
+    if (cut != null && cut.owned) return 'اتقطع علشان خلص الحد (استهلاك الأجهزة)';
+    final rules = _rulesOf(it.mac).where((r) => r.enabled).toList();
+    final now = DateTime.now();
+    if (rules.any((r) => r.activeAt(now))) return 'مواعيد الحظر (الميعاد شغال دلوقتي)';
+    if (Schedule.applied.contains(it.mac)) return 'مواعيد الحظر';
+    return 'حظر يدوي';
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      loading = true;
+      msg = '';
+    });
+    final r = widget.router;
+    var zte = <({String mac, String routerName})>[];
+    if (r == null) {
+      msg = 'ادخل على الراوتر الأول من صفحة الشبكة علشان أقرا قايمة الراوتر';
+    } else {
+      try {
+        final a = await r.readAcl();
+        acl = a;
+        zte = zteBlackEntries(a);
+        if (a.kind == 'unknown') msg = 'وضع فلتر الـ MAC على الراوتر «${a.modeRaw}» مش معروف — مش هغيّر حاجة. ابعتلي السجل.';
+      } catch (e) {
+        msg = 'مقدرتش أقرا قايمة الراوتر: $e';
+      }
+      try {
+        final me = (await r.getOne('user_ip_addr')).trim();
+        if (me.isNotEmpty) {
+          final st = await r.stations();
+          myMac = normMac(st.firstWhere((s) => s.ip.trim() == me, orElse: () => RouterStation(mac: "", ip: "", hostname: "", connectTime: "", wifi: false)).mac);
+        }
+      } catch (_) {}
+    }
+    // الأكسس (لو متسجل): نفس قراية القطع التلقائي (TotoHeadless) — مفيش أوامر جديدة
+    final totoL = <({String mac, String name})>[];
+    totoMsg = '';
+    if (TotoStore.ip.isNotEmpty) {
+      toto?.close();
+      toto = null;
+      final o = await TotoHeadless.open().catchError((e) => (t: null, err: '$e'));
+      toto = o.t;
+      final a = toto?.acl;
+      if (o.err != null) {
+        totoMsg = 'الأكسس: ${o.err}';
+      } else if (a == null) {
+        totoMsg = 'الأكسس: ملقتش صفحة التحكم بالـ MAC';
+      } else if (a.mode == 'deny') {
+        for (final c in a.entries) {
+          totoL.add((mac: c.mac, name: c.name));
+        }
+      } else if (a.mode == 'allow') {
+        // نظام «المسموح بس»: أي جهاز مش في القايمة ممنوع — منقدرش نعدّهم كلهم.
+        // بنعرض بس اللي القطع التلقائي شاله من قايمة المسموح.
+        for (final d in LinkUsage.allDevs()) {
+          for (final x in linkCutOwned(LinkCut.rec(d.id))) {
+            if (x['v'] == 'toto' && toto!.blocked('${x['m']}') == true) totoL.add((mac: '${x['m']}', name: d.name));
+          }
+        }
+        totoMsg = 'الأكسس شغال بنظام «المسموح بس» — هنا بيظهر بس اللي التطبيق شاله من قايمة المسموح. الباقي من صفحة الأكسس.';
+      }
+    }
+    items = mergeBlocked(zte, totoL);
+    AppLog.add('ACL', 'المحظورين: راوتر=${zte.length} أكسس=${totoL.length} • ${items.map((e) => '${e.mac}(${e.whereAr})').join(', ')}');
+    if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _unblock(BlockedItem it) async {
+    final r = widget.router;
+    final name = _name(it);
+    final cut = _cutOf(it.mac);
+    final rules = _rulesOf(it.mac).where((x) => x.enabled).toList();
+    final now = DateTime.now();
+    final activeRule = rules.where((x) => x.activeAt(now)).toList();
+    final lines = <String>['تفك الحظر عن «$name»؟', 'محظور على: ${it.whereAr}'];
+    if (cut != null && cut.owned) {
+      lines.add('\nده اتقطع عنه النت علشان خلص الحد. هرجّعه زي زرار «رجّع النت»: مش هيتقطع تاني لحد الباقة الجاية إلا لو غيّرت الحد.');
+    }
+    if (rules.isNotEmpty) {
+      lines.add(activeRule.isNotEmpty
+          ? '\nعليه ميعاد حظر شغال دلوقتي (${fmtMin(activeRule.first.from)} - ${fmtMin(activeRule.first.to)}). لو فكّيته بس، التطبيق هيحظره تاني أول ما صفحة الشبكة تتحدّث. علشان يفضل شغال: «فك ووقّف الميعاد».'
+          : '\nعليه ميعاد حظر — هيتحظر تاني في الميعاد الجاي. علشان ده ميحصلش: «فك ووقّف الميعاد».');
+    }
+    if (it.zte && acl != null && acl!.kind == 'off') lines.add('\n(فلتر الـ MAC على الراوتر مقفول دلوقتي، يعني الجهاز مش ممنوع فعلًا — الفك هيشيله من القايمة بس.)');
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('فك الحظر'),
+        content: SingleChildScrollView(child: Text(lines.join('\n'))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d), child: const Text('إلغاء')),
+          if (rules.isNotEmpty) TextButton(onPressed: () => Navigator.pop(d, 'stop'), child: const Text('فك ووقّف الميعاد')),
+          FilledButton(onPressed: () => Navigator.pop(d, 'go'), child: Text(rules.isNotEmpty ? 'فك بس' : 'فك الحظر')),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return;
+    setState(() => busy = true);
+    final res = <String>[];
+    var ok = true;
+    try {
+      if (choice == 'stop') {
+        final all = Schedule.rules;
+        for (final x in all) {
+          if (normMac(x.mac) == it.mac) x.enabled = false;
+        }
+        await Schedule.save(all);
+        await Schedule.setApplied(Schedule.applied.difference({it.mac}));
+        res.add('ميعاد الحظر بتاعه اتوقف (تقدر تشغّله تاني من «مواعيد الحظر»)');
+      } else if (rules.isNotEmpty) {
+        await Schedule.setApplied(Schedule.applied.difference({it.mac}));
+      }
+      // 1) لو القطع التلقائي هو اللي حظره: نفس «رجّع النت» (بيسجّل إنه اترجّع بإيدك للباقة دي)
+      if (cut != null && cut.owned) {
+        final m = await LinkCut.manualRestore(cut.dev, router: r).catchError((e) => '$e');
+        res.add(m);
+      }
+      // 2) اللي لسه محظور (حظر يدوي أو اتعمل قبل القطع): فك عادي بنفس طريق صف الجهاز
+      if (it.zte && r != null) {
+        final now = await r.readAcl();
+        if (now.black.contains(it.mac)) {
+          final z = await r.blockDevice(it.mac, name, false);
+          res.add('الراوتر: ${z.msg}');
+          if (!z.ok) ok = false;
+        } else {
+          res.add('الراوتر: اتفك ✓');
+        }
+      } else if (it.zte && r == null) {
+        res.add('الراوتر: مش داخل عليه');
+        ok = false;
+      }
+      if (it.toto) {
+        final t = toto;
+        if (t == null) {
+          res.add('الأكسس: ${totoMsg.isEmpty ? 'مش متاح' : totoMsg}');
+          ok = false;
+        } else {
+          await t.read();
+          if (t.blocked(it.mac) == false) {
+            res.add('الأكسس: راجع ✓');
+          } else {
+            final a = await t.apply(it.mac, name, false);
+            res.add('الأكسس: ${a.msg}');
+            if (!a.ok) ok = false;
+          }
+        }
+      }
+    } catch (e) {
+      ok = false;
+      res.add('خطأ: $e');
+    }
+    AppLog.add('ACL', 'فك من قايمة المحظورين ${it.mac} ($choice): ${res.join(' | ')}');
+    if (!mounted) return;
+    setState(() => busy = false);
+    await showDialog(context: context, builder: (d) => AlertDialog(title: Text(ok ? 'تمام' : 'متمش كله'), content: Text(res.join('\n'))));
+    await _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(items.isEmpty ? 'المحظورين' : 'المحظورين (${items.length})'), actions: [
+        IconButton(onPressed: loading || busy ? null : _load, icon: const Icon(Icons.refresh_rounded), tooltip: 'حدّث'),
+      ]),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(padding: const EdgeInsets.fromLTRB(12, 8, 12, 24), children: [
+                if (msg.isNotEmpty) Padding(padding: const EdgeInsets.all(8), child: Text(msg, style: const TextStyle(color: Colors.orangeAccent))),
+                if (acl != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                    child: Text('فلتر الراوتر: ${acl!.kindAr}', style: const TextStyle(fontSize: 12, color: kMuted)),
+                  ),
+                if (totoMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(8, 0, 8, 6), child: Text(totoMsg, style: const TextStyle(fontSize: 12, color: kMuted))),
+                if (busy) const LinearProgressIndicator(),
+                if (items.isEmpty && msg.isEmpty)
+                  const Padding(padding: EdgeInsets.all(32), child: Center(child: Text('مفيش أجهزة محظورة', style: TextStyle(color: kMuted)))),
+                for (final it in items) _row(it),
+              ]),
+            ),
+    );
+  }
+
+  Widget _row(BlockedItem it) {
+    final name = _name(it);
+    final hist = DeviceHistory.all[it.mac];
+    final online = hist != null && DateTime.now().millisecondsSinceEpoch - hist.last < 10 * 60000;
+    final rn = it.routerName.isNotEmpty && it.routerName != name ? '\nالاسم على الراوتر: ${it.routerName}' : '';
+    final seen = hist == null ? '' : '\nآخر مرة اتشاف: ${dayKeyOf(hist.last)} ${hhmm(hist.last)}';
+    final me = myMac.isNotEmpty && myMac == it.mac;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Icon(Icons.block_rounded, color: online ? Colors.orangeAccent : Colors.redAccent, size: 20),
+            const SizedBox(width: 8),
+            Expanded(child: Text(me ? '$name (الموبايل ده)' : name, style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis, maxLines: 2)),
+          ]),
+          const SizedBox(height: 4),
+          Text('${it.mac}\nمحظور على: ${it.whereAr} • ${_whyAr(it)}$rn$seen', style: const TextStyle(fontSize: 12, color: kMuted)),
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton.icon(
+              onPressed: busy ? null : () => _unblock(it),
+              icon: const Icon(Icons.lock_open_rounded, size: 18, color: Colors.green),
+              label: const Text('فك الحظر'),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
 }
