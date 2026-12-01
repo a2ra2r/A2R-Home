@@ -648,7 +648,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       st = d.st;
       routerListOk = d.stations.isNotEmpty;
       routerIps = {for (final s in d.stations) s.ip};
-      shared = sharedMacsOf(d.stations, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs);
+      shared = sharedMacsOf(d.stations, apIp: TotoStore.ip, apSelfMacs: TotoStore.knownApMacs);
       for (final h in d.hosts) {
         hosts[h.ip] = h;
       }
@@ -824,16 +824,21 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         }
         routerListOk = list.isNotEmpty;
         routerIps = {for (final s in list) if (s.ip.isNotEmpty) s.ip};
-        shared = sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs);
+        shared = sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.learnAp(list));
+        // 2026-12-01: MAC الموبايل ده على الراوتر (لو مش MAC الأكسس) — علشان يبقى صف واحد في كل حتة
+        final myIp = net?.ip ?? '';
+        for (final s in list) {
+          if (myIp.isNotEmpty && s.ip == myIp && s.mac.isNotEmpty && !shared.contains(normMac(s.mac))) await DevAlias.addMe(s.mac);
+        }
         try {
           final a = await router!.readAcl();
           acl = a;
           blockedMacs = a.activeBlocked;
         } catch (_) {}
-        unawaited(DeviceWatch.update({for (final s in list) s.mac.isNotEmpty ? s.mac : s.ip}));
+        unawaited(DeviceWatch.update(watchPresentKeys(list)));
         unawaited(NewDevAlert.check(list));
         for (final s in list) {
-          if (s.ip.isEmpty) continue; // v7: من غير عنوان = مش متصل فعلًا (كان بيعمل جهاز تاني بالـ MAC)
+          if (s.ip.isEmpty || s.ip == '0.0.0.0') continue; // v7: من غير عنوان = مش متصل فعلًا (كان بيعمل جهاز تاني بالـ MAC)
           final h = hosts.putIfAbsent(s.ip, () => LanHost(s.ip, source: 'router'));
           h.mac = s.mac;
           h.miss = 0;
@@ -879,7 +884,12 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     _checkNew(before);
     // v4: سجل الأجهزة + الباقة + المواعيد
     try {
-      await DeviceHistory.update([for (final h in hosts.values) (key: _key(h), name: _nameInfo(h).guess ? '' : label(h), ip: h.ip)]);
+      // 2026-12-01: الصفوف اللي هي نفس جهاز تاني متتسجلش لوحدها، ومفتاح الجهاز اللي ليه أكتر من MAC واحد
+      final fold = _fold;
+      await DeviceHistory.update([
+        for (final h in hosts.values)
+          if (!fold.containsKey(h.ip)) (key: _histKey(h), name: _nameInfo(h).guess ? '' : (_route(h) == 'me' ? _plainName(h) : label(h)), ip: h.ip)
+      ]);
       if (router != null) {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
         await Quota.sample(total);
@@ -955,12 +965,15 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
 
   void _checkNew(Set<String> before) {
     final known = Store.knownDevices;
+    final fold = _fold;
     final keys = hosts.values.map((h) => h.mac.isNotEmpty ? h.mac : h.ip).toList();
     if (known.isEmpty) {
       Store.addKnown(keys);
       return;
     }
-    final fresh = hosts.values.where((h) => !known.contains(h.mac.isNotEmpty ? h.mac : h.ip) && h.ip != net?.ip).toList();
+    // 2026-12-01: نفس جهاز تاني (اتنقل بين الشبكتين) أو MAC تاني لجهاز معروف = مش جديد
+    bool knownAlias(LanHost h) => h.mac.isNotEmpty && DevAlias.expand([h.mac]).any((m) => known.contains(m) || known.contains(m.toLowerCase()));
+    final fresh = hosts.values.where((h) => !known.contains(h.mac.isNotEmpty ? h.mac : h.ip) && h.ip != net?.ip && !fold.containsKey(h.ip) && !knownAlias(h)).toList();
     for (final h in fresh) {
       h.isNew = true;
       final n = label(h);
@@ -970,6 +983,24 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   }
 
   String label(LanHost h) => _nameInfo(h).name;
+
+  /// الاسم من غير «(الموبايل ده)»
+  String _plainName(LanHost h) {
+    final c = Store.deviceNames[_key(h)] ?? Store.deviceNames[h.ip];
+    if (c != null && c.trim().isNotEmpty) return c;
+    return isBadHostName(h.name) ? '' : h.name;
+  }
+
+  /// 2026-12-01: صفوف هي نفس جهاز تاني (عنوان ← عنوان الصف الأساسي)
+  Map<String, String> get _fold => foldDupRows([for (final h in hosts.values) (ip: h.ip, mac: h.mac, host: h.name)],
+      shared: shared, myIp: net?.ip ?? '', groups: DevAlias.groups, meMacs: DevAlias.me, apart: DevAlias.apart);
+
+  /// مفتاح «سجل الأجهزة»: نفس الجهاز = نفس المفتاح حتى لو ليه أكتر من MAC
+  String _histKey(LanHost h) {
+    if (_route(h) == 'me' && DevAlias.me.isNotEmpty) return DevAlias.canon(DevAlias.me.first);
+    final k = _key(h);
+    return k.length == 17 ? DevAlias.canon(k) : k;
+  }
 
   /// v7: مفتاح الجهاز — الـ MAC لو بتاعه لوحده، العنوان لو الـ MAC مشترك (MAC الأكسس)
   String _key(LanHost h) => devKeyOf(h.mac, h.ip, shared);
@@ -982,9 +1013,9 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     final names = Store.deviceNames;
     final k = _key(h);
     final custom = names[k] ?? names[h.ip];
-    if (custom != null && custom.trim().isNotEmpty) return (name: custom, src: 'custom', guess: false);
     final r = _route(h);
-    if (r == 'me') return (name: 'الموبايل ده', src: '', guess: false);
+    if (custom != null && custom.trim().isNotEmpty) return (name: r == 'me' ? meLabel(custom) : custom, src: 'custom', guess: false);
+    if (r == 'me') return (name: meLabel(custom ?? h.name), src: '', guess: false);
     if (r == 'gw') return (name: 'الراوتر ZTE', src: '', guess: false);
     if (r == 'apSelf') return (name: 'الأكسس TOTOLINK', src: '', guess: false);
     final stb = _stbName(h);
@@ -1023,7 +1054,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         _ => 'unknown',
       };
 
-  bool _blocked(LanHost h) => h.mac.isNotEmpty && blockedMacs.contains(normMac(h.mac));
+  bool _blocked(LanHost h) => h.mac.isNotEmpty && (blockedMacs.contains(normMac(h.mac)) || (!_sharedMac(h) && DevAlias.expand([h.mac]).any(blockedMacs.contains)));
 
   /// 2026-12-01: عدد المحظورين على الراوتر (من آخر قراية لقايمة الراوتر) — والمحظورين اللي مش متوصلين (مش ظاهرين في الأجهزة)
   int get blockedCount => acl == null ? blockedMacs.length : zteBlackEntries(acl!).length;
@@ -1036,7 +1067,13 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final all = hosts.values.toList()..sort((a, b) => ipNum(a.ip).compareTo(ipNum(b.ip)));
+    // 2026-12-01: الجهاز اللي اتنقل بين الراوتر والأكسس (أو ليه أكتر من MAC) = صف واحد
+    final fold = _fold;
+    _folded = {};
+    for (final e in fold.entries) {
+      (_folded[e.value] ??= []).add(e.key);
+    }
+    final all = hosts.values.where((h) => !fold.containsKey(h.ip)).toList()..sort((a, b) => ipNum(a.ip).compareTo(ipNum(b.ip)));
     final routes = {for (final h in all) h.ip: _route(h)};
     final groups = <String, List<LanHost>>{'direct': [], 'ap': [], 'unknown': []};
     for (final h in all) {
@@ -1436,8 +1473,12 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     }
   }
 
+  /// عنوان الصف الأساسي ← العناوين اللي اتدمجت فيه (من آخر build)
+  Map<String, List<String>> _folded = {};
+
   Widget _hostTile(LanHost h, [String? routeArg]) {
     final route = routeArg ?? _route(h);
+    final merged = _folded[h.ip] ?? const <String>[];
     final isMe = route == 'me';
     final type = _type(h);
     final blocked = _blocked(h);
@@ -1460,6 +1501,9 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       // فكان بيطلع «0 دقيقة» غلط — اتشال. أول وآخر مرة الجهاز ظهر موجودين في «سجل الأجهزة».
       if (!ni.guess && ni.src.isNotEmpty && ni.src != 'custom') 'الاسم ${kNameSrcAr[ni.src] ?? ni.src}',
     ].join(' • ');
+    final line3 = merged.isEmpty
+        ? ''
+        : '\nنفس الجهاز: ${merged.map((ip) => '\u2066$ip\u2069${_sharedMac(hosts[ip] ?? LanHost(ip)) ? ' (عنوانه وهو على الأكسس)' : ''}').join('، ')}';
     return Card(
       child: ListTile(
         leading: CircleAvatar(
@@ -1476,7 +1520,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
           if (blocked) const Padding(padding: EdgeInsets.only(right: 6), child: Text('محظور', style: TextStyle(color: Colors.redAccent, fontSize: 12))),
           if (allowed) const Padding(padding: EdgeInsets.only(right: 6), child: Text('مسموح', style: TextStyle(color: Colors.greenAccent, fontSize: 12))),
         ]),
-        subtitle: Text('$line1\n$line2', style: const TextStyle(fontSize: 12)),
+        subtitle: Text('$line1\n$line2$line3', style: const TextStyle(fontSize: 12)),
         isThreeLine: true,
         onTap: () => _hostSheet(h, blocked, isMe),
       ),
@@ -1578,6 +1622,14 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         r = await router!.blockDevice(h.mac, label(h), true, enableBlack: true);
       }
       AppLog.add('ACL', 'نتيجة ${blocked ? 'فك' : 'حظر'} ${h.mac}: ${r.ok} ${r.msg}');
+      // 2026-12-01: نفس الجهاز بـ MAC تاني (اتربطوا) → نفس الحظر/الفك
+      if (r.ok) {
+        for (final a in DevAlias.expand([h.mac]).difference({normMac(h.mac)})) {
+          if (shared.contains(a)) continue;
+          final x = await router!.blockDevice(a, label(h), !blocked, waitGone: false);
+          AppLog.add('ACL', '  + نفس الجهاز $a: ${x.ok} ${x.msg}');
+        }
+      }
       if (mounted) {
         await showDialog(context: context, builder: (d) => AlertDialog(title: Text(r.ok ? 'تمام' : 'متمش'), content: Text(r.msg)));
       }
@@ -1607,6 +1659,90 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         return Icons.person_pin;
       default:
         return Icons.devices_other;
+    }
+  }
+
+  /// 2026-12-01: «ده نفس الجهاز» / «افصلهم»
+  List<Widget> _aliasTiles(BuildContext c, LanHost h, bool isMe) {
+    final m = h.mac.isEmpty ? '' : normMac(h.mac);
+    final own = m.length == 17 && !_sharedMac(h);
+    final merged = _folded[h.ip] ?? const <String>[];
+    final grp = own ? aliasGroupOf(DevAlias.groups, m).difference({m}) : <String>{};
+    return [
+      if (merged.isNotEmpty)
+        ListTile(
+          leading: const Icon(Icons.call_split_rounded),
+          title: const Text('دول أجهزة مختلفة — افصلهم'),
+          subtitle: Text('اتجمعوا في صف واحد: ${merged.join('، ')}'),
+          onTap: () async {
+            Navigator.pop(c);
+            for (final ip in merged) {
+              final x = hosts[ip];
+              await DevAlias.setApart(x != null && x.mac.isNotEmpty && !_sharedMac(x) ? normMac(x.mac) : 'ip:$ip', true);
+            }
+            if (mounted) setState(() {});
+          },
+        ),
+      if (own && !isMe)
+        ListTile(
+          leading: const Icon(Icons.merge_rounded),
+          title: const Text('ده نفس جهاز تاني (بـ MAC تاني)…'),
+          subtitle: const Text('الموبايلات ممكن تاخد MAC مختلف لكل شبكة — اربطهم يبقوا جهاز واحد في كل حتة'),
+          onTap: () async {
+            Navigator.pop(c);
+            await _pickSame(h);
+          },
+        ),
+      if (own && grp.isNotEmpty)
+        ListTile(
+          leading: const Icon(Icons.link_off_rounded),
+          title: const Text('افصله عن الـ MACs التانية'),
+          subtitle: Text(grp.join('، ')),
+          onTap: () async {
+            Navigator.pop(c);
+            await DevAlias.unlink(m);
+            if (mounted) setState(() {});
+          },
+        ),
+    ];
+  }
+
+  Future<void> _pickSame(LanHost h) async {
+    final m = normMac(h.mac);
+    final names = Store.deviceNames;
+    final hist = DeviceHistory.all;
+    final cands = <String, String>{
+      for (final x in hosts.values)
+        if (x.mac.isNotEmpty && !_sharedMac(x) && normMac(x.mac) != m) normMac(x.mac): label(x),
+      for (final e in hist.entries)
+        if (e.key.length == 17 && e.key != m && !shared.contains(e.key)) e.key: names[e.key] ?? (e.value.name.isEmpty ? e.key : e.value.name),
+    };
+    if (DevAlias.me.isNotEmpty) cands['me'] = 'الموبايل ده';
+    final pick = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          ListTile(title: Text('«${label(h)}» هو نفس:'), subtitle: Text(m)),
+          for (final e in cands.entries)
+            ListTile(
+              leading: Icon(e.key == 'me' ? Icons.person_pin : Icons.devices_other, color: kGold),
+              title: Text(e.value),
+              subtitle: e.key == 'me' ? null : Text(e.key),
+              onTap: () => Navigator.pop(c, e.key),
+            ),
+        ]),
+      ),
+    );
+    if (pick == null) return;
+    if (pick == 'me') {
+      await DevAlias.addMe(m);
+    } else {
+      await DevAlias.link(m, pick);
+    }
+    if (mounted) {
+      toast(context, 'اتربطوا ✓ — هيبقوا جهاز واحد في القايمة والسجل والحظر وحد الوقت');
+      setState(() {});
     }
   }
 
@@ -1643,6 +1779,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             Navigator.pop(c);
             _ping(h.ip);
           }),
+          ..._aliasTiles(c, h, isMe),
           if (!isMe)
             ListTile(
               leading: Icon(DeviceWatch.has(h.mac.isNotEmpty ? h.mac : h.ip) ? Icons.visibility_off_rounded : Icons.visibility_rounded, color: kGold),
@@ -7405,7 +7542,278 @@ List<String> pruneHostsV7(Map<String, LanHost> hosts, {Set<String>? routerIps, S
   return gone;
 }
 
-/// اسم «ضعيف»: الراوتر/الجهاز بيبعته بس مش بيقول الجهاز إيه (android-1a2b3c… / Galaxy-xxxx العشوائي)
+// ======== 2026-12-01: جهاز واحد لكل جهاز حقيقي حتى لو اتنقل بين الراوتر والأكسس ========
+// - MAC الأكسس (اللي الأجهزة اللي وراه بتظهر بيه على الراوتر) بنتعرف عليه حتى من غير قراية صفحة الأكسس.
+// - صف «قديم» على MAC الأكسس بنفس اسم جهاز موجود مباشر = نفس الجهاز (عنوانه القديم وهو على الأكسس) → صف واحد.
+// - MACs كتير لنفس الجهاز (موبايل بياخد MAC عشوائي مختلف لكل شبكة): بتتربط («ده نفس الجهاز») وتتحفظ.
+
+/// أول 3 خانات MAC الشركة اللي بتصنع TOTOLINK (Zioncom) — من سجلاتك: الأكسس على الراوتر 78:44:76:…
+const Set<String> kApOuiPrefixes = {'78:44:76'};
+
+/// MACs الأكسس من قايمة الراوتر (pure): MAC على عنوان الأكسس، MAC على عنوانين أو أكتر،
+/// و(لو في أكسس متسجل) MAC من شركة TOTOLINK
+Set<String> apMacsFromStations(List<RouterStation> list, {String apIp = '', bool apConfigured = false}) {
+  final ips = <String, Set<String>>{};
+  for (final s in list) {
+    if (s.mac.isEmpty) continue;
+    ips.putIfAbsent(normMac(s.mac), () => <String>{}).add(s.ip);
+  }
+  return {
+    for (final e in ips.entries)
+      if (e.key.length == 17 &&
+          ((apIp.isNotEmpty && e.value.contains(apIp)) || e.value.where((i) => i.isNotEmpty && i != '0.0.0.0').length >= 2 || (apConfigured && kApOuiPrefixes.contains(e.key.substring(0, 8)))))
+        e.key,
+  };
+}
+
+String _hostKey(String h) => isBadHostName(h) ? '' : h.trim().toLowerCase();
+
+/// مجموعات الـ MACs (pure): تنضيف + دمج المجموعات اللي فيها MAC مشترك
+List<Set<String>> aliasNormalize(Iterable<Iterable<String>> raw) {
+  final out = <Set<String>>[];
+  for (final g in raw) {
+    final s = {for (final m in g) if (normMac(m).length == 17) normMac(m)};
+    if (s.isEmpty) continue;
+    final hits = out.where((o) => o.intersection(s).isNotEmpty).toList();
+    for (final h in hits) {
+      s.addAll(h);
+      out.remove(h);
+    }
+    out.add(s);
+  }
+  return [for (final g in out) if (g.length >= 2) g];
+}
+
+/// يربط MACين (pure). [banned] = MACs مشتركة (الأكسس) — عمرها ما تتربط بجهاز
+List<Set<String>> aliasLink(List<Set<String>> groups, String a, String b, {Set<String> banned = const {}}) {
+  final x = normMac(a), y = normMac(b);
+  if (x.length != 17 || y.length != 17 || x == y || banned.contains(x) || banned.contains(y)) return groups;
+  return aliasNormalize([...groups, {x, y}]);
+}
+
+/// يفصل MAC عن مجموعته (pure)
+List<Set<String>> aliasUnlink(List<Set<String>> groups, String mac) {
+  final m = normMac(mac);
+  return aliasNormalize([for (final g in groups) g.where((x) => x != m)]);
+}
+
+Set<String> aliasGroupOf(List<Set<String>> groups, String mac) {
+  final m = normMac(mac);
+  for (final g in groups) {
+    if (g.contains(m)) return {...g};
+  }
+  return m.length == 17 ? {m} : <String>{};
+}
+
+/// كل الـ MACs بتاعة نفس الأجهزة (pure)
+Set<String> aliasExpand(List<Set<String>> groups, Iterable<String> macs) => {for (final m in macs) ...aliasGroupOf(groups, m)};
+
+/// MAC ثابت للمجموعة (أصغر واحد بالترتيب) — مفتاح السجل/الحظر (pure)
+String aliasCanon(List<Set<String>> groups, String mac) {
+  final g = aliasGroupOf(groups, mac);
+  if (g.isEmpty) return mac;
+  return (g.toList()..sort()).first;
+}
+
+/// صف في قايمة الأجهزة (للدمج)
+typedef DevRow = ({String ip, String mac, String host});
+
+/// 2026-12-01 (pure): الصفوف اللي هي نفس جهاز تاني → عنوان الصف ← عنوان الصف اللي هيتدمج فيه.
+/// 1) MACين من نفس المجموعة (أو الاتنين بتوع الموبايل ده) → صف واحد (الموبايل ده / اللي ظاهر الأول)
+/// 2) صف على MAC الأكسس [shared] باسم جهاز ظاهر بـ MAC بتاعه = نفس الجهاز (عنوانه وهو على الأكسس — الراوتر بيفضل
+///    شايل آخر اسم عدّى من ورا الأكسس). لو الموبايل ده هو اللي على الأكسس دلوقتي (عنوانه على MAC الأكسس) يبقى هو الأساس.
+/// [apart] = صفوف المستخدم قال «دول جهازين مختلفين» (مفتاح ip:العنوان أو الـ MAC)
+Map<String, String> foldDupRows(List<DevRow> rows,
+    {required Set<String> shared, String myIp = '', List<Set<String>> groups = const [], Set<String> meMacs = const {}, Set<String> apart = const {}}) {
+  final out = <String, String>{};
+  final allGroups = [...groups, if (meMacs.length >= 2) meMacs];
+  String? canonOf(DevRow r) {
+    final m = normMac(r.mac);
+    if (m.length != 17 || shared.contains(m)) return null;
+    if (meMacs.contains(m)) return 'me';
+    return aliasCanon(allGroups, m);
+  }
+
+  bool isApart(DevRow r) => apart.contains('ip:${r.ip}') || (r.mac.isNotEmpty && apart.contains(normMac(r.mac)));
+  final me = rows.where((r) => myIp.isNotEmpty && r.ip == myIp).firstOrNull;
+  // 1) نفس المجموعة
+  final byCanon = <String, DevRow>{};
+  final ordered = [if (me != null) me, ...rows.where((r) => r != me)];
+  for (final r in ordered) {
+    final c = r == me ? 'me' : canonOf(r);
+    if (c == null) continue;
+    final first = byCanon[c];
+    if (first == null) {
+      byCanon[c] = r;
+      // الموبايل ده بـ MAC بتاعه في المجموعة
+      if (r == me && canonOf(r) != null && canonOf(r) != 'me') byCanon[canonOf(r)!] = r;
+    } else if (!isApart(r) && first.ip != r.ip) {
+      out[r.ip] = first.ip;
+    }
+  }
+  // 2) صف MAC الأكسس بنفس اسم جهاز موجود
+  final meHost = me == null ? '' : _hostKey(me.host);
+  final meBehindAp = me != null && shared.contains(normMac(me.mac));
+  for (final r in rows) {
+    if (out.containsKey(r.ip) || r == me || isApart(r)) continue;
+    final m = normMac(r.mac);
+    final hk = _hostKey(r.host);
+    if (hk.isEmpty || isWeakHostName(r.host)) continue;
+    if (shared.contains(m)) {
+      if (me != null && hk == meHost && !meBehindAp) {
+        out[r.ip] = me.ip;
+        continue;
+      }
+      final t = rows.where((x) => x != r && !shared.contains(normMac(x.mac)) && x.mac.isNotEmpty && _hostKey(x.host) == hk && !out.containsKey(x.ip)).firstOrNull;
+      if (t != null) out[r.ip] = t.ip;
+    } else if (meBehindAp && hk == meHost && (meMacs.contains(m) || meMacs.isEmpty)) {
+      // الموبايل ده على الأكسس دلوقتي، والصف المباشر ده بتاعه (قديم)
+      out[r.ip] = me.ip;
+    }
+  }
+  // مفيش سلاسل: كل حاجة تروح للأساس
+  for (final k in out.keys.toList()) {
+    var v = out[k]!;
+    for (var i = 0; i < 5 && out.containsKey(v); i++) {
+      v = out[v]!;
+    }
+    out[k] = v;
+  }
+  out.removeWhere((k, v) => k == v);
+  return out;
+}
+
+/// عملاء الأكسس: صف واحد لكل جهاز (pure)
+List<TotoClient> totoDedupeClients(List<TotoClient> l, List<Set<String>> groups) {
+  final seen = <String>{};
+  final out = <TotoClient>[];
+  for (final c in l) {
+    if (seen.add(aliasCanon(groups, c.mac))) out.add(c);
+  }
+  return out;
+}
+
+/// الموبايل ده: «اسمه (الموبايل ده)» — من غير ما يتكرر
+String meLabel(String name) {
+  final n = name.trim();
+  if (n.isEmpty || n == 'الموبايل ده' || isBadHostName(n) || isWeakHostName(n)) return 'الموبايل ده';
+  return n.contains('(الموبايل ده)') ? n : '$n (الموبايل ده)';
+}
+
+/// اقتراح «ممكن يكون نفس الجهاز» (pure): MAC جديد (مش في مجموعة) باسمه الحقيقي متسجل قبل كده على MAC تاني مش مشترك.
+/// مش بيربط لوحده — اسمين زي بعض ممكن يبقوا موبايلين نفس الموديل.
+String? aliasSuggestFor(String mac, String host, Map<String, Set<String>> namesByMac, {required Set<String> shared, List<Set<String>> groups = const [], Set<String> refused = const {}}) {
+  final m = normMac(mac);
+  final hk = _hostKey(host);
+  if (m.length != 17 || hk.isEmpty || isWeakHostName(host) || shared.contains(m)) return null;
+  for (final e in namesByMac.entries) {
+    final o = normMac(e.key);
+    if (o == m || shared.contains(o) || !e.value.contains(hk)) continue;
+    if (aliasGroupOf(groups, m).contains(o)) return null;
+    if (refused.contains('$m|$o') || refused.contains('$o|$m')) continue;
+    return o;
+  }
+  return null;
+}
+
+/// 2026-12-01: تخزين المجموعات + MACs الموبايل ده + «دول جهازين مختلفين»
+class DevAlias {
+  static const _k = 'dev_alias_v1';
+  static Map<String, dynamic> get _raw => _jsonMap(_k);
+  static Future<void> _save(Map<String, dynamic> m) => Store.p.setString(_k, jsonEncode(m));
+
+  static List<Set<String>> get groups {
+    try {
+      return aliasNormalize([for (final g in (_raw['g'] as List? ?? const [])) [for (final x in g as List) '$x']]);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// MACs الموبايل اللي عليه التطبيق (ممكن أكتر من واحد: واحد لكل شبكة)
+  static Set<String> get me => {for (final x in (_raw['me'] as List? ?? const [])) normMac('$x')};
+  static Set<String> get apart => {for (final x in (_raw['apart'] as List? ?? const [])) '$x'};
+  static Set<String> get refused => {for (final x in (_raw['no'] as List? ?? const [])) '$x'};
+
+  /// المجموعات + الموبايل ده كمجموعة
+  static List<Set<String>> get groupsWithMe => aliasNormalize([...groups, if (me.length >= 2) me]);
+  static Set<String> expand(Iterable<String> macs) {
+    final g = groupsWithMe;
+    final mm = me;
+    final out = aliasExpand(g, macs);
+    if (out.any(mm.contains)) out.addAll(mm);
+    return out;
+  }
+
+  static String canon(String mac) {
+    final m = normMac(mac);
+    final mm = me;
+    if (mm.contains(m)) return (mm.toList()..sort()).first;
+    return aliasCanon(groupsWithMe, m);
+  }
+
+  static Future<void> link(String a, String b) async {
+    final r = _raw;
+    final banned = TotoStore.knownApMacs;
+    final mm = me;
+    // لو واحد منهم بتاع الموبايل ده → التاني كمان
+    if (mm.contains(normMac(a)) || mm.contains(normMac(b))) {
+      if (!banned.contains(normMac(a)) && !banned.contains(normMac(b))) r['me'] = {...mm, normMac(a), normMac(b)}.toList();
+    } else {
+      r['g'] = [for (final g in aliasLink(groups, a, b, banned: banned)) g.toList()];
+    }
+    await _save(r);
+    AppLog.add('ALIAS', 'ربط ${normMac(a)} + ${normMac(b)}');
+  }
+
+  static Future<void> unlink(String mac) async {
+    final r = _raw;
+    final m = normMac(mac);
+    r['g'] = [for (final g in aliasUnlink(groups, m)) g.toList()];
+    r['me'] = me.where((x) => x != m).toList();
+    await _save(r);
+    AppLog.add('ALIAS', 'فصل $m');
+  }
+
+  static Future<bool> addMe(String mac) async {
+    final m = normMac(mac);
+    if (m.length != 17 || TotoStore.knownApMacs.contains(m) || me.contains(m)) return false;
+    final r = _raw;
+    r['me'] = [...me, m];
+    await _save(r);
+    AppLog.add('ALIAS', 'MAC الموبايل ده: $m');
+    return true;
+  }
+
+  static Future<void> setApart(String key, bool on) async {
+    final r = _raw;
+    final s = apart;
+    on ? s.add(key) : s.remove(key);
+    r['apart'] = s.toList();
+    await _save(r);
+  }
+
+  static Future<void> refuse(String a, String b) async {
+    final r = _raw;
+    r['no'] = {...refused, '${normMac(a)}|${normMac(b)}'}.toList();
+    await _save(r);
+  }
+
+  static Map<String, dynamic> get suggestions => Map<String, dynamic>.from(_raw['sug'] as Map? ?? const {});
+  static Future<void> suggest(String mac, String other) async {
+    final r = _raw;
+    final s = suggestions..[normMac(mac)] = normMac(other);
+    r['sug'] = s;
+    await _save(r);
+  }
+
+  static Future<void> dropSuggestion(String mac) async {
+    final r = _raw;
+    final s = suggestions..remove(normMac(mac));
+    r['sug'] = s;
+    await _save(r);
+  }
+}
 bool isWeakHostName(String s) {
   final t = s.trim().toLowerCase();
   return RegExp(r'^android[-_][0-9a-f]{6,}$').hasMatch(t) || RegExp(r'^[0-9a-f]{12,}$').hasMatch(t);
@@ -11400,11 +11808,19 @@ class Schedule {
       final cur = await r.blockList();
       final now = DateTime.now();
       final tlWanted = TimeLimit.blockedNow(now);
-      final wanted = macsBlockedAt(l, now).union(tlWanted);
-      final managed = {...l.map((e) => e.mac), ...TimeLimit.everMacs};
+      // 2026-12-01: كل الـ MACs بتاعة نفس الجهاز (اتربطوا) — من غير MAC الأكسس أبدًا
+      final groups = DevAlias.groupsWithMe;
+      final apM = TotoStore.knownApMacs;
+      final wanted = aliasExpandSafe(groups, macsBlockedAt(l, now).union(tlWanted), apM);
+      final managed = aliasExpandSafe(groups, {...l.map((e) => e.mac), ...TimeLimit.everMacs}, apM);
       final d = scheduleDiff(current: cur.macs.toSet(), wanted: wanted, managed: managed, appliedBySchedule: applied);
       if (d.add.isEmpty && d.remove.isEmpty) return 'مفيش تغيير';
-      final names = {for (final x in TimeLimit.rules) x.mac: x.name, for (final x in l) x.mac: x.name};
+      final names = <String, String>{
+        for (final x in TimeLimit.rules)
+          for (final m in aliasGroupOf(groups, x.mac)) m: x.name,
+        for (final x in l)
+          for (final m in aliasGroupOf(groups, x.mac)) m: x.name,
+      };
       final ok = await r.setBlockedMany(add: {for (final m in d.add) m: names[m] ?? ''}, remove: d.remove);
       if (ok) await setApplied(applied.union(d.add).difference(d.remove));
       final msg = '${ok ? 'تم' : 'الراوتر مأكدش'}: حظر ${d.add.length} / فك ${d.remove.length}';
@@ -11423,6 +11839,21 @@ class Schedule {
       if (router == null) r.close();
     }
   }
+}
+
+/// 2026-12-01 (pure): الـ MACs + باقي MACs نفس الجهاز، من غير MACs الأكسس
+Set<String> aliasExpandSafe(List<Set<String>> groups, Set<String> macs, Set<String> apMacs) =>
+    {...macs.map(normMac), ...aliasExpand(groups, macs).where((m) => !apMacs.contains(m))};
+
+/// 2026-12-01 (pure): مين متصل علشان عدّ حد الوقت: MAC على الراوتر بعنوان (مش MAC الأكسس) أو على جدول الأكسس،
+/// وأي MAC تاني من نفس المجموعة بيتحسب متصل كمان
+Set<String> tlPresent(List<RouterStation> list, List<Set<String>> groups, {Set<String> apClients = const {}, Set<String> apMacs = const {}}) {
+  final raw = {
+    for (final s in list)
+      if (s.mac.isNotEmpty && s.ip.isNotEmpty && s.ip != '0.0.0.0' && !apMacs.contains(normMac(s.mac))) normMac(s.mac),
+    ...apClients.map(normMac),
+  };
+  return aliasExpand(groups, raw);
 }
 
 // ---------------- حد الوقت لكل جهاز (2026-12-01) ----------------
@@ -11551,7 +11982,9 @@ class TimeLimit {
   /// يعدّ الدقايق من قايمة الراوتر + تنبيه «فاضل 10 دقايق» مرة في اليوم
   static Future<void> tick(List<RouterStation> list, {bool background = false}) async {
     final now = DateTime.now();
-    final present = {for (final s in list) if (s.mac.isNotEmpty && s.ip.isNotEmpty && s.ip != '0.0.0.0') normMac(s.mac)};
+    // 2026-12-01: متصل = أي MAC بتاعه (اتربطوا) على الراوتر، أو على جدول الأكسس لو اتقرا من قريب
+    final apFresh = now.millisecondsSinceEpoch - TotoStore.lastRead < 10 * 60000;
+    final present = tlPresent(list, DevAlias.groupsWithMe, apClients: apFresh ? TotoStore.macs : const {}, apMacs: TotoStore.knownApMacs);
     final u = used;
     for (final r in rules.where((e) => e.enabled && e.dailyMin > 0)) {
       final prev = u[r.mac] is Map ? Map<String, dynamic>.from(u[r.mac] as Map) : null;
@@ -11677,7 +12110,9 @@ class Quota {
       // سجل الأجهزة كمان (كل ساعة)
       try {
         final list = await r.stations();
-        await DeviceHistory.update([for (final s in list) (key: s.mac.isEmpty ? s.ip : s.mac, name: isBadHostName(s.hostname) ? (NameCache.of(s.mac.isEmpty ? s.ip : s.mac)?.name ?? '') : s.hostname, ip: s.ip)]);
+        await DeviceHistory.update(historyRowsFromStations(list,
+            shared: sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.learnAp(list)), groups: DevAlias.groups, meMacs: DevAlias.me, apart: DevAlias.apart,
+            nameOf: (k) => NameCache.of(k)?.name ?? ''));
       } catch (_) {}
       return 'استهلاك ${fmtBytes(used)} (${pct.toStringAsFixed(0)}%)';
     } finally {
@@ -11713,6 +12148,41 @@ Map<String, DevSeen> historyUpdate(Map<String, DevSeen> h, List<({String key, St
     }
   }
   return out;
+}
+
+/// 2026-12-01 (pure): صفوف «سجل الأجهزة» من قايمة الراوتر (الخلفية): نفس مفتاح صفحة الشبكة (MAC الأكسس → العنوان،
+/// MACs نفس الجهاز → مفتاح واحد) ومن غير الصفوف اللي هي نفس جهاز تاني (اتنقل للأكسس)
+List<({String key, String name, String ip})> historyRowsFromStations(List<RouterStation> list,
+    {required Set<String> shared, List<Set<String>> groups = const [], Set<String> meMacs = const {}, Set<String> apart = const {}, String Function(String key)? nameOf}) {
+  final rows = [for (final s in list) if (s.ip.isNotEmpty && s.ip != '0.0.0.0') s];
+  final fold = foldDupRows([for (final s in rows) (ip: s.ip, mac: s.mac, host: s.hostname)], shared: shared, groups: groups, meMacs: meMacs, apart: apart);
+  final all = [...groups, if (meMacs.length >= 2) meMacs];
+  return [
+    for (final s in rows)
+      if (!fold.containsKey(s.ip))
+        () {
+          var k = devKeyOf(s.mac, s.ip, shared);
+          if (k.length == 17) k = aliasCanon(all, k);
+          return (key: k, name: isBadHostName(s.hostname) ? (nameOf?.call(k) ?? '') : s.hostname, ip: s.ip);
+        }(),
+  ];
+}
+
+/// 2026-12-01 (pure): عرض السجل — المفاتيح اللي هي نفس الجهاز تتجمع في صف واحد (أول ظهور الأقدم، آخر ظهور الأحدث)
+List<MapEntry<String, DevSeen>> historyMerged(Map<String, DevSeen> all, String Function(String key) canonOf) {
+  final out = <String, DevSeen>{};
+  for (final e in all.entries) {
+    final c = canonOf(e.key);
+    final ex = out[c];
+    if (ex == null) {
+      out[c] = DevSeen(e.value.name, e.value.ip, e.value.first, e.value.last, e.value.joins);
+    } else {
+      final newer = e.value.last > ex.last;
+      out[c] = DevSeen(newer && e.value.name.isNotEmpty ? e.value.name : (ex.name.isNotEmpty ? ex.name : e.value.name), newer ? e.value.ip : ex.ip,
+          min(ex.first, e.value.first), max(ex.last, e.value.last), ex.joins + e.value.joins);
+    }
+  }
+  return out.entries.toList()..sort((a, b) => b.value.last.compareTo(a.value.last));
 }
 
 class DeviceHistory {
@@ -12159,7 +12629,8 @@ class _HistoryPageState extends State<HistoryPage> {
   @override
   Widget build(BuildContext context) {
     final names = Store.deviceNames;
-    final l = DeviceHistory.all.entries.toList()..sort((a, b) => b.value.last.compareTo(a.value.last));
+    // 2026-12-01: نفس الجهاز بأكتر من MAC (اتنقل بين الشبكتين) = صف واحد
+    final l = historyMerged(DeviceHistory.all, (k) => k.length == 17 ? DevAlias.canon(k) : k);
     return Scaffold(
       appBar: AppBar(title: const Text('سجل الأجهزة'), actions: [
         IconButton(icon: const Icon(Icons.delete_outline), onPressed: () async {
@@ -12175,7 +12646,11 @@ class _HistoryPageState extends State<HistoryPage> {
               for (final e in l)
                 ListTile(
                   leading: const Icon(Icons.devices_other, color: kGold),
-                  title: Text(names[e.key] ?? (e.value.name.isNotEmpty ? e.value.name : e.key)),
+                  title: Text(TotoStore.knownApMacs.contains(e.key)
+                      ? 'الأكسس TOTOLINK (MAC الأكسس — أي جهاز وراه)'
+                      : DevAlias.me.contains(e.key)
+                          ? meLabel(names[e.key] ?? e.value.name)
+                          : (names[e.key] ?? (e.value.name.isNotEmpty ? e.value.name : e.key))),
                   subtitle: Text('أول مرة: ${_t(e.value.first)}\nآخر مرة: ${_t(e.value.last)} • ${e.value.ip} • دخل ${e.value.joins} مرة', style: const TextStyle(fontSize: 12)),
                   isThreeLine: true,
                 ),
@@ -17716,6 +18191,25 @@ class DeviceWatch {
   }
 }
 
+/// 2026-12-01: مفاتيح الأجهزة الظاهرة + كل الـ MACs التانية بتاعة نفس الجهاز (لو اتراقب بـ MAC وهو ظاهر بالتاني)
+Set<String> watchPresentKeys(List<RouterStation> list, [List<Set<String>>? groups]) {
+  final g = groups ?? _spGet(() => DevAlias.groupsWithMe) ?? const <Set<String>>[];
+  final out = <String>{};
+  for (final s in list) {
+    if (s.ip == '0.0.0.0') continue;
+    final k = s.mac.isNotEmpty ? s.mac : s.ip;
+    out.add(k);
+    if (s.mac.isNotEmpty) {
+      for (final m in aliasGroupOf(g, s.mac)) {
+        out
+          ..add(m)
+          ..add(m.toLowerCase());
+      }
+    }
+  }
+  return out;
+}
+
 /// التغييرات بين المحفوظ واللي ظاهر دلوقتي
 List<(String, bool)> watchChanges(Map<String, dynamic> watched, Set<String> present) {
   final out = <(String, bool)>[];
@@ -17750,9 +18244,18 @@ class NewDevAlert {
       for (final e in _jsonMap('newdev_names').entries) e.key: {for (final v in (e.value as List? ?? const [])) '$v'}
     };
     final everShared = (Store.p.getStringList('newdev_shared') ?? []).toSet();
-    final sharedNow = sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs);
+    final sharedNow = sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.learnAp(list));
     everShared.addAll(sharedNow);
-    final fresh = newDevFresh(list, seen: seen, names: names, shared: everShared, silent: first || !namesInit);
+    final groups = DevAlias.groupsWithMe;
+    final fresh = newDevFresh(list, seen: seen, names: names, shared: everShared, silent: first || !namesInit, groups: groups, meMacs: DevAlias.me, apMacs: TotoStore.knownApMacs);
+    // اقتراح «ممكن يكون نفس الجهاز» (مش ربط تلقائي)
+    for (final s in fresh) {
+      final o = aliasSuggestFor(s.mac, s.hostname, names, shared: everShared, groups: groups, refused: DevAlias.refused);
+      if (o != null) {
+        await DevAlias.suggest(s.mac, o);
+        AppLog.add('NEWDEV', 'اقتراح: ${s.mac} ممكن يكون نفس $o (نفس الاسم «${s.hostname}»)');
+      }
+    }
     await Store.p.setStringList('newdev_known', seen.toList());
     await Store.p.setString('newdev_names', jsonEncode({for (final e in names.entries) e.key: e.value.toList()}));
     await Store.p.setStringList('newdev_shared', everShared.toList());
@@ -17771,8 +18274,20 @@ class NewDevAlert {
 /// - MAC معروف بس الاسم الحقيقي جديد عليه: جديد لو الـ MAC مشترك (MAC الأكسس) أو كان عليه اسم حقيقي تاني قبل كده.
 /// silent = أول مرة (أو أول مرة بعد التحديث) → نحفظ بس من غير إشعار.
 List<RouterStation> newDevFresh(List<RouterStation> list,
-    {required Set<String> seen, required Map<String, Set<String>> names, required Set<String> shared, bool silent = false}) {
+    {required Set<String> seen,
+    required Map<String, Set<String>> names,
+    required Set<String> shared,
+    bool silent = false,
+    List<Set<String>> groups = const [],
+    Set<String> meMacs = const {},
+    Set<String> apMacs = const {}}) {
   final fresh = <RouterStation>[];
+  // 2026-12-01: الأسماء الحقيقية اللي اتشافت على MAC بتاع جهاز لوحده (مش MAC الأكسس) — لو جهاز اتنقل للأكسس
+  // الراوتر بيوريه على MAC الأكسس بنفس اسمه → ده مش جهاز جديد
+  final ownNames = <String>{
+    for (final e in names.entries)
+      if (!shared.contains(e.key) && !apMacs.contains(e.key)) ...e.value,
+  };
   for (final s in list) {
     if (s.ip.isEmpty || s.ip == '0.0.0.0') {
       // من غير عنوان = مش متصل فعلًا؛ نحفظ الـ MAC بس
@@ -17783,14 +18298,20 @@ List<RouterStation> newDevFresh(List<RouterStation> list,
     final m = s.mac.isNotEmpty ? normMac(s.mac) : '';
     final k = m.isNotEmpty ? m : s.ip;
     final host = isBadHostName(s.hostname) ? '' : s.hostname.trim().toLowerCase();
-    final wasSeen = seen.contains(k) || (m.isNotEmpty && seen.contains(s.mac.toUpperCase()));
+    final aliasSeen = m.isNotEmpty && (meMacs.contains(m) || aliasGroupOf(groups, m).any((x) => x != m && seen.contains(x)));
+    final wasSeen = seen.contains(k) || (m.isNotEmpty && seen.contains(s.mac.toUpperCase())) || aliasSeen;
     var isNew = false;
     if (!wasSeen) {
       seen.add(k);
       isNew = true;
     } else if (m.isNotEmpty && host.isNotEmpty) {
+      seen.add(k);
       final prev = names[m] ?? <String>{};
-      if (!prev.contains(host) && (shared.contains(m) || prev.isNotEmpty)) isNew = true;
+      final isShared = shared.contains(m) || apMacs.contains(m);
+      if (!prev.contains(host) && (isShared || prev.isNotEmpty)) isNew = true;
+      // جهاز معروف اتنقل للأكسس (نفس اسمه على MAC بتاعه) أو MAC تاني لنفس الجهاز = مش جديد
+      if (isNew && isShared && ownNames.contains(host)) isNew = false;
+      if (isNew && !isShared && aliasGroupOf(groups, m).any((x) => x != m && (names[x] ?? const {}).contains(host))) isNew = false;
     }
     if (m.isNotEmpty && host.isNotEmpty) (names[m] ??= <String>{}).add(host);
     if (isNew && !silent) fresh.add(s);
@@ -17824,7 +18345,7 @@ class NetWatch {
       await NetLog.sample(st, source: 'bg');
       if (DeviceWatch.all.isNotEmpty || NewDevAlert.enabled) {
         final list = await r.stations();
-        await DeviceWatch.update({for (final s in list) s.mac.isNotEmpty ? s.mac : s.ip});
+        await DeviceWatch.update(watchPresentKeys(list));
         await NewDevAlert.check(list);
       }
       if (TimeLimit.rules.any((e) => e.enabled)) {
@@ -19260,6 +19781,149 @@ Map<String, String> formPayload(HtmlForm f, Map<String, String> changes, {String
 String totoMask(String s) => s.replaceAllMapped(
     RegExp(r'(^|[&?\s])([A-Za-z0-9_\-]*(?:pass|psk|pwd|key|secret)[A-Za-z0-9_\-]*)=([^&\s]*)', caseSensitive: false), (m) => '${m[1]}${m[2]}=***');
 
+/// 2026-12-01: أول ~80 بايت من رد الجهاز بشكل يتقري في السجل (الحروف الغريبة → \xNN)
+String totoSnippet(List<int> bytes, [int n = 80]) {
+  final sb = StringBuffer();
+  for (final b in bytes.take(n)) {
+    if (b == 13) {
+      sb.write(r'\r');
+    } else if (b == 10) {
+      sb.write(r'\n');
+    } else if (b >= 32 && b < 127) {
+      sb.writeCharCode(b);
+    } else {
+      sb.write('\\x${b.toRadixString(16).padLeft(2, '0')}');
+    }
+  }
+  return '"${sb.toString()}"${bytes.length > n ? '…' : ''}';
+}
+
+/// 2026-12-01: قراية رد HTTP «متسامحة» زي المتصفح (pure):
+/// - بنشيل أي مسافات/أسطر فاضية/NUL قبل أول الرد
+/// - لو بيبدأ بـ HTTP/ → سطر الحالة + الهيدرز (CRLF أو LF) + الباقي body (و chunked لو مكتوب)
+/// - لو مفيش هيدر خالص (HTTP/0.9 أو Boa بيكتب HTML على طول) → 200 والكل body
+/// kind: http / noheader / empty
+({int status, Map<String, String> headers, String body, List<MapEntry<String, String>> cookies, String kind}) parseLooseHttp(List<int> bytes) {
+  var i = 0;
+  while (i < bytes.length && (bytes[i] == 0 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13 || bytes[i] == 32)) {
+    i++;
+  }
+  if (i >= bytes.length) return (status: 0, headers: <String, String>{}, body: '', cookies: <MapEntry<String, String>>[], kind: 'empty');
+  final rest = bytes.sublist(i);
+  final head5 = ascii.decode(rest.take(5).toList(), allowInvalid: true).toUpperCase();
+  if (head5 != 'HTTP/') {
+    return (status: 200, headers: <String, String>{}, body: utf8.decode(rest, allowMalformed: true), cookies: <MapEntry<String, String>>[], kind: 'noheader');
+  }
+  // نهاية الهيدرز: أول سطر فاضي
+  var end = -1, skip = 0;
+  for (var j = 0; j + 1 < rest.length; j++) {
+    if (rest[j] == 10 && rest[j + 1] == 10) {
+      end = j;
+      skip = 2;
+      break;
+    }
+    if (j + 3 < rest.length && rest[j] == 13 && rest[j + 1] == 10 && rest[j + 2] == 13 && rest[j + 3] == 10) {
+      end = j;
+      skip = 4;
+      break;
+    }
+  }
+  final headTxt = latin1.decode(end < 0 ? rest : rest.sublist(0, end));
+  var bodyBytes = end < 0 ? <int>[] : rest.sublist(end + skip);
+  final lines = headTxt.split(RegExp(r'\r?\n'));
+  final st = RegExp(r'^HTTP/\d(?:\.\d)?\s+(\d{3})', caseSensitive: false).firstMatch(lines.first.trim());
+  final status = st == null ? 200 : int.parse(st[1]!);
+  final headers = <String, String>{};
+  final cookies = <MapEntry<String, String>>[];
+  for (final l in lines.skip(1)) {
+    final k = l.indexOf(':');
+    if (k <= 0) continue;
+    final name = l.substring(0, k).trim().toLowerCase();
+    final v = l.substring(k + 1).trim();
+    headers[name] = headers.containsKey(name) ? '${headers[name]}, $v' : v;
+    if (name == 'set-cookie') {
+      final kv = v.split(';').first;
+      final e = kv.indexOf('=');
+      if (e > 0) cookies.add(MapEntry(kv.substring(0, e).trim(), kv.substring(e + 1).trim()));
+    }
+  }
+  if ((headers['transfer-encoding'] ?? '').toLowerCase().contains('chunked')) {
+    final out = <int>[];
+    var p = 0;
+    while (p < bodyBytes.length) {
+      var q = p;
+      while (q < bodyBytes.length && bodyBytes[q] != 10) {
+        q++;
+      }
+      final n = int.tryParse(latin1.decode(bodyBytes.sublist(p, q)).split(';').first.trim(), radix: 16);
+      if (n == null || n == 0) break;
+      final s = q + 1;
+      out.addAll(bodyBytes.sublist(s, min(s + n, bodyBytes.length)));
+      p = s + n;
+      while (p < bodyBytes.length && (bodyBytes[p] == 13 || bodyBytes[p] == 10)) {
+        p++;
+      }
+    }
+    bodyBytes = out;
+  }
+  return (status: status, headers: headers, body: utf8.decode(bodyBytes, allowMalformed: true), cookies: cookies, kind: 'http');
+}
+
+/// 2026-12-01: نوع فشل الدخول للأكسس: wrong (الباسورد/الاسم غلط) • net (مش بيرد) • page (رد غريب) • captcha • refused (فورم غريب)
+String totoErrKind(Object e) {
+  if (e is SocketException || e is TimeoutException) return 'net';
+  if (e is HttpException || e is FormatException) return 'page';
+  final s = '$e'.toLowerCase();
+  if (s.contains('connection') || s.contains('timed out') || s.contains('refused') || s.contains('unreachable') || s.contains('host')) return 'net';
+  return 'page';
+}
+
+/// رسالة الفشل بالعربي (من غير الباسورد)
+String totoErrAr(String kind, String ip, {String step = '', String detail = ''}) {
+  final at = step.isEmpty ? '' : ' (الخطوة: $step)';
+  switch (kind) {
+    case 'wrong':
+      return 'اسم المستخدم أو الباسورد غلط — اكتبهم تاني';
+    case 'net':
+      return 'الأكسس مش بيرد على $ip$at — اتأكد إن الموبايل على واي فاي البيت وإن العنوان صح';
+    case 'captcha':
+    case 'refused':
+      return detail;
+    default:
+      return 'الأكسس رد برد مش مفهوم$at — جرّبت مرتين. دوس على أيقونة الكرة فوق وادخل من صفحة الجهاز، وابعتلي السجل${detail.isEmpty ? '' : '\n($detail)'}';
+  }
+}
+
+/// 2026-12-01: دخول الأكسس بجلسة جديدة + محاولة تانية واحدة بجلسة نضيفة (من غير كوكيز) لو الأولى وقعت
+/// لسبب مش «باسورد غلط». بيرجّع الجهاز المفتوح أو نوع الخطأ + رسالة.
+Future<({TotoDevice? dev, String? err, String kind})> totoLogin(String ip, String user, String pass, {String tag = 'TOTO'}) async {
+  var lastKind = '', lastErr = '';
+  for (var attempt = 1; attempt <= 2; attempt++) {
+    final d = TotoDevice(ip);
+    try {
+      final err = await d.login(user, pass).timeout(const Duration(seconds: 20));
+      if (err == null) {
+        if (attempt > 1) AppLog.add(tag, 'login ✓ في المحاولة التانية');
+        return (dev: d, err: null, kind: '');
+      }
+      lastKind = d.failKind.isEmpty ? 'page' : d.failKind;
+      lastErr = err;
+      AppLog.add(tag, 'login ✗ محاولة $attempt • خطوة=${d.step} • نوع=$lastKind • $err');
+    } catch (e) {
+      lastKind = totoErrKind(e);
+      lastErr = totoErrAr(lastKind, ip, step: d.step, detail: '$e');
+      AppLog.add(tag, 'login ✗ محاولة $attempt • خطوة=${d.step} • نوع=$lastKind • $e');
+    }
+    d.close();
+    if (lastKind == 'captcha' || lastKind == 'refused') break;
+    if (attempt == 1) await Future.delayed(const Duration(milliseconds: 1500));
+  }
+  return (dev: null, err: lastKind == 'wrong' ? totoErrAr('wrong', ip) : lastErr, kind: lastKind);
+}
+
+/// الأكسس: هنستنى قد إيه بعد فشل قبل ما نحاول لوحدنا تاني (باسورد غلط = 30 دقيقة، غير كده 5)
+int totoRetryWaitMs(String kind) => kind == 'wrong' ? 30 * 60000 : 5 * 60000;
+
 /// روابط الصفحات من HTML/JS (href/src/location/نصوص فيها .htm)
 List<String> discoverPages(String html) {
   final out = <String>{};
@@ -19434,13 +20098,39 @@ class TotoStore {
   static Set<String> get selfMacs => (Store.p.getStringList('toto_self_macs') ?? []).toSet();
   static set selfMacs(Set<String> v) => Store.p.setStringList('toto_self_macs', v.toList());
   /// v7: الصفحات اللي فيها جدول الأجهزة (من آخر قراية كاملة)
-  static List<String> get clientPages => Store.p.getStringList('toto_client_pages') ?? const ['/wlstatbl.htm'];
-  static set clientPages(List<String> v) => Store.p.setStringList('toto_client_pages', v);
+  /// 2026-12-01: صفحات جدول الواي فاي بس (الـ DHCP/الحالة كانت بتتحفظ هنا وتعمل أجهزة مش موجودة)
+  static List<String> get clientPages {
+    final l = (Store.p.getStringList('toto_client_pages') ?? const ['/wlstatbl.htm']).where(totoIsStationPage).toList();
+    return l.isEmpty ? const ['/wlstatbl.htm'] : l;
+  }
+
+  static set clientPages(List<String> v) => Store.p.setStringList('toto_client_pages', v.where(totoIsStationPage).toList());
   /// v7: آخر مرة اتقرت قايمة الأجهزة من الأكسس (ms)
   static int get lastRead => Store.p.getInt('toto_last_read') ?? 0;
   static set lastRead(int v) => Store.p.setInt('toto_last_read', v);
   static int get lastFail => Store.p.getInt('toto_last_fail') ?? 0;
   static set lastFail(int v) => Store.p.setInt('toto_last_fail', v);
+  /// 2026-12-01: نوع آخر فشل (wrong = باسورد غلط → نستنى 30 دقيقة؛ غير كده 5 دقايق)
+  static String get lastFailKind => Store.p.getString('toto_last_fail_kind') ?? 'wrong';
+  static set lastFailKind(String v) => Store.p.setString('toto_last_fail_kind', v);
+  static bool get inBackoff => DateTime.now().millisecondsSinceEpoch - lastFail < totoRetryWaitMs(lastFailKind);
+  /// 2026-12-01: MACs الأكسس اللي اتعرفت من قايمة الراوتر (حتى لو صفحة الأكسس عمرها ما اتقرت):
+  /// من سجلاتك: MAC الأكسس كان بيطلع «مباشر على الراوتر» وبياخد اسم آخر جهاز عدّى من وراه (رسيفر / realme / V2529)
+  static Set<String> get apMacs => (Store.p.getStringList('toto_ap_macs') ?? []).toSet();
+  static set apMacs(Set<String> v) => Store.p.setStringList('toto_ap_macs', v.toList());
+  /// MAC الأكسس نفسه من صفحته + اللي اتعرف من الراوتر
+  static Set<String> get knownApMacs => {...selfMacs, ...apMacs};
+
+  /// يتعلم MAC الأكسس من قايمة الراوتر (بيتحفظ)
+  static Set<String> learnAp(List<RouterStation> list) {
+    final n = apMacsFromStations(list, apIp: ip, apConfigured: isIpv4(ip));
+    final old = apMacs;
+    if (!old.containsAll(n)) {
+      apMacs = {...old, ...n};
+      AppLog.add('TOTO', 'MAC الأكسس على الراوتر: ${n.difference(old).join(',')}');
+    }
+    return knownApMacs;
+  }
   /// v7: أسماء الأجهزة اللي الأكسس بيعرضها (MAC → اسم) لو جدوله فيه أسماء
   static Map<String, String> get clientNames {
     try {
@@ -19462,41 +20152,38 @@ Future<String?> totoQuickRead({bool force = false}) async {
   final pw = await TotoStore.pass();
   if (pw == null) return 'باسورد الأكسس مش محفوظ — ادخل صفحة الأكسس مرة';
   final now = DateTime.now().millisecondsSinceEpoch;
-  if (!force && now - TotoStore.lastFail < 30 * 60000) return 'آخر دخول للأكسس فشل — هجرب تاني بعد شوية';
+  if (!force && TotoStore.inBackoff) return 'آخر دخول للأكسس فشل — هجرب تاني بعد ${TotoStore.lastFailKind == 'wrong' ? 'نص ساعة' : '5 دقايق'}';
   if (!force && now - TotoStore.lastRead < 4 * 60000) return null; // اتقرا من قريب
-  final d = TotoDevice(ip);
+  final lg = await totoLogin(ip, TotoStore.user, pw);
+  final d = lg.dev;
+  if (d == null) {
+    TotoStore.lastFail = now;
+    TotoStore.lastFailKind = lg.kind;
+    AppLog.add('TOTO', 'quick read ✗ (${lg.kind}) ${lg.err}');
+    return lg.err;
+  }
   try {
-    final err = await d.login(TotoStore.user, pw).timeout(const Duration(seconds: 15));
-    if (err != null) {
-      TotoStore.lastFail = now;
-      AppLog.add('TOTO', 'quick login ✗ $err');
-      return err;
-    }
-    final cl = <String, TotoClient>{};
-    for (final p in {...TotoStore.clientPages, '/wlstatbl.htm'}) {
+    final pages = <String, String>{};
+    for (final p in {...TotoStore.clientPages, '/wlstatbl.htm', '/status.htm'}) {
       if (!totoPageSafe(p)) continue;
       try {
         final r = await d.get(p);
         if (r.status != 200 || detectLogin(r.status, null, r.body, p).kind != 'none') continue;
-        for (final c in clientsFromRows(tableRows(r.body), p)) {
-          cl.putIfAbsent(c.mac, () => c);
-        }
+        pages[p] = r.body;
       } catch (e) {
         AppLog.add('TOTO', 'quick GET $p ✗ $e');
       }
     }
-    try {
-      final r = await d.get('/status.htm');
-      if (r.status == 200) {
-        final self = totoSelfMacsFrom(statusPairs(r.body));
-        if (self.isNotEmpty) TotoStore.selfMacs = self;
-      }
-    } catch (_) {}
-    final self = TotoStore.selfMacs;
-    TotoStore.macs = {for (final c in cl.values) if (!self.contains(c.mac)) c.mac};
-    TotoStore.clientNames = {for (final c in cl.values) if (totoGoodName(c.name)) c.mac: c.name};
+    final self = totoSelfMacsFrom(statusPairs(pages['/status.htm'] ?? ''));
+    if (self.isNotEmpty) TotoStore.selfMacs = self;
+    final res = totoClientsFromPages(pages, selfMacs: TotoStore.knownApMacs);
+    if (res.stationPages.isNotEmpty) {
+      TotoStore.macs = {for (final c in res.clients) c.mac};
+      TotoStore.clientNames = {for (final c in res.clients) if (totoGoodName(c.name)) c.mac: c.name};
+    }
     TotoStore.lastRead = now;
-    AppLog.add('TOTO', 'quick read: ${TotoStore.macs.length} جهاز على الأكسس • MAC الأكسس=${self.join(',')}');
+    TotoStore.lastFail = 0;
+    AppLog.add('TOTO', 'quick read: ${res.clients.length} جهاز متصل بالأكسس (من ${res.stationPages.join(',')}) • مستبعد (الأكسس نفسه/الراوتر)=${res.infra.length} • MAC الأكسس=${self.join(',')}');
     return null;
   } catch (e) {
     AppLog.add('TOTO', 'quick read ✗ $e');
@@ -19504,6 +20191,59 @@ Future<String?> totoQuickRead({bool force = false}) async {
   } finally {
     d.close();
   }
+}
+
+/// 2026-12-01: صفحة «جدول الأجهزة المتصلة بالواي فاي» (Active Wireless Client Table) — هي بس اللي بتقول مين متصل دلوقتي.
+/// صفحات الـ DHCP (مقفول على الأكسس في وضع Repeater وممكن تكون قديمة) والحالة والـ home والتحكم بالـ MAC مش «متصل».
+bool totoIsStationPage(String path) {
+  final l = path.toLowerCase();
+  if (RegExp(r'dhcp|status|home|ctrl|filter|acl|opmode|menu|tcpip|wan').hasMatch(l)) return false;
+  return l.contains('wlstatbl') || RegExp(r'sta\w*tbl|stalist|assoc|client\w*(tbl|list)').hasMatch(l);
+}
+
+bool totoIsDhcpPage(String path) => path.toLowerCase().contains('dhcp');
+
+/// 2026-12-01 (pure): الأجهزة المتصلة دلوقتي من صفحات الأكسس:
+/// - الوجود من جدول الواي فاي بس
+/// - صفحات الـ DHCP بتكمّل العنوان/الاسم لجهاز موجود بس (مش بتضيف أجهزة)
+/// - أي MAC ظاهر في صفحة الحالة/الرئيسية (MAC الأكسس، BSSID الراوتر اللي متوصل بيه…) + [selfMacs] + [infraMacs] = مش جهاز
+({List<TotoClient> clients, Set<String> infra, List<String> stationPages}) totoClientsFromPages(Map<String, String> pages,
+    {Set<String> selfMacs = const {}, Set<String> infraMacs = const {}}) {
+  final infra = <String>{...selfMacs.map(normMac), ...infraMacs.map(normMac)};
+  for (final e in pages.entries) {
+    final l = e.key.toLowerCase();
+    if (l.contains('status') || l.contains('home')) {
+      for (final m in kMacRe.allMatches(stripTags(e.value))) {
+        infra.add(normMac(m[0]!));
+      }
+    }
+  }
+  final cl = <String, TotoClient>{};
+  final stationPages = <String>[];
+  for (final e in pages.entries) {
+    if (!totoIsStationPage(e.key)) continue;
+    stationPages.add(e.key);
+    for (final c in clientsFromRows(tableRows(e.value), e.key)) {
+      if (c.mac.length != 17 || infra.contains(c.mac)) continue;
+      final ex = cl[c.mac];
+      if (ex == null) {
+        cl[c.mac] = c;
+      } else {
+        if (ex.ip.isEmpty) ex.ip = c.ip;
+        if (ex.name.isEmpty) ex.name = c.name;
+      }
+    }
+  }
+  for (final e in pages.entries) {
+    if (!totoIsDhcpPage(e.key)) continue;
+    for (final c in clientsFromRows(tableRows(e.value), e.key)) {
+      final ex = cl[c.mac];
+      if (ex == null) continue;
+      if (ex.ip.isEmpty) ex.ip = c.ip;
+      if (ex.name.isEmpty) ex.name = c.name;
+    }
+  }
+  return (clients: cl.values.toList(), infra: infra, stationPages: stationPages);
 }
 
 /// fix18: يقرا الاختيار المعلَّم في صفحة Operation Mode (radio checked) والكلام اللي جنبه.
@@ -19560,10 +20300,64 @@ class TotoDevice {
 
   void close() => _http.close(force: true);
 
+  /// 2026-12-01: آخر خطوة اتعملت (للسجل ولرسالة الخطأ)
+  String step = '';
+
+  /// 2026-12-01: سجلات أبريل/ديسمبر: «HttpException: Invalid request method» على /home.htm — يعني أول بايت في رد الأكسس
+  /// مش "HTTP/…" (رد من غير هيدر أو فيه سطر فاضي/مسافة قبله). المتصفح بيستحمل ده، مكتبة دارت لأ.
+  /// فبنجرّب الطلب العادي، ولو الرد متقراش بنبعته تاني بسوكيت خام ونقرا الرد بنفسنا.
   Future<({int status, Map<String, String> headers, String body})> _req(String method, String path, {Map<String, String>? form, String? referer}) async {
+    step = '$method $path';
+    try {
+      return await _reqHttp(method, path, form: form, referer: referer);
+    } on HttpException catch (e) {
+      // POST غير الدخول (زي إضافة/مسح MAC) ممكن يكون الجهاز نفّذه فعلًا — منبعتهوش تاني
+      final canResend = method == 'GET' || path.toLowerCase().contains('login');
+      AppLog.add('TOTO', '$method $path: الرد متقراش بالطريقة العادية ($e)${canResend ? ' — بجرّب قراية خام' : ' — مش هبعته تاني (ممكن يكون اتنفّذ)'}');
+      if (!canResend) rethrow;
+      return _reqRaw(method, path, form: form, referer: referer);
+    }
+  }
+
+  Future<({int status, Map<String, String> headers, String body})> _reqRaw(String method, String path, {Map<String, String>? form, String? referer}) async {
+    final p = path.startsWith('/') ? path : '/$path';
+    final bodyStr = form?.entries.map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}').join('&');
+    final sb = StringBuffer('$method $p HTTP/1.0\r\nHost: $host\r\nUser-Agent: Mozilla/5.0 (Linux; Android) A2RHome\r\nAccept: text/html,*/*\r\nConnection: close\r\n');
+    if (_basic != null) sb.write('Authorization: Basic $_basic\r\n');
+    if (cookies.isNotEmpty) sb.write('Cookie: ${cookies.entries.map((e) => '${e.key}=${e.value}').join('; ')}\r\n');
+    sb.write('Referer: ${referer ?? 'http://$host/'}\r\n');
+    if (bodyStr != null) sb.write('Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${utf8.encode(bodyStr).length}\r\n');
+    sb.write('\r\n');
+    if (bodyStr != null) sb.write(bodyStr);
+    final s = await Socket.connect(host, 80, timeout: const Duration(seconds: 4));
+    final bytes = <int>[];
+    try {
+      s.add(utf8.encode(sb.toString()));
+      await s.flush();
+      await for (final b in s.timeout(const Duration(seconds: 10))) {
+        bytes.addAll(b);
+        if (bytes.length > 3 * 1024 * 1024) break;
+      }
+    } on TimeoutException {
+      if (bytes.isEmpty) rethrow;
+    } finally {
+      s.destroy();
+    }
+    final r = parseLooseHttp(bytes);
+    for (final c in r.cookies) {
+      cookies[c.key] = c.value;
+    }
+    AppLog.add('TOTO', 'RAW $method $p${bodyStr == null ? '' : ' body=${totoMask(bodyStr)}'} → ${r.status} (${r.kind}) '
+        'server=${r.headers['server'] ?? '-'} loc=${r.headers['location'] ?? '-'} len=${bytes.length} أول الرد: ${totoSnippet(bytes)}');
+    if (r.kind == 'empty') throw const SocketException('الأكسس قفل الاتصال من غير ما يرد');
+    return (status: r.status, headers: r.headers, body: r.body);
+  }
+
+  Future<({int status, Map<String, String> headers, String body})> _reqHttp(String method, String path, {Map<String, String>? form, String? referer}) async {
     final uri = Uri.parse('http://$host${path.startsWith('/') ? '' : '/'}$path');
     final rq = await _http.openUrl(method, uri).timeout(const Duration(seconds: 6));
     rq.followRedirects = false;
+    rq.persistentConnection = false; // Boa القديم: كل طلب على اتصال جديد
     if (_basic != null) rq.headers.set('Authorization', 'Basic $_basic');
     if (cookies.isNotEmpty) rq.headers.set('Cookie', cookies.entries.map((e) => '${e.key}=${e.value}').join('; '));
     rq.headers.set('Referer', referer ?? 'http://$host/');
@@ -19610,8 +20404,12 @@ class TotoDevice {
     return hit ? (r.headers['server'] ?? 'web') : null;
   }
 
+  /// 2026-12-01: نوع آخر فشل (wrong/captcha/refused/page) — الاستثناءات (مش بيرد/رد غريب) بتطلع زي ما هي
+  String failKind = '';
+
   /// محاولة دخول واحدة. بيرجع رسالة خطأ أو null لو تمام
   Future<String?> login(String user, String pass) async {
+    failKind = '';
     var r = await get('/home.htm');
     var page = '/home.htm';
     // تحويل بالجافاسكريبت لصفحة الدخول
@@ -19626,12 +20424,16 @@ class TotoDevice {
       pages[page] = r.body;
       return null; // مفتوح من غير دخول (أو الجلسة لسه شغالة)
     }
-    if (lg.kind == 'captcha') return lg.note;
+    if (lg.kind == 'captcha') {
+      failKind = 'captcha';
+      return lg.note;
+    }
     if (lg.kind == 'basic') {
       _basic = base64.encode(utf8.encode('$user:$pass'));
       final r2 = await get('/home.htm');
       if (r2.status == 401) {
         _basic = null;
+        failKind = 'wrong';
         return 'اسم المستخدم أو الباسورد غلط';
       }
       kind = 'basic';
@@ -19643,17 +20445,30 @@ class TotoDevice {
       if (lg.note.isNotEmpty) AppLog.add('TOTO', 'تنبيه: ${lg.note}');
       AppLog.add('TOTO', 'login form:\n${f.describe()}');
       final action = f.action.isEmpty ? page : (f.action.startsWith('/') ? f.action : '/${f.action}');
-      if (!action.toLowerCase().contains('login') && !action.toLowerCase().contains('boafrm')) return 'فورم الدخول غريب ($action) — مش هبعت الباسورد له';
+      if (!action.toLowerCase().contains('login') && !action.toLowerCase().contains('boafrm')) {
+        failKind = 'refused';
+        return 'فورم الدخول غريب ($action) — مش هبعت الباسورد له';
+      }
       final p = await _req('POST', action, form: loginPayload(f, user, pass), referer: 'http://$host$page');
-      if (p.status >= 400) return 'الجهاز رفض الدخول (${p.status})';
+      if (p.status >= 400) {
+        failKind = p.status == 401 || p.status == 403 ? 'wrong' : 'page';
+        return 'الجهاز رفض الدخول (HTTP ${p.status} على $action)';
+      }
       final r2 = await get('/home.htm');
       final again = detectLogin(r2.status, r2.headers['www-authenticate'], r2.body, '/home.htm');
-      if (again.kind != 'none') return 'الدخول مانفعش — الباسورد غلط${lg.note.isNotEmpty ? ' أو ${lg.note}' : ''}';
+      if (again.kind != 'none') {
+        // لو الجهاز رجّع نفس صفحة الدخول بعد ما بعتنا = غالبًا الباسورد غلط (أو تشفير بالجافاسكريبت لو مكتوب تحت)
+        failKind = lg.note.isNotEmpty ? 'page' : 'wrong';
+        AppLog.add('TOTO', 'بعد POST $action → ${p.status} • /home.htm لسه صفحة دخول (${r2.status})');
+        return 'الدخول مانفعش — الباسورد غلط${lg.note.isNotEmpty ? ' أو ${lg.note}' : ''}';
+      }
       kind = 'form';
       pages['/home.htm'] = r2.body;
       return null;
     }
-    return 'مش لاقي صفحة دخول مفهومة (${r.status})';
+    failKind = 'page';
+    AppLog.add('TOTO', 'صفحة الدخول مش مفهومة: $page → ${r.status} len=${r.body.length} أولها: ${totoSnippet(utf8.encode(r.body))}');
+    return 'مش لاقي صفحة دخول مفهومة (HTTP ${r.status} على $page)';
   }
 
   static const List<String> kExtraPages = ['/status.htm', '/wlstatbl.htm', '/dhcptbl.htm', '/wlactrl.htm', '/wlbasic.htm', '/wlwpa.htm', '/reboot.htm', '/menu.htm', '/opmode.htm', '/tcpiplan.htm', '/wladvanced.htm'];
@@ -20202,16 +21017,21 @@ class _TotoPageState extends State<TotoPage> {
       if (pw == null) return;
     }
     final pass = pw;
-    await _run('بدخل (محاولة واحدة)…', () async {
+    await _run('بدخل…', () async {
       dev?.close();
-      final d = TotoDevice(ip);
-      final err = await d.login(TotoStore.user, pass);
-      if (err != null) {
-        d.close();
-        await TotoStore.savePass(null);
-        status = err;
+      dev = null;
+      // 2026-12-01: جلسة جديدة + محاولة تانية بجلسة نضيفة لو الأولى وقعت (مش لو الباسورد غلط)
+      final lg = await totoLogin(ip, TotoStore.user, pass);
+      if (lg.dev == null) {
+        TotoStore.lastFail = DateTime.now().millisecondsSinceEpoch;
+        TotoStore.lastFailKind = lg.kind;
+        // الباسورد بيتمسح بس لو الجهاز قال إنه غلط — مش لو مردّش أو رد برد غريب
+        if (lg.kind == 'wrong') await TotoStore.savePass(null);
+        status = lg.err ?? 'الدخول مانفعش';
         return;
       }
+      final d = lg.dev!;
+      TotoStore.lastFail = 0;
       await TotoStore.savePass(pass);
       dev = d;
       status = 'دخلت ✓ — بقرا الصفحات…';
@@ -20224,24 +21044,10 @@ class _TotoPageState extends State<TotoPage> {
     final d = dev!;
     d.pages.removeWhere((k, v) => k != '/home.htm');
     await d.crawl();
-    final cl = <String, TotoClient>{};
     final inf = <MapEntry<String, String>>[];
     for (final e in d.pages.entries) {
       final l = e.key.toLowerCase();
       if (l.contains('status') || l.contains('home')) inf.addAll(statusPairs(e.value));
-      final isAcl = l.contains('ac') && l.contains('ctrl') || l.contains('filter');
-      if (isAcl) continue;
-      if (RegExp(r'sta|client|dhcp|tbl', caseSensitive: false).hasMatch(l)) {
-        for (final c in clientsFromRows(tableRows(e.value), e.key)) {
-          final ex = cl[c.mac];
-          if (ex == null) {
-            cl[c.mac] = c;
-          } else {
-            if (ex.ip.isEmpty) ex.ip = c.ip;
-            if (ex.name.isEmpty) ex.name = c.name;
-          }
-        }
-      }
     }
     for (final e in d.pages.entries) {
       if (!e.key.toLowerCase().contains('opmode')) continue;
@@ -20257,14 +21063,20 @@ class _TotoPageState extends State<TotoPage> {
     // v7: MAC الأكسس نفسه + صفحات جدول الأجهزة + الأسماء — علشان صفحة الشبكة تقراهم لوحدها بعد كده
     final self = totoSelfMacsFrom(inf);
     if (self.isNotEmpty) TotoStore.selfMacs = self;
-    clients = cl.values.where((c) => !TotoStore.selfMacs.contains(c.mac)).toList();
-    TotoStore.macs = {for (final c in clients) c.mac};
-    TotoStore.clientPages = {for (final c in cl.values) c.page}.where((p) => p.isNotEmpty && totoPageSafe(p)).toList();
+    // 2026-12-01: المتصل دلوقتي = جدول الواي فاي بس. قبل كده أي صفحة اسمها فيه sta/tbl/dhcp (status.htm، dhcptbl.htm…)
+    // كانت بتتحسب «متصل» → أجهزة مش موجودة + MAC الأكسس نفسه كان بيطلع جهاز.
+    final gw = widget.router?.host ?? net?.gateway ?? '';
+    final infra = {for (final h in widget.hosts) if (h.mac.isNotEmpty && (h.ip == gw || h.ip == ipC.text.trim())) normMac(h.mac)};
+    final aclPage = _acl?.page;
+    final res = totoClientsFromPages({for (final e in d.pages.entries) if (e.key != aclPage) e.key: e.value}, selfMacs: TotoStore.knownApMacs, infraMacs: infra);
+    clients = totoDedupeClients(res.clients, DevAlias.groupsWithMe);
+    TotoStore.macs = {for (final c in res.clients) c.mac};
+    if (res.stationPages.isNotEmpty) TotoStore.clientPages = res.stationPages;
     TotoStore.clientNames = {for (final c in clients) if (totoGoodName(c.name)) c.mac: c.name};
     TotoStore.lastRead = DateTime.now().millisecondsSinceEpoch;
     TotoStore.lastFail = 0;
-    status = 'اتقرا ${d.pages.length} صفحة • ${clients.length} جهاز على الأكسس • ${d.forms.length} فورم';
-    AppLog.add('TOTO', status);
+    status = 'اتقرا ${d.pages.length} صفحة • ${clients.length} جهاز متصل بالأكسس دلوقتي • ${d.forms.length} فورم';
+    AppLog.add('TOTO', '$status • جدول الواي فاي من: ${res.stationPages.isEmpty ? '(ملقتش)' : res.stationPages.join(',')} • مستبعد=${res.infra.length} • ${[for (final c in res.clients) '${c.mac}${c.name.isEmpty ? '' : '(${c.name})'}'].join(', ')}');
   }
 
   void _dumpForms() {
@@ -20380,7 +21192,62 @@ class _TotoPageState extends State<TotoPage> {
   // fix19: التحكم بالـ MAC بيتقرا حسب الوضع (Allow/Deny/Disabled) من فورم الجهاز نفسه
   TotoAcl? get _acl => dev == null ? null : totoAclFrom(dev!.forms, dev!.pages);
 
-  Set<String> get _myMacs => myMacsFrom(net?.ip ?? '', widget.hosts, clients);
+  // 2026-12-01: + كل MACs الموبايل ده المحفوظة (على الشبكتين) — علشان عمره ما يتشال من قايمة المسموح
+  Set<String> get _myMacs => {...myMacsFrom(net?.ip ?? '', widget.hosts, clients), ...DevAlias.me};
+
+  bool _isMe(TotoClient c) => DevAlias.me.contains(c.mac) || ((net?.ip ?? '').isNotEmpty && c.ip == net!.ip);
+
+  /// الموبايل ده على الأكسس دلوقتي؟ (عنوانه على الراوتر بـ MAC الأكسس)
+  bool get _meBehindAp {
+    final my = net?.ip ?? '';
+    final h = widget.hosts.where((x) => x.ip == my).firstOrNull;
+    return h != null && h.mac.isNotEmpty && TotoStore.knownApMacs.contains(normMac(h.mac));
+  }
+
+  /// اقتراح: الموبايل ده على الأكسس ومفيش MAC بتاعه في الجدول → لو فيه جهاز واحد بس بـ MAC عشوائي مش معروف، غالبًا هو
+  TotoClient? get _meGuess {
+    if (!_meBehindAp || clients.any(_isMe)) return null;
+    final known = {for (final h in widget.hosts) if (h.mac.isNotEmpty) normMac(h.mac), ...DevAlias.groups.expand((g) => g)};
+    final c = clients.where((c) => isRandomMac(c.mac) && !known.contains(c.mac)).toList();
+    return c.length == 1 ? c.first : null;
+  }
+
+  Future<void> _markMe(TotoClient c, bool on) async {
+    if (on) {
+      await DevAlias.addMe(c.mac);
+    } else {
+      await DevAlias.unlink(c.mac);
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _sameAs(TotoClient c) async {
+    final cands = <String, String>{
+      for (final h in widget.hosts)
+        if (h.mac.isNotEmpty && !TotoStore.knownApMacs.contains(normMac(h.mac)) && normMac(h.mac) != c.mac) normMac(h.mac): widget.labelOf(h),
+      for (final e in DeviceHistory.all.entries)
+        if (e.key.length == 17 && e.key != c.mac && !TotoStore.knownApMacs.contains(e.key) && !widget.hosts.any((h) => normMac(h.mac) == e.key))
+          e.key: Store.deviceNames[e.key] ?? (e.value.name.isEmpty ? e.key : e.value.name),
+    };
+    final pick = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (b) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          ListTile(title: Text('${c.mac} هو نفس:')),
+          for (final e in cands.entries)
+            ListTile(title: Text(e.value), subtitle: Text(e.key), onTap: () => Navigator.pop(b, e.key)),
+        ]),
+      ),
+    );
+    if (pick == null) return;
+    await DevAlias.link(c.mac, pick);
+    clients = totoDedupeClients(clients, DevAlias.groupsWithMe);
+    if (mounted) {
+      toast(context, 'اتربطوا ✓ — جهاز واحد في كل حتة');
+      setState(() {});
+    }
+  }
 
   Future<bool> _applyAcl(String title, HtmlForm f, Map<String, String> changes, {String? submit, required String summary}) async {
     final pageHtml = dev!.pages[f.page] ?? '';
@@ -20599,26 +21466,47 @@ class _TotoPageState extends State<TotoPage> {
     );
   }
 
-  Widget _clientTile(TotoClient c, {bool blocked = false, TotoAcl? acl}) {
-    final z = widget.hosts.where((h) => normMac(h.mac) == c.mac).firstOrNull;
+  Widget _clientTile(TotoClient c, {bool blocked = false, TotoAcl? acl, bool offline = false}) {
+    // 2026-12-01: الجهاز على الراوتر بأي MAC بتاعه (اتربطوا) — بس مش بـ MAC الأكسس
+    final macs = DevAlias.expand([c.mac]);
+    final z = widget.hosts.where((h) => h.mac.isNotEmpty && macs.contains(normMac(h.mac)) && !TotoStore.knownApMacs.contains(normMac(h.mac))).firstOrNull;
     final inList = acl?.has(c.mac) ?? false;
     // fix19: الشارة حسب الوضع: «مسموح» في وضع Allow، «محظور» في وضع Deny بس
     if (acl != null) blocked = (acl.mode == 'deny' && inList) || (acl.mode == 'allow' && !inList && acl.entries.isNotEmpty);
     final allowed = acl?.mode == 'allow' && inList;
-    final name = z != null ? widget.labelOf(z) : (c.name.isNotEmpty ? c.name : '(اسم مش معروف)');
+    final me = _isMe(c);
+    final base = z != null ? widget.labelOf(z) : (c.name.isNotEmpty ? c.name : (TotoStore.clientNames[c.mac] ?? '(اسم مش معروف)'));
+    final name = me ? meLabel(z == null ? base : (isBadHostName(z.name) ? c.name : z.name)) : base;
     return ListTile(
-      leading: Icon(blocked ? Icons.block_rounded : Icons.devices_other_rounded, color: blocked ? kBad : kGold),
+      leading: Icon(blocked ? Icons.block_rounded : (me ? Icons.person_pin : Icons.devices_other_rounded), color: offline ? kMuted : (blocked ? kBad : kGold)),
       title: Row(children: [
-        Flexible(child: Text(name, overflow: TextOverflow.ellipsis)),
+        Flexible(child: Text(name, overflow: TextOverflow.ellipsis, style: offline ? const TextStyle(color: kMuted) : null)),
         if (allowed) const Padding(padding: EdgeInsets.only(right: 6), child: Text('مسموح', style: TextStyle(color: Colors.greenAccent, fontSize: 12))),
         if (blocked) const Padding(padding: EdgeInsets.only(right: 6), child: Text('محظور', style: TextStyle(color: Colors.redAccent, fontSize: 12))),
       ]),
-      subtitle: Text([c.mac, if ((z?.ip ?? c.ip).isNotEmpty) z?.ip ?? c.ip, if (z != null) 'في قايمة الراوتر', if (c.extra.isNotEmpty) c.extra].join(' • '), style: const TextStyle(fontSize: 12)),
+      subtitle: Text(
+          [
+            c.mac,
+            if (offline) 'مش متصل دلوقتي',
+            if (!offline && (z?.ip ?? c.ip).isNotEmpty) z?.ip ?? c.ip,
+            if (!offline && z != null) 'على الراوتر كمان (نفس الجهاز)',
+            if (c.extra.isNotEmpty) c.extra
+          ].join(' • '),
+          style: const TextStyle(fontSize: 12)),
       trailing: PopupMenuButton<String>(
-        onSelected: (v) => v == 'b' ? _block(c) : _unblock(c),
+        onSelected: (v) => switch (v) {
+          'b' => _block(c),
+          'u' => _unblock(c),
+          'me' => _markMe(c, true),
+          'notme' => _markMe(c, false),
+          _ => _sameAs(c),
+        },
         itemBuilder: (_) => [
-          if (!blocked) PopupMenuItem(value: 'b', child: Text(acl?.mode == 'allow' ? 'احظره (شيله من قايمة المسموح) — تجريبي' : 'احظره من الأكسس (تجريبي)')),
+          if (!blocked && !me) PopupMenuItem(value: 'b', child: Text(acl?.mode == 'allow' ? 'احظره (شيله من قايمة المسموح) — تجريبي' : 'احظره من الأكسس (تجريبي)')),
           if (blocked || inList) PopupMenuItem(value: 'u', child: Text(acl?.mode == 'allow' ? 'رجّعه لقايمة المسموح (تجريبي)' : 'فك الحظر (تجريبي)')),
+          if (!me) const PopupMenuItem(value: 'me', child: Text('ده الموبايل ده (MAC تاني بتاعه)')),
+          if (me && DevAlias.me.contains(c.mac)) const PopupMenuItem(value: 'notme', child: Text('ده مش الموبايل ده')),
+          if (!me) const PopupMenuItem(value: 'same', child: Text('ده نفس جهاز تاني…')),
         ],
       ),
     );
@@ -20634,7 +21522,7 @@ class _TotoPageState extends State<TotoPage> {
     final listOnly = [
       if (acl != null)
         for (final e in acl.entries)
-          if (!clients.any((c) => c.mac == e.mac)) e,
+          if (!clients.any((c) => c.mac == e.mac || DevAlias.expand([c.mac]).contains(normMac(e.mac)))) e,
     ];
     return Scaffold(
       appBar: AppBar(title: const Text('الأكسس بوينت (TOTOLINK)'), actions: [
@@ -20690,8 +21578,18 @@ class _TotoPageState extends State<TotoPage> {
               ),
             ),
           ],
-          const SectionTitle('الأجهزة المتوصلة بالأكسس', icon: Icons.wifi_rounded),
-          if (clients.isEmpty) const Text('ملقتش جدول أجهزة في صفحات الجهاز (شارك صفحات الجهاز وابعتلي السجل)', style: TextStyle(color: kMuted)),
+          SectionTitle('المتصلين بالأكسس دلوقتي (${clients.length})', icon: Icons.wifi_rounded),
+          if (clients.isEmpty) const Text('مفيش أجهزة في جدول الواي فاي بتاع الأكسس دلوقتي (لو ده غلط: شارك صفحات الجهاز وابعتلي السجل)', style: TextStyle(color: kMuted)),
+          if (_meGuess case final g?)
+            Card(
+              color: const Color(0xFF2A2210),
+              child: ListTile(
+                leading: const Icon(Icons.help_outline_rounded, color: kGold),
+                title: Text('الموبايل ده على الأكسس دلوقتي — غالبًا هو ${g.mac} (MAC عشوائي)'),
+                subtitle: const Text('أربطه علشان ميتكررش؟'),
+                trailing: TextButton(onPressed: () => _markMe(g, true), child: const Text('أيوه ده')),
+              ),
+            ),
           for (final c in clients) Card(child: _clientTile(c, acl: acl)),
           if (acl != null) ...[
             SectionTitle(
@@ -20707,7 +21605,15 @@ class _TotoPageState extends State<TotoPage> {
                 '${acl.mode == 'allow' ? '\nالحظر هنا = شيل الجهاز من قايمة المسموح (مش هشيل الموبايل ده ولا آخر جهاز، والوضع مش هيتغيّر).' : ''}'
                 '\nملحوظة (تجريبي): الأكسس شغال Repeater، والفلتر ده غالبًا بيأثر بس على الأجهزة المتوصلة بواي فاي الأكسس نفسه — مش على اللي متوصلين بالراوتر مباشرة.',
                 style: const TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
-            for (final c in listOnly) Card(child: _clientTile(c, acl: acl)),
+            // 2026-12-01: اللي في القايمة بس ومش متصلين — منفصلين ومقفولين (كانوا بيتعرضوا زي المتصلين)
+            if (listOnly.isNotEmpty)
+              Card(
+                child: ExpansionTile(
+                  leading: const Icon(Icons.wifi_off_rounded, color: kMuted),
+                  title: Text('${acl.mode == 'deny' ? 'محظورين' : 'في القايمة'} بس — مش متصلين دلوقتي (${listOnly.length})', style: const TextStyle(color: kMuted)),
+                  children: [for (final c in listOnly) _clientTile(c, acl: acl, offline: true)],
+                ),
+              ),
           ],
           const SectionTitle('تحكم (تجريبي)', icon: Icons.tune_rounded),
           Wrap(spacing: 8, runSpacing: 8, children: [
@@ -22533,16 +23439,15 @@ class TotoHeadless {
     final pw = await TotoStore.pass();
     if (pw == null) return (t: null, err: 'باسورد الأكسس مش محفوظ — ادخل صفحة الأكسس مرة');
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - TotoStore.lastFail < 30 * 60000) return (t: null, err: 'آخر دخول للأكسس فشل — هجرب تاني بعد شوية');
-    final d = TotoDevice(ip);
+    if (TotoStore.inBackoff) return (t: null, err: 'آخر دخول للأكسس فشل — هجرب تاني بعد شوية');
+    final lg = await totoLogin(ip, TotoStore.user, pw, tag: 'CUT');
+    if (lg.dev == null) {
+      TotoStore.lastFail = now;
+      TotoStore.lastFailKind = lg.kind;
+      return (t: null, err: 'دخول الأكسس فشل: ${lg.err}');
+    }
+    final d = lg.dev!;
     try {
-      final err = await d.login(TotoStore.user, pw).timeout(const Duration(seconds: 15));
-      if (err != null) {
-        TotoStore.lastFail = now;
-        d.close();
-        AppLog.add('CUT', 'toto login ✗ $err');
-        return (t: null, err: 'دخول الأكسس فشل: $err');
-      }
       final t = TotoHeadless._(d);
       await t.read();
       return (t: t, err: null);
@@ -22572,23 +23477,10 @@ class TotoHeadless {
       acl = totoAclFrom(dev.forms, dev.pages);
     }
     if (acl != null) await Store.p.setString('toto_acl_page', acl!.page);
-    final cl = <String, TotoClient>{};
-    for (final e in dev.pages.entries) {
-      final l = e.key.toLowerCase();
-      if (l.contains('ac') && l.contains('ctrl') || l.contains('filter') || (acl != null && e.key == acl!.page)) continue;
-      if (RegExp(r'sta|client|dhcp|tbl', caseSensitive: false).hasMatch(l)) {
-        for (final c in clientsFromRows(tableRows(e.value), e.key)) {
-          final ex = cl[c.mac];
-          if (ex == null) {
-            cl[c.mac] = c;
-          } else if (ex.ip.isEmpty) {
-            ex.ip = c.ip;
-          }
-        }
-      }
-    }
-    clients = cl.values.where((c) => !TotoStore.selfMacs.contains(c.mac)).toList();
-    if (clients.isNotEmpty) TotoStore.macs = {for (final c in clients) c.mac};
+    // 2026-12-01: المتصل = جدول الواي فاي بس (نفس قراية صفحة الأكسس)
+    final res = totoClientsFromPages({for (final e in dev.pages.entries) if (acl == null || e.key != acl!.page) e.key: e.value}, selfMacs: TotoStore.knownApMacs);
+    clients = res.clients;
+    if (res.stationPages.isNotEmpty) TotoStore.macs = {for (final c in clients) c.mac};
     TotoStore.lastRead = DateTime.now().millisecondsSinceEpoch;
     TotoStore.lastFail = 0;
   }
@@ -22852,8 +23744,9 @@ class LinkCut {
     final mine = <String>{
       for (final s in zte) if (myIp.isNotEmpty && s.ip == myIp) normMac(s.mac),
       for (final c in toto?.clients ?? const <TotoClient>[]) if (myIp.isNotEmpty && c.ip == myIp) normMac(c.mac),
+      ...DevAlias.me, // 2026-12-01: كل MACs الموبايل ده (على الشبكتين)
     };
-    final shared = sharedMacsOf(zte, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs);
+    final shared = sharedMacsOf(zte, apIp: TotoStore.ip, apSelfMacs: TotoStore.knownApMacs);
     final zteSt = [for (final s in zte) (mac: s.mac, ip: s.ip, wifi: s.wifi)];
     // v1.3: بنعرف الجهاز (من غير ما نستبعد اللي اتحظر) — والطريقين بيتحسبوا تحت في linkCutRoutes
     final t = linkCutTarget(
@@ -22866,7 +23759,7 @@ class LinkCut {
       gwIp: r?.host ?? net?.gateway ?? '',
       apIp: TotoStore.ip,
       receiverIp: Store.receiverIp ?? '',
-      apSelfMacs: TotoStore.selfMacs,
+      apSelfMacs: TotoStore.knownApMacs,
       shared: shared,
     );
     AppLog.add('CUT', '${d.name} ${d.host} → ${t.refuse ?? '${t.via} ${t.mac}'}${ext ? ' (تاني)' : ''}');
@@ -22896,10 +23789,16 @@ class LinkCut {
       return '${d.name}: $why';
     }
     // v1.3: نفس الـ MAC على الراوتر والأكسس مرة واحدة (+ أي MAC تاني الجهاز ظهر بيه قبل كده)
-    final known = <String>[
+    final known0 = <String>[
       if (t.refuse == null) t.mac,
       for (final b in (old?['b'] as List? ?? const [])) '${(b as Map)['m']}',
       if (t.refuse == null || hadBefore) ...savedMacs(d.id),
+    ];
+    // 2026-12-01: + أي MAC تاني اتربط بنفس الجهاز («ده نفس الجهاز») — من غير MAC الأكسس ولا الموبايل ده
+    final known = <String>[
+      ...known0,
+      for (final m in aliasExpandSafe(DevAlias.groups, known0.where((x) => x.isNotEmpty).toSet(), TotoStore.knownApMacs))
+        if (!known0.map(normMac).contains(m) && !mine.contains(m) && !DevAlias.me.contains(m)) m,
     ];
     final totoConf = isIpv4(TotoStore.ip);
     final plan = linkCutRoutes(
@@ -22907,7 +23806,7 @@ class LinkCut {
       toto: totoConf,
       zteSt: zteSt,
       myMacs: mine,
-      apSelfMacs: TotoStore.selfMacs,
+      apSelfMacs: TotoStore.knownApMacs,
       shared: shared,
       skip: skip,
     );
@@ -23894,6 +24793,26 @@ class BlockedItem {
   String routerName, totoName;
   BlockedItem(this.mac, {this.zte = false, this.toto = false, this.routerName = '', this.totoName = ''});
   String get whereAr => zte && toto ? 'الراوتر + الأكسس' : (zte ? 'الراوتر' : 'الأكسس');
+  /// 2026-12-01: MACs تانية لنفس الجهاز (اتربطوا) — بتتفك معاه
+  final List<BlockedItem> also = [];
+  List<BlockedItem> get all => [this, ...also];
+}
+
+/// 2026-12-01 (pure): صف واحد لكل جهاز حتى لو محظور بأكتر من MAC (واحد على الراوتر وواحد على الأكسس مثلًا)
+List<BlockedItem> groupBlockedByAlias(List<BlockedItem> items, String Function(String mac) canon) {
+  final by = <String, BlockedItem>{};
+  final out = <BlockedItem>[];
+  for (final it in items) {
+    final c = canon(it.mac);
+    final head = by[c];
+    if (head == null) {
+      by[c] = it;
+      out.add(it);
+    } else {
+      head.also.add(it);
+    }
+  }
+  return out;
 }
 
 /// يدمج قايمة الراوتر وقايمة الأكسس في صف واحد لكل MAC (الراوتر الأول بترتيبه، وبعدين الأكسس). (pure)
@@ -24056,7 +24975,7 @@ class _BlockedListPageState extends State<BlockedListPage> {
         totoMsg = 'الأكسس شغال بنظام «المسموح بس» — هنا بيظهر بس اللي التطبيق شاله من قايمة المسموح. الباقي من صفحة الأكسس.';
       }
     }
-    items = mergeBlocked(zte, totoL);
+    items = groupBlockedByAlias(mergeBlocked(zte, totoL), DevAlias.canon);
     AppLog.add('ACL', 'المحظورين: راوتر=${zte.length} أكسس=${totoL.length} • ${items.map((e) => '${e.mac}(${e.whereAr})').join(', ')}');
     if (mounted) setState(() => loading = false);
   }
@@ -24118,33 +25037,36 @@ class _BlockedListPageState extends State<BlockedListPage> {
         final m = await LinkCut.manualRestore(cut.dev, router: r).catchError((e) => '$e');
         res.add(m);
       }
-      // 2) اللي لسه محظور (حظر يدوي أو اتعمل قبل القطع): فك عادي بنفس طريق صف الجهاز
-      if (it.zte && r != null) {
-        final now = await r.readAcl();
-        if (now.black.contains(it.mac)) {
-          final z = await r.blockDevice(it.mac, name, false);
-          res.add('الراوتر: ${z.msg}');
-          if (!z.ok) ok = false;
-        } else {
-          res.add('الراوتر: اتفك ✓');
-        }
-      } else if (it.zte && r == null) {
-        res.add('الراوتر: مش داخل عليه');
-        ok = false;
-      }
-      if (it.toto) {
-        final t = toto;
-        if (t == null) {
-          res.add('الأكسس: ${totoMsg.isEmpty ? 'مش متاح' : totoMsg}');
-          ok = false;
-        } else {
-          await t.read();
-          if (t.blocked(it.mac) == false) {
-            res.add('الأكسس: راجع ✓');
+      // 2) اللي لسه محظور (حظر يدوي أو اتعمل قبل القطع): فك عادي بنفس طريق صف الجهاز — لكل MAC بتاع الجهاز
+      for (final x in it.all) {
+        final tag = it.also.isEmpty ? '' : ' (${x.mac})';
+        if (x.zte && r != null) {
+          final now = await r.readAcl();
+          if (now.black.contains(x.mac)) {
+            final z = await r.blockDevice(x.mac, name, false);
+            res.add('الراوتر$tag: ${z.msg}');
+            if (!z.ok) ok = false;
           } else {
-            final a = await t.apply(it.mac, name, false);
-            res.add('الأكسس: ${a.msg}');
-            if (!a.ok) ok = false;
+            res.add('الراوتر$tag: اتفك ✓');
+          }
+        } else if (x.zte && r == null) {
+          res.add('الراوتر$tag: مش داخل عليه');
+          ok = false;
+        }
+        if (x.toto) {
+          final t = toto;
+          if (t == null) {
+            res.add('الأكسس$tag: ${totoMsg.isEmpty ? 'مش متاح' : totoMsg}');
+            ok = false;
+          } else {
+            await t.read();
+            if (t.blocked(x.mac) == false) {
+              res.add('الأكسس$tag: راجع ✓');
+            } else {
+              final a = await t.apply(x.mac, name, false);
+              res.add('الأكسس$tag: ${a.msg}');
+              if (!a.ok) ok = false;
+            }
           }
         }
       }
@@ -24188,11 +25110,12 @@ class _BlockedListPageState extends State<BlockedListPage> {
 
   Widget _row(BlockedItem it) {
     final name = _name(it);
-    final hist = DeviceHistory.all[it.mac];
+    final hall = DeviceHistory.all;
+    final hist = [for (final x in it.all) hall[x.mac], hall[DevAlias.canon(it.mac)]].whereType<DevSeen>().fold<DevSeen?>(null, (a, b) => a == null || b.last > a.last ? b : a);
     final online = hist != null && DateTime.now().millisecondsSinceEpoch - hist.last < 10 * 60000;
     final rn = it.routerName.isNotEmpty && it.routerName != name ? '\nالاسم على الراوتر: ${it.routerName}' : '';
     final seen = hist == null ? '' : '\nآخر مرة اتشاف: ${dayKeyOf(hist.last)} ${hhmm(hist.last)}';
-    final me = myMac.isNotEmpty && myMac == it.mac;
+    final me = (myMac.isNotEmpty && it.all.any((x) => x.mac == myMac)) || it.all.any((x) => DevAlias.me.contains(x.mac));
     return Card(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
@@ -24200,10 +25123,11 @@ class _BlockedListPageState extends State<BlockedListPage> {
           Row(children: [
             Icon(Icons.block_rounded, color: online ? Colors.orangeAccent : Colors.redAccent, size: 20),
             const SizedBox(width: 8),
-            Expanded(child: Text(me ? '$name (الموبايل ده)' : name, style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis, maxLines: 2)),
+            Expanded(child: Text(me ? meLabel(name) : name, style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis, maxLines: 2)),
           ]),
           const SizedBox(height: 4),
-          Text('${it.mac}\nمحظور على: ${it.whereAr} • ${_whyAr(it)}$rn$seen', style: const TextStyle(fontSize: 12, color: kMuted)),
+          Text('${it.all.map((x) => it.also.isEmpty ? x.mac : '${x.mac} (${x.whereAr})').join('\n')}\nمحظور على: ${it.all.map((x) => x.whereAr).toSet().join(' + ')} • ${_whyAr(it)}$rn$seen',
+              style: const TextStyle(fontSize: 12, color: kMuted)),
           Align(
             alignment: AlignmentDirectional.centerEnd,
             child: TextButton.icon(
