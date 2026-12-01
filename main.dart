@@ -16189,6 +16189,14 @@ class _RouterBandwidthPageState extends State<RouterBandwidthPage> {
     curUp = '${raw[x.readUp] ?? ''}';
     curDown = '${raw[x.readDown] ?? ''}';
     AppLog.add('BW', 'قراية: ${x.describe()} → sw=$curSw up=$curUp down=$curDown');
+    // 2026-12-01: فحص قراية بس — هل الراوتر بيدعم حد سرعة لكل جهاز (SPEED_CONTROL في service.js، مفيش له صفحة في المنيو). مفيش أي كتابة.
+    try {
+      final sp = await widget.router.get(['userspeedlimit_count', 'userspeedlimit_0', 'userspeedlimit_1', 'userspeedlimit_2']);
+      AppLog.add('BW', 'SPEEDPROBE (قراية بس) per-device: $sp');
+      AppLog.add('BW', 'SPEEDPROBE count لوحده: «${await widget.router.getOne('userspeedlimit_count')}»');
+    } catch (e) {
+      AppLog.add('BW', 'SPEEDPROBE ✗ $e');
+    }
     readable = bwSwitchOn(curSw) != null && ((int.tryParse(curUp!.trim()) != null && int.tryParse(curDown!.trim()) != null) || bwSwitchOn(curSw) == false);
     if (readable && !x.canWrite && msg.isEmpty) msg = 'قراية بس: لسه مش لاقي أمر الكتابة في الراوتر، فمش هبعت أي تغيير.';
     on = bwSwitchOn(curSw) ?? false;
