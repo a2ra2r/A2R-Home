@@ -997,6 +997,9 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     }
     final c = NameCache.of(k);
     if (c != null && !isWeakHostName(c.name)) return (name: c.name, src: 'cache', guess: false);
+    // v1.4: اسم الراوتر الحقيقي (حتى لو android-xxxx) أحسن من «تخمين» — زي ما هو مكتوب في صفحة الراوتر
+    if (!isBadHostName(h.name)) return (name: h.name.trim(), src: h.nameSrc, guess: false);
+    if (c != null && !isBadHostName(c.name)) return (name: c.name.trim(), src: 'cache', guess: false);
     if (isWeakHostName(h.name)) return (name: 'جهاز أندرويد (تخمين)', src: '', guess: true);
     final f = fallbackDeviceName(_type(h), h.vendor);
     return (name: f == '(اسم مش معروف)' ? 'جهاز (اسم مش معروف)' : '$f (تخمين)', src: '', guess: true);
@@ -1433,9 +1436,8 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   Future<void> _aclDump(ZteRouter r) async {
     toast(context, 'بقرا حالة الحظر…');
     AppLog.add('ACL', '===== حالة الحظر (ZTE ${r.host}) =====');
-    await ZteAclLearn.learn(r.host);
-    final f = ZteAclLearn.fields;
-    for (final k in [f.mode, f.blackMacs, f.blackNames, f.whiteMacs, f.whiteNames, 'wifi_mac_filter', 'MAC_FILTER', 'wifi_acl_mode']) {
+    // v1.5: القديم (WIFI_MAC_FILTER) بنقراه للسجل بس — مش هو اللي بيحظر على راوتره
+    for (final k in ['ACL_mode', 'wifi_mac_black_list', 'wifi_hostname_black_list']) {
       final v = await r.getOne(k);
       AppLog.add('ACL', 'RAW $k="$v"');
     }
@@ -7688,7 +7690,10 @@ class ZteAcl {
   final String modeRaw;
   final List<String> black, blackNames, white, whiteNames;
   final String blackValue;
-  ZteAcl(this.modeRaw, this.black, this.blackNames, this.white, this.whiteNames, {this.blackValue = '2'});
+  /// v1.5: القيم الخام زي ما الراوتر رجّعها (queryDeviceAccessControlList) — بنبعت عليها زي صفحة الراوتر بالظبط
+  final String rawBlack, rawBlackNames, rawWhite, rawWhiteNames;
+  ZteAcl(this.modeRaw, this.black, this.blackNames, this.white, this.whiteNames,
+      {this.blackValue = '2', this.rawBlack = '', this.rawBlackNames = '', this.rawWhite = '', this.rawWhiteNames = ''});
   factory ZteAcl.from({String mode = '', String black = '', String blackNames = '', String white = '', String whiteNames = '', String blackValue = '2'}) => ZteAcl(
         mode.trim(),
         splitList(black).map(normMac).where((m) => m.length == 17).toList(),
@@ -7696,6 +7701,20 @@ class ZteAcl {
         splitList(white).map(normMac).where((m) => m.length == 17).toList(),
         splitList(whiteNames),
         blackValue: blackValue,
+        rawBlack: black,
+        rawBlackNames: blackNames,
+        rawWhite: white,
+        rawWhiteNames: whiteNames,
+      );
+
+  /// v1.5: من رد queryDeviceAccessControlList (AclMode / BlackMacList / BlackNameList / WhiteMacList / WhiteNameList).
+  /// لو الرد مفيهوش AclMode = الوضع «؟» (مش معروف) → التطبيق مش هيبعت أي حاجة.
+  factory ZteAcl.fromDac(Map<String, dynamic> j) => ZteAcl.from(
+        mode: j.containsKey('AclMode') ? '${j['AclMode'] ?? ''}' : '?',
+        black: '${j['BlackMacList'] ?? ''}',
+        blackNames: '${j['BlackNameList'] ?? ''}',
+        white: '${j['WhiteMacList'] ?? ''}',
+        whiteNames: '${j['WhiteNameList'] ?? ''}',
       );
 
   /// off / black / white / unknown — المعنى (0 مقفول، 1 مسموح بس، 2 ممنوعين) من موديلات ZTE التانية، مش متأكد منه على MF286R1
@@ -7755,14 +7774,37 @@ String zteAsciiName(String name, String mac) {
   return a.length > 32 ? a.substring(0, 32) : a;
 }
 
+/// v1.4: اسم الجهاز اللي بيتكتب في القايمة السودا = اسمه على الراوتر نفسه (station_list) زي صفحة الراوتر،
+/// لو إنجليزي سليم (حروف/أرقام/_ . -). غير كده: نفس التنضيف القديم على الاسم اللي في التطبيق (أو Dev + آخر 4 خانات). (pure — عليه اختبارات)
+String zteBlockName(String routerHost, String given, String mac) {
+  // v1.5: زي صفحة الراوتر — اسمه في قايمة الأجهزة زي ما هو (من غير ; " \ +)
+  final h = routerHost.replaceAll(RegExp(r'[;"\\+]'), ' ').trim();
+  if (!isBadHostName(h) && h.isNotEmpty) return h;
+  return zteAsciiName(given, mac);
+}
+
+/// v1.4: اسم الجهاز زي ما الراوتر شايفه (أول اسم حقيقي لنفس الـ MAC)
+String routerHostOf(List<RouterStation> st, String mac) {
+  final m = normMac(mac);
+  for (final s in st) {
+    if (normMac(s.mac) == m && !isBadHostName(s.hostname)) return s.hostname.trim();
+  }
+  return '';
+}
+
 /// الطلب اللي هيتبعت (pure — عليه اختبارات). v1.1.1: نفس اللي صفحة الراوتر بتبعته بالظبط (Tn في /js/service.js):
 /// ACL_mode, macFilteringMode (نفس القيمة), wifi_hostname_black_list, wifi_mac_black_list,
 /// wifi_hostname_white_list (= أسماء السودا), wifi_mac_white_list (= MACs السودا) — بنفس الترتيب.
 /// MAC كابيتال ومفصولة بـ ; والأسماء إنجليزي بس.
-Map<String, String> zteBlackRequest(ZteAclFields f, List<String> macs, List<String> names) {
+/// v1.4: [verbatim] = أرقام الأسماء اللي بتتبعت زي ما الراوتر رجّعها بالظبط (الأجهزة اللي كانت في القايمة أصلًا —
+/// زي صفحة الراوتر اللي بتقرا القايمة وتبعتها تاني من غير ما تغيّر أسماءها).
+Map<String, String> zteBlackRequest(ZteAclFields f, List<String> macs, List<String> names, {Set<int> verbatim = const {}}) {
   final ms = macs.map(normMac).toList();
   final n = <String>[
-    for (var i = 0; i < ms.length; i++) zteAsciiName(i < names.length ? names[i] : '', ms[i]),
+    for (var i = 0; i < ms.length; i++)
+      verbatim.contains(i) && i < names.length && names[i].trim().isNotEmpty
+          ? names[i].replaceAll(';', ' ').trim()
+          : zteAsciiName(i < names.length ? names[i] : '', ms[i]),
   ];
   final macStr = ms.join(';');
   final nameStr = n.join(';');
@@ -7774,6 +7816,67 @@ Map<String, String> zteBlackRequest(ZteAclFields f, List<String> macs, List<Stri
     f.whiteNames: nameStr,
     f.whiteMacs: macStr,
   };
+}
+
+/// v1.5: قايمة بصيغة صفحة الراوتر («a;b;») → العناصر. زي الصفحة: آخر حتة بعد آخر «;» بتتشال لو فاضية. (pure)
+List<String> zteDacSplit(String raw) {
+  if (raw.isEmpty) return [];
+  final p = raw.split(';');
+  if (p.last.trim().isEmpty) p.removeLast();
+  return p;
+}
+
+/// v1.5: أقصى عدد في القايمة السودا على صفحة الراوتر (mac_filter20.js: w=32)
+const kZteBlackMax = 32;
+
+/// v1.5: الحظر الحقيقي على راوتر ZTE MF286R1 (صفحة #wifi_mac_filter = wifi/mac_filter20.js):
+/// goformId=setDeviceAccessControlList, AclMode, WhiteMacList, BlackMacList, WhiteNameList, BlackNameList.
+/// زي الصفحة بالظبط: كل عنصر آخره «;»، الجهاز الجديد بيتحط في الأول، قايمة المسموح بتتبعت زي ما اتقرت،
+/// الفك = نفس القايمة من غير العنصر ده، والأجهزة التانية بأسمائها زي ما الراوتر رجّعها. (pure — عليه اختبارات)
+/// [add] = (mac, name) بالترتيب (كل واحد بيتحط في الأول زي ما الصفحة بتعمل لما تدوس حظر على أكتر من جهاز ورا بعض).
+Map<String, String> zteDacRequest(ZteAcl cur, {List<(String, String)> add = const [], Set<String> remove = const {}, String? mode}) {
+  final macs = zteDacSplit(cur.rawBlack);
+  final names = zteDacSplit(cur.rawBlackNames);
+  while (names.length < macs.length) {
+    names.add('');
+  }
+  if (names.length > macs.length) names.removeRange(macs.length, names.length);
+  final rm = remove.map(normMac).toSet();
+  for (var i = macs.length - 1; i >= 0; i--) {
+    if (rm.contains(normMac(macs[i]))) {
+      macs.removeAt(i);
+      names.removeAt(i);
+    }
+  }
+  for (final a in add) {
+    final m = a.$1.trim();
+    if (macs.any((x) => x.toLowerCase() == m.toLowerCase() || normMac(x) == normMac(m))) continue; // الصفحة: rule_exist
+    macs.insert(0, m);
+    names.insert(0, a.$2.replaceAll(';', ' ').trim());
+  }
+  return {
+    'AclMode': mode ?? cur.modeRaw,
+    'WhiteMacList': cur.rawWhite,
+    'BlackMacList': macs.map((e) => '$e;').join(),
+    'WhiteNameList': cur.rawWhiteNames,
+    'BlackNameList': names.map((e) => '$e;').join(),
+  };
+}
+
+/// v1.5: هل الـ WPS شغال؟ (الصفحة بترفض أي تغيير في الفلتر والـ WPS شغال). رد queryWpsStatus → ResponseList. (pure)
+bool zteWpsOn(Map<String, dynamic> j) {
+  final l = j['ResponseList'];
+  if (l is! List) return false;
+  return l.any((e) => e is Map && '${e['WpsStatus'] ?? ''}' == '1');
+}
+
+/// v1.5: الـ MAC زي ما الراوتر كاتبه في قايمة الأجهزة (الصفحة بتبعته كده) — ولو مش لاقيه: كابيتال بنقطتين
+String routerMacOf(List<RouterStation> st, String mac) {
+  final m = normMac(mac);
+  for (final s in st) {
+    if (normMac(s.mac) == m && s.mac.trim().length == 17) return s.mac.trim();
+  }
+  return m;
 }
 
 /// fix19: الجهاز ده الراوتر شايفه إزاي؟ direct = مباشر، ap = عن طريق الأكسس، apSelf = الأكسس نفسه
@@ -7968,35 +8071,17 @@ class ZteRouter {
   // fix19: بنقرا وضع الفلتر (ACL_mode) والقايمتين، وبنفسّرهم حسب الوضع:
   // «محظور» بس لو الوضع قايمة سودا والجهاز فيها. مفيش أي تغيير للوضع من غير ما المستخدم يوافق،
   // ومفيش تشغيل لنظام «المسموح بس» أبدًا.
+  // v1.5: الحظر الحقيقي = queryDeviceAccessControlList / setDeviceAccessControlList (صفحة #wifi_mac_filter على راوتره).
+  // WIFI_MAC_FILTER القديم مش مدعوم على راوتره (WIFI_MAC_FILTER_SUPPORT=false في config.js) ومش بيمنع حاجة — مبقيناش نكتب فيه.
   Future<ZteAcl> readAcl() async {
-    final f = ZteAclLearn.fields;
-    final keys = [f.mode, f.blackMacs, f.blackNames];
     Map<String, dynamic> j = {};
     try {
-      // v1.1.1: نفس قراية صفحة الراوتر (Pn): + RadioOff و user_ip_addr — للتشخيص في السجل بس
-      j = await get([...keys, 'RadioOff', 'user_ip_addr']);
+      j = await get(['queryDeviceAccessControlList']);
     } catch (e) {
-      AppLog.add('ACL', 'multi read ✗ $e');
+      AppLog.add('ACL', 'queryDeviceAccessControlList ✗ $e');
     }
-    // fix19: على راوتره multi_data بيرجّع فاضي لبعض الحقول (زي station_list) — نقرا كل واحد لوحده
-    if (keys.every((k) => '${j[k] ?? ''}'.isEmpty)) {
-      for (final k in keys) {
-        j[k] = await getOne(k);
-      }
-    }
-    final white = {
-      f.whiteMacs: await getOne(f.whiteMacs),
-      f.whiteNames: await getOne(f.whiteNames),
-    };
-    final acl = ZteAcl.from(
-      mode: '${j[f.mode] ?? ''}',
-      black: '${j[f.blackMacs] ?? ''}',
-      blackNames: '${j[f.blackNames] ?? ''}',
-      white: white[f.whiteMacs] ?? '',
-      whiteNames: white[f.whiteNames] ?? '',
-      blackValue: f.blackValue,
-    );
-    AppLog.add('ACL', 'mode="${acl.modeRaw}" (${acl.kindAr}) black=${acl.black.length} white=${acl.white.length} RadioOff=${j['RadioOff'] ?? '-'} user_ip=${j['user_ip_addr'] ?? '-'} fields=${f.describe()}');
+    final acl = ZteAcl.fromDac(j);
+    AppLog.add('ACL', 'AclMode="${acl.modeRaw}" (${acl.kindAr}) black=${acl.black.length} white=${acl.white.length} BlackMacList="${acl.rawBlack}" BlackNameList="${acl.rawBlackNames}" WhiteMacList="${acl.rawWhite}"');
     return acl;
   }
 
@@ -8006,70 +8091,90 @@ class ZteRouter {
     return (mode: a.modeRaw, macs: a.activeBlocked, names: a.blackNames);
   }
 
-  Future<Map<String, dynamic>> _sendBlack(List<String> macs, List<String> names) async {
-    final f = ZteAclLearn.fields;
-    return set(f.goform, zteBlackRequest(f, macs, names), goformFirst: true);
+  /// v1.5: نفس setMacFilterStatus بتاع الصفحة (goformId, isTest, AclMode, WhiteMacList, BlackMacList, WhiteNameList, BlackNameList) — من غير AD زي الصفحة
+  Future<Map<String, dynamic>> _sendDac(Map<String, String> req) => set('setDeviceAccessControlList', req, withAd: false, goformFirst: true);
+
+  static bool _okRes(Map<String, dynamic> r) => '${r['result']}' == 'success' || '${r['result']}' == '0';
+
+  /// v1.5: الصفحة بترفض أي تغيير والـ WPS شغال. لو القراية فشلت: بنكمّل.
+  Future<bool> _wpsOn() async {
+    try {
+      final on = zteWpsOn(await get(['queryWpsStatus']));
+      if (on) AppLog.add('ACL', 'الـ WPS شغال — الراوتر مش هيقبل تغيير في الفلتر');
+      return on;
+    } catch (_) {
+      return false;
+    }
   }
 
-  /// حظر/فك أكتر من جهاز في أمر واحد (المواعيد). مش بيشغّل الفلتر لو الوضع «مسموح بس» أو مش معروف.
+  /// v1.4: أسماء الأجهزة على الراوتر (للقايمة السودا) — لو القراية فشلت: فاضية
+  Future<List<RouterStation>> _stationsForNames() async {
+    try {
+      return await stations();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// حظر/فك أكتر من جهاز في أمر واحد (المواعيد). مش بيشغّل الفلتر لو مقفول، ولا بيغيّر وضع «مسموح بس» أو مش معروف.
   Future<bool> setBlockedMany({Map<String, String> add = const {}, Set<String> remove = const {}}) async {
     final cur = await readAcl();
     if (cur.kind == 'white' || cur.kind == 'unknown') {
       AppLog.add('ACL', 'schedule: مش هغيّر حاجة — الوضع ${cur.kindAr} (${cur.modeRaw})');
       return false;
     }
-    final macs = [...cur.black];
-    final names = [...cur.blackNames];
-    for (final m0 in remove) {
-      final i = macs.indexOf(normMac(m0));
-      if (i >= 0) {
-        macs.removeAt(i);
-        if (i < names.length) names.removeAt(i);
-      }
-    }
-    for (final e in add.entries) {
-      final m = normMac(e.key);
-      if (!macs.contains(m)) {
-        while (names.length < macs.length) {
-          names.add('A2R');
-        }
-        macs.add(m);
-        names.add(e.value.isEmpty ? 'A2R' : e.value.replaceAll(';', ' '));
-      }
-    }
-    if (cur.kind == 'off' && add.isEmpty) return true; // مفيش حاجة تتفك
-    if (cur.kind == 'off') {
-      // fix19: مش هنشغّل الفلتر لوحدنا من ميعاد — لازم يتشغّل مرة من زرار الحظر بموافقته
+    final rm = remove.map(normMac).where((m) => cur.black.contains(m)).toSet();
+    final ad = add.entries.where((e) => !cur.black.contains(normMac(e.key))).toList();
+    if (rm.isEmpty && ad.isEmpty) return true;
+    if (cur.kind == 'off' && ad.isNotEmpty) {
       AppLog.add('ACL', 'schedule: الفلتر مقفول — الميعاد مش هيشغّله لوحده. احظر أي جهاز مرة من التطبيق ووافق على تشغيل القايمة السودا.');
       return false;
     }
-    final r = await _sendBlack(macs, names);
-    return '${r['result']}' == 'success' || '${r['result']}' == '0';
+    if (cur.black.length - rm.length + ad.length > kZteBlackMax) {
+      AppLog.add('ACL', 'schedule: القايمة السودا هتعدّي $kZteBlackMax جهاز — الراوتر مش بيقبل');
+      return false;
+    }
+    if (await _wpsOn()) return false;
+    final st = ad.isEmpty ? const <RouterStation>[] : await _stationsForNames();
+    final req = zteDacRequest(cur,
+        add: [
+          for (final e in ad) (routerMacOf(st, e.key), zteBlockName(routerHostOf(st, e.key), e.value.isEmpty ? 'A2R' : e.value, e.key)),
+        ],
+        remove: rm);
+    final r = await _sendDac(req);
+    if (!_okRes(r)) return false;
+    final after = await readAcl();
+    final ok = rm.every((m) => !after.black.contains(m)) && ad.every((e) => after.black.contains(normMac(e.key)));
+    if (!ok) AppLog.add('ACL', 'schedule: الراوتر رد success بس القراية التانية مش مطابقة');
+    return ok;
   }
 
-  /// fix19: حظر/فك جهاز واحد متوصل بالراوتر مباشرة.
+  /// fix19/v1.5: حظر/فك جهاز واحد متوصل بالراوتر مباشرة — زي زرار «حظر» في صفحة الراوتر بالظبط.
   /// [enableBlack] لازم تبقى true لو الفلتر مقفول (المستخدم وافق إن الفلتر يتشغّل بنظام القايمة السودا).
   /// بعد الأمر: بنقرا تاني، ولو حظر بنستنى لحد 15 ثانية نشوف الجهاز فصل ولا لأ.
   Future<ZteBlockResult> blockDevice(String mac, String name, bool block, {bool enableBlack = false, bool waitGone = true}) async {
     final m = normMac(mac);
-    if (!ZteAclLearn.fields.learned) await ZteAclLearn.learn(host);
     final cur = await readAcl();
     final plan = planZteBlock(cur, m, block, enableBlack: enableBlack);
     if (plan.refuse != null) return ZteBlockResult(false, plan.refuse!, needsEnable: plan.needsEnable);
-    final names = [...cur.blackNames];
-    while (names.length < cur.black.length) {
-      names.add('A2R');
+    if (block && cur.black.contains(m) && cur.kind == 'black') return ZteBlockResult(true, 'الجهاز محظور أصلًا على الراوتر ✓');
+    if (block && cur.black.length >= kZteBlackMax) return ZteBlockResult(false, 'القايمة السودا على الراوتر مليانة ($kZteBlackMax جهاز) — شيل جهاز منها الأول');
+    if (await _wpsOn()) return ZteBlockResult(false, 'الـ WPS شغال على الراوتر — الراوتر مش بيقبل تغيير الحظر والـ WPS شغال. اقفله من صفحة الراوتر وجرّب تاني.');
+    Map<String, String> req;
+    if (block) {
+      final st = await _stationsForNames();
+      final me = (await getOne('user_ip_addr')).trim();
+      if (me.isNotEmpty && st.any((s) => normMac(s.mac) == m && s.ip.trim() == me)) {
+        return ZteBlockResult(false, 'ده الموبايل اللي التطبيق شغال عليه — الراوتر مش بيسمح تحظر نفسك');
+      }
+      final host = routerHostOf(st, m);
+      final nm = zteBlockName(host, name.isEmpty ? 'A2R' : name, m);
+      AppLog.add('ACL', 'اسم الجهاز في القايمة: $nm${host.isEmpty ? ' (الراوتر مش مدّيله اسم)' : ' (من الراوتر)'}');
+      req = zteDacRequest(cur, add: [(routerMacOf(st, m), nm)], mode: cur.kind == 'off' ? '2' : null);
+    } else {
+      req = zteDacRequest(cur, remove: {m});
     }
-    final macs = [...cur.black];
-    final i = macs.indexOf(m);
-    if (block && i < 0) {
-      macs.add(m);
-      names.add(name.isEmpty ? 'A2R' : name.replaceAll(';', ' '));
-    } else if (!block && i >= 0) {
-      macs.removeAt(i);
-      names.removeAt(i);
-    }
-    final r = await _sendBlack(macs, names);
+    final r = await _sendDac(req);
     final res = '${r['result'] ?? ''}';
     await Future.delayed(const Duration(seconds: 2));
     final after = await readAcl();
@@ -8087,8 +8192,8 @@ class ZteRouter {
         }
       }
       final still = (await stations()).where((s) => normMac(s.mac) == m).map((s) => s.ip).join(',');
-      AppLog.add('ACL', 'لسه ظاهر بعد الحظر بـ 15 ثانية: $m ip=$still — الأمر اتبعت زي صفحة الراوتر بالظبط (Tn). لو لسه عنده نت بعد ما يقفل/يفتح الواي فاي: جرّب الحظر من صفحة الراوتر نفسها وقارن.');
-      return ZteBlockResult(true, 'الجهاز اتضاف للقايمة السودا والفلتر شغال، بس لسه ظاهر متوصل بعد 15 ثانية — بعض الراوترات مش بتفصل اللي متوصل غير لما يعيد الاتصال. اقفل/افتح الواي فاي عنده؛ لو لسه عنده نت جرّب تحظره من صفحة الراوتر نفسها (192.168.7.1) وابعتلي السجل.');
+      AppLog.add('ACL', 'لسه ظاهر بعد الحظر بـ 15 ثانية: $m ip=$still (setDeviceAccessControlList زي صفحة الراوتر)');
+      return ZteBlockResult(true, 'الجهاز اتضاف للقايمة السودا، بس لسه ظاهر متوصل بعد 15 ثانية. استنى دقيقة وشوف النت عنده؛ لو لسه شغال ابعتلي السجل.');
     }
     return listed
         ? ZteBlockResult(false, 'الراوتر رد «$res» بس الجهاز لسه في القايمة السودا — ابعتلي السجل')
