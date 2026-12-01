@@ -1214,6 +1214,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             ])));
         if (mounted) setState(() {});
       }),
+      ToolItem(Icons.public_off_rounded, 'حظر المواقع', () => Navigator.push(context, MaterialPageRoute(builder: (_) => SiteBlockPage(router: router)))),
       ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage()))),
       ToolItem(Icons.data_usage_rounded, 'باقة النت', () {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
@@ -1255,7 +1256,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             padding: EdgeInsets.only(bottom: 8),
             child: Text('أهم الأدوات', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white70)),
           ),
-          ToolGrid(items: tools, main: 12, title: 'أدوات تانية'),
+          ToolGrid(items: tools, main: 13, title: 'أدوات تانية'),
         ]),
       ),
     );
@@ -22754,7 +22755,7 @@ String linkErrAr(String e) {
 /// يدمج سحبة جديدة مع اللي متخزن: الأيام والتطبيقات بتتبدل باليوم، المواقع بتتجمع من غير تكرار، وبنمسح الأقدم من 62 يوم
 Map<String, dynamic> linkMerge(Map<String, dynamic>? old, Map<String, dynamic> fresh, DateTime now) {
   final out = Map<String, dynamic>.from(old ?? const {});
-  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind']) {
+  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind', 'rules_h']) {
     if (fresh.containsKey(k)) out[k] = fresh[k];
   }
   final cut = dayKey(now.subtract(const Duration(days: kLinkKeepDays)));
@@ -23018,6 +23019,7 @@ class LinkStore {
     await Store.p.remove('link_lim_$id');
     await Store.p.remove('link_seen_$id');
     await LinkCut.forget(id);
+    await BlockStore.forget(id);
   }
 
   /// v1.2: يوم بداية الباقة لكل الأجهزة (1 = أول الشهر)
@@ -23224,6 +23226,14 @@ class LinkUsage {
       }
     }
     final lost = linkPermLost(old?['perm'] as Map?, fresh['perm'] as Map?);
+    // 2026-12-01: حظر المواقع/التطبيقات — لو القواعد اللي على الجهاز مش هي اللي متحطة هنا، نبعتها
+    if (d.kind == 'link') {
+      try {
+        await BlockStore.pushIfNeeded(d, reported: fresh.containsKey('rules_h') ? '${fresh['rules_h']}' : null).timeout(const Duration(seconds: 8));
+      } catch (e) {
+        AppLog.add('BLOCK', '${d.name}: $e');
+      }
+    }
     final m = linkMerge(old, fresh, DateTime.now());
     await LinkStore.saveSnap(d.id, m);
     await Store.p.setInt('link_seen_${d.id}', DateTime.now().millisecondsSinceEpoch);
@@ -25138,6 +25148,693 @@ class _BlockedListPageState extends State<BlockedListPage> {
           ),
         ]),
       ),
+    );
+  }
+}
+
+// ======================================================================
+// 2026-12-01: حظر مواقع وتطبيقات
+//  (1) الشبكة كلها: فلتر المواقع بتاع الراوتر نفسه (صفحة #url_filter = firewall/url_filter.js على راوتره)
+//      قراية: cmd=websURLFilters → "url1;url2;…" — إضافة: goformId=URL_FILTER_ADD, addURLFilter
+//      مسح: goformId=URL_FILTER_DELETE, url_filter_delete_id="0;2;" — أقصى عدد 10 (urlFilterMax في config.js)
+//  (2) جهاز معين / كل الأجهزة: القواعد بتتحط هنا في A2R Home وبتتبعت لـ A2R Link (1.4+) على كل جهاز، وهو اللي بيقفل
+// ======================================================================
+
+/// أقصى عدد في فلتر المواقع على راوتره (config.js: urlFilterMax:10)
+const int kUrlFilterMax = 10;
+
+/// المواقع الجاهزة — عدّل هنا بس. router = اللي بيتحط في فلتر الراوتر (خانة واحدة)، sites = اللي A2R Link بيقفله في المتصفح،
+/// apps = تطبيقات الموقع ده اللي A2R Link بيقفلها، warn = تحذير قبل الحظر
+class BlockChip {
+  final String name, router;
+  final List<String> sites, apps;
+  final String warn;
+  const BlockChip(this.name, this.router, this.sites, this.apps, {this.warn = ''});
+}
+
+const List<BlockChip> kBlockChips = [
+  BlockChip('Facebook', 'facebook.com', ['facebook.com', 'fb.com', 'fb.watch', 'messenger.com'], ['com.facebook.katana', 'com.facebook.lite'],
+      warn: 'ماسنجر ممكن يقف كمان لأنه على نفس سيرفرات فيسبوك'),
+  BlockChip('Instagram', 'instagram.com', ['instagram.com'], ['com.instagram.android', 'com.instagram.lite']),
+  BlockChip('TikTok', 'tiktok.com', ['tiktok.com', 'tiktokv.com'], ['com.zhiliaoapp.musically', 'com.ss.android.ugc.trill', 'com.zhiliaoapp.musically.go']),
+  BlockChip('YouTube', 'youtube.com', ['youtube.com', 'youtu.be', 'm.youtube.com'], ['com.google.android.youtube', 'app.revanced.android.youtube']),
+  BlockChip('WhatsApp', 'whatsapp.com', ['whatsapp.com', 'web.whatsapp.com'], ['com.whatsapp', 'com.whatsapp.w4b'],
+      warn: 'ممكن يوقّف رسايل واتساب نفسها على الجهاز، مش بس الموقع'),
+  BlockChip('Snapchat', 'snapchat.com', ['snapchat.com'], ['com.snapchat.android']),
+  BlockChip('X / Twitter', 'x.com', ['x.com', 'twitter.com'], ['com.twitter.android']),
+  BlockChip('Telegram', 'telegram.org', ['telegram.org', 't.me', 'web.telegram.org'], ['org.telegram.messenger', 'org.telegram.messenger.web', 'org.thunderdog.challegram']),
+  BlockChip('Netflix', 'netflix.com', ['netflix.com'], ['com.netflix.mediaclient']),
+  BlockChip('Shahid', 'shahid.mbc.net', ['shahid.mbc.net'], ['net.mbc.shahid']),
+  BlockChip('Roblox', 'roblox.com', ['roblox.com'], ['com.roblox.client']),
+  BlockChip('PUBG', 'pubgmobile.com', ['pubgmobile.com', 'pubg.com'], ['com.tencent.ig', 'com.pubg.krmobile', 'com.vng.pubgmobile', 'com.rekoo.pubgm', 'com.pubg.imobile']),
+  BlockChip('Free Fire', 'ff.garena.com', ['ff.garena.com', 'garena.com'], ['com.dts.freefireth', 'com.dts.freefiremax']),
+  BlockChip('Discord', 'discord.com', ['discord.com', 'discord.gg', 'discordapp.com'], ['com.discord']),
+  BlockChip('Twitch', 'twitch.tv', ['twitch.tv'], ['tv.twitch.android.app']),
+  BlockChip('Reddit', 'reddit.com', ['reddit.com', 'redd.it'], ['com.reddit.frontpage']),
+  BlockChip('Pinterest', 'pinterest.com', ['pinterest.com', 'pin.it'], ['com.pinterest']),
+  BlockChip('Likee', 'likee.video', ['likee.video', 'like.video'], ['video.like']),
+  BlockChip('Bigo Live', 'bigo.tv', ['bigo.tv'], ['sg.bigo.live']),
+];
+
+/// تطبيقات A2R Link عمره ما يقفلها (حتى لو اتكتبت غلط) — الإعدادات، التليفون، الطوارئ، شاشة النظام، Link نفسه
+const Set<String> kBlockNeverApps = {
+  'com.a2r.link', 'com.a2r.home', 'android', 'com.android.settings', 'com.android.systemui', 'com.android.phone', 'com.android.dialer',
+  'com.google.android.dialer', 'com.samsung.android.dialer', 'com.android.server.telecom', 'com.android.emergency', 'com.google.android.apps.safetyhub',
+  'com.android.contacts', 'com.samsung.android.app.contacts', 'com.android.packageinstaller', 'com.google.android.packageinstaller',
+  'com.android.launcher', 'com.android.launcher3', 'com.google.android.apps.nexuslauncher', 'com.sec.android.app.launcher', 'com.miui.home',
+  'com.bbk.launcher2', 'com.vivo.launcher', 'com.oppo.launcher', 'com.realme.launcher', 'com.huawei.android.launcher', 'com.transsion.hilauncher',
+};
+
+/// اسم موقع/رابط مكتوب → صيغة بسيطة للراوتر ولـ Link: حروف صغيرة، من غير http(s)://، من غير www.، من غير / في الآخر.
+/// null = مش مقبول (فاضي، فيه مسافات، *، أو حروف غريبة). (pure)
+String? blockNormSite(String raw) {
+  var t = raw.trim().toLowerCase();
+  if (t.isEmpty) return null;
+  if (t.startsWith('https://')) {
+    t = t.substring(8);
+  } else if (t.startsWith('http://')) {
+    t = t.substring(7);
+  }
+  if (t.startsWith('www.')) t = t.substring(4);
+  while (t.endsWith('/')) {
+    t = t.substring(0, t.length - 1);
+  }
+  if (t.isEmpty || t.length > 100) return null;
+  if (!RegExp(r'^[a-z0-9.\-]+(/[a-z0-9._~\-/?=&%]*)?$').hasMatch(t)) return null;
+  final host = t.split('/').first;
+  if (!host.contains('.') || host.startsWith('.') || host.endsWith('.') || host.contains('..')) return null;
+  return t;
+}
+
+/// للـ Link: الدومين بس (من غير مسار)
+String? blockNormDomain(String raw) => blockNormSite(raw)?.split('/').first;
+
+/// اسم تطبيق (package) مكتوب: حروف/أرقام/نقط/_ وفيه نقطة على الأقل. (pure)
+String? blockNormPkg(String raw) {
+  final t = raw.trim();
+  if (!RegExp(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$').hasMatch(t)) return null;
+  if (kBlockNeverApps.contains(t)) return null;
+  return t;
+}
+
+/// رد websURLFilters → القايمة بالترتيب (الـ index = مكانها). (pure — زي getUrlFilterList في service.js)
+List<String> urlFilterParse(String raw) {
+  if (raw.isEmpty) return [];
+  final l = raw.split(';');
+  // الراوتر ممكن يرجّع «;» في الآخر → آخر عنصر فاضي، منحسبهوش (عدد الصفوف لازم يبقى صح علشان الـ index)
+  while (l.isNotEmpty && l.last.isEmpty) {
+    l.removeLast();
+  }
+  return l;
+}
+
+/// url_filter_delete_id زي الصفحة: الـ indexes مفصولة بـ «;» وفي الآخر «;». (pure)
+String urlFilterDeleteId(Iterable<int> idx) => '${idx.join(';')};';
+
+/// indexes الروابط دي في القايمة الحالية (لو متكررة → كلهم). (pure)
+List<int> urlFilterIndexesOf(List<String> list, Iterable<String> urls) {
+  final want = urls.map((e) => e.toLowerCase()).toSet();
+  return [
+    for (var i = 0; i < list.length; i++)
+      if (want.contains(list[i].toLowerCase())) i
+  ];
+}
+
+/// الموقع ده موجود في فلتر الراوتر؟ (من غير فرق كابيتال/سمول وwww.)
+bool urlFilterHas(List<String> list, String url) {
+  final u = blockNormSite(url) ?? url.toLowerCase();
+  return list.any((e) => (blockNormSite(e) ?? e.toLowerCase()) == u);
+}
+
+extension ZteUrlFilter on ZteRouter {
+  /// قراية فلتر المواقع
+  Future<List<String>> readUrlFilters() async {
+    Map<String, dynamic> j = {};
+    try {
+      j = await get(['websURLFilters']);
+    } catch (e) {
+      AppLog.add('URLF', 'websURLFilters ✗ $e');
+    }
+    if (!j.containsKey('websURLFilters')) {
+      final ok = await isLoggedIn().catchError((_) => false);
+      if (!ok) AppLog.add('URLF', 'الجلسة كانت واقعة → دخول تاني: ${await relogin() ? 'تمام' : 'فشل'}');
+      await Future.delayed(const Duration(milliseconds: 1200));
+      j = await get(['websURLFilters']);
+    }
+    final l = urlFilterParse('${j['websURLFilters'] ?? ''}');
+    AppLog.add('URLF', 'فلتر المواقع: ${l.length}/$kUrlFilterMax ${l.join(' | ')}');
+    return l;
+  }
+
+  /// POST بنفس ترتيب الصفحة (isTest, goformId, …) + AD جديد آخر حقل
+  Future<Map<String, dynamic>> _postUrlf(String goformId, Map<String, String> fields) async {
+    final body = <String, String>{'isTest': 'false', 'goformId': goformId, ...fields};
+    final info = await get(['wa_inner_version', 'cr_version', 'RD']).catchError((_) => <String, dynamic>{});
+    final inner = '${info['wa_inner_version'] ?? ''}'.isEmpty ? innerVersion : '${info['wa_inner_version']}';
+    final cr = '${info['cr_version'] ?? ''}'.isEmpty ? crVersion : '${info['cr_version']}';
+    final rd = '${info['RD'] ?? ''}';
+    if (rd.isNotEmpty && inner.isNotEmpty) body['AD'] = md5Hex(md5Hex('$inner$cr') + rd);
+    AppLog.add('URLF', 'POST ${zteDacLogLine(body)}');
+    final r = await _c
+        .post(Uri.parse('$base/goform/goform_set_cmd_process'),
+            headers: {..._headers, 'Origin': base, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'}, body: body)
+        .timeout(const Duration(seconds: 12));
+    _takeCookie(r);
+    final txt = utf8.decode(r.bodyBytes, allowMalformed: true);
+    AppLog.add('URLF', '← ${r.statusCode} $txt');
+    try {
+      final d = jsonDecode(txt);
+      if (d is Map<String, dynamic>) return d;
+    } catch (_) {}
+    return {'result': txt};
+  }
+
+  /// يضيف موقع. بيرجع '' لو اتضاف واتأكد بالقراية، وإلا سبب الرفض (من غير ما يغيّر النص ويجرب تاني)
+  Future<String> addUrlFilter(String raw) async {
+    final url = blockNormSite(raw);
+    if (url == null) return 'اكتب اسم الموقع بس (زي tiktok.com) من غير مسافات أو *';
+    var cur = await readUrlFilters();
+    if (urlFilterHas(cur, url)) return 'موجود قبل كده';
+    if (cur.length >= kUrlFilterMax) return 'الراوتر بياخد $kUrlFilterMax مواقع بس — امسح واحد الأول';
+    var r = await _postUrlf('URL_FILTER_ADD', {'addURLFilter': url});
+    if (!ZteRouter._okRes(r)) {
+      final ok = await isLoggedIn().catchError((_) => false);
+      if (ok || !await relogin()) return 'الراوتر رفض: «${r['result']}»';
+      // الجلسة كانت واقعة: نقرا تاني الأول (ممكن يكون اتضاف) وبعدين نبعت مرة واحدة بس
+      cur = await readUrlFilters();
+      if (!urlFilterHas(cur, url)) {
+        AppLog.add('URLF', 'URL_FILTER_ADD رجع «${r['result']}» والجلسة كانت واقعة → دخلت تاني وهبعت نفس الطلب مرة واحدة');
+        r = await _postUrlf('URL_FILTER_ADD', {'addURLFilter': url});
+        if (!ZteRouter._okRes(r)) return 'الراوتر رفض: «${r['result']}»';
+      }
+    }
+    await Future.delayed(const Duration(milliseconds: 800));
+    final after = await readUrlFilters();
+    return urlFilterHas(after, url) ? '' : 'الراوتر قال تمام بس الموقع مش ظاهر في القايمة — جرب تاني أو شوف صفحة الراوتر';
+  }
+
+  /// يمسح مواقع بالاسم (الـ index بيتحسب من قراية جديدة قبلها على طول). '' = اتمسحت
+  Future<String> deleteUrlFilters(Iterable<String> urls) async {
+    final names = urls.toList();
+    var cur = await readUrlFilters();
+    var idx = urlFilterIndexesOf(cur, names);
+    if (idx.isEmpty) return '';
+    var r = await _postUrlf('URL_FILTER_DELETE', {'url_filter_delete_id': urlFilterDeleteId(idx)});
+    if (!ZteRouter._okRes(r)) {
+      final ok = await isLoggedIn().catchError((_) => false);
+      if (ok || !await relogin()) return 'الراوتر رفض: «${r['result']}»';
+      cur = await readUrlFilters();
+      idx = urlFilterIndexesOf(cur, names);
+      if (idx.isEmpty) return '';
+      AppLog.add('URLF', 'URL_FILTER_DELETE رجع «${r['result']}» والجلسة كانت واقعة → دخلت تاني وهبعت مرة واحدة');
+      r = await _postUrlf('URL_FILTER_DELETE', {'url_filter_delete_id': urlFilterDeleteId(idx)});
+      if (!ZteRouter._okRes(r)) return 'الراوتر رفض: «${r['result']}»';
+    }
+    await Future.delayed(const Duration(milliseconds: 800));
+    final after = await readUrlFilters();
+    return urlFilterIndexesOf(after, names).isEmpty ? '' : 'لسه موجود بعد المسح — شوف صفحة الراوتر';
+  }
+}
+
+// ---------------- قواعد A2R Link ----------------
+
+/// قواعد حظر: مواقع (الدومين بيقفل كل اللي تحته) + تطبيقات (package) + فيديوهات فيسبوك (تجريبي)
+class BlockRules {
+  final List<String> sites, apps;
+  final bool fbVideos;
+  const BlockRules({this.sites = const [], this.apps = const [], this.fbVideos = false});
+  bool get isEmpty => sites.isEmpty && apps.isEmpty && !fbVideos;
+  Map<String, dynamic> toJson() => {'sites': sites, 'apps': apps, 'fbv': fbVideos};
+  static BlockRules fromJson(Map? m) => BlockRules(
+        sites: [for (final s in (m?['sites'] as List? ?? const [])) '$s'],
+        apps: [for (final s in (m?['apps'] as List? ?? const [])) '$s'],
+        fbVideos: m?['fbv'] == true,
+      );
+  BlockRules copyWith({List<String>? sites, List<String>? apps, bool? fbVideos}) =>
+      BlockRules(sites: sites ?? this.sites, apps: apps ?? this.apps, fbVideos: fbVideos ?? this.fbVideos);
+}
+
+/// قواعد الجهاز = «كل الأجهزة» + الخاصة بيه، من غير تكرار، مترتبة، ومن غير التطبيقات الممنوع قفلها. (pure)
+BlockRules blockMerge(BlockRules all, BlockRules dev) {
+  final s = <String>{
+    for (final x in [...all.sites, ...dev.sites])
+      if (blockNormDomain(x) != null) blockNormDomain(x)!
+  }.toList()
+    ..sort();
+  final a = <String>{
+    for (final x in [...all.apps, ...dev.apps])
+      if (blockNormPkg(x) != null) blockNormPkg(x)!
+  }.toList()
+    ..sort();
+  return BlockRules(sites: s, apps: a, fbVideos: all.fbVideos || dev.fbVideos);
+}
+
+/// بصمة القواعد (FNV-1a 32 bit على JSON مترتب) — A2R Link بيرجّعها في /usage علشان نعرف اتطبّقت ولا لأ. (pure)
+String blockHash(BlockRules r) {
+  final s = jsonEncode({'a': r.apps, 'f': r.fbVideos ? 1 : 0, 's': r.sites});
+  var h = 0x811c9dc5;
+  for (final b in utf8.encode(s)) {
+    h ^= b;
+    h = (h * 0x01000193) & 0xFFFFFFFF;
+  }
+  return h.toRadixString(16).padLeft(8, '0');
+}
+
+/// اللي بيتبعت لـ A2R Link على POST /rules. (pure)
+Map<String, dynamic> blockPayload(BlockRules merged, int nowMs) => {...merged.toJson(), 'h': blockHash(merged), 't': nowMs};
+
+/// حالة الجهاز: ok = اتطبّق، wait = مستني الجهاز، old = A2R Link قديم، acc = تسهيل الاستخدام مقفول، none = مفيش قواعد. (pure)
+String blockStatus({required BlockRules merged, required String reportedHash, required bool? accessOn, required String linkVersion, required bool oldLink}) {
+  if (merged.isEmpty && (reportedHash.isEmpty || reportedHash == blockHash(merged))) return 'none';
+  if (oldLink) return 'old';
+  if (reportedHash != blockHash(merged)) return 'wait';
+  if (accessOn == false) return 'acc';
+  return 'ok';
+}
+
+/// الشريحة دي متحظرة على الجهاز (كل مواقعها وتطبيقاتها موجودين)؟ (pure)
+bool blockChipOn(BlockRules r, BlockChip c) => c.sites.every(r.sites.contains) && c.apps.every(r.apps.contains);
+
+/// تشغيل/إطفاء شريحة. (pure)
+BlockRules blockChipToggle(BlockRules r, BlockChip c, bool on) {
+  if (on) {
+    return r.copyWith(sites: <String>{...r.sites, ...c.sites}.toList()..sort(), apps: <String>{...r.apps, ...c.apps}.toList()..sort());
+  }
+  return r.copyWith(sites: r.sites.where((s) => !c.sites.contains(s)).toList(), apps: r.apps.where((s) => !c.apps.contains(s)).toList());
+}
+
+class BlockStore {
+  static BlockRules _read(String k) {
+    try {
+      return BlockRules.fromJson(jsonDecode(Store.p.getString(k) ?? '{}') as Map);
+    } catch (_) {
+      return const BlockRules();
+    }
+  }
+
+  static BlockRules get all => _read('blk_all');
+  static BlockRules dev(String id) => _read('blk_dev_$id');
+  static Future<void> setAll(BlockRules r) => Store.p.setString('blk_all', jsonEncode(r.toJson()));
+  static Future<void> setDev(String id, BlockRules r) => Store.p.setString('blk_dev_$id', jsonEncode(r.toJson()));
+  static BlockRules merged(String id) => blockMerge(all, dev(id));
+
+  /// آخر بصمة الجهاز أكّدها (من /rules أو /usage)
+  static String okHash(String id) => Store.p.getString('blk_ok_$id') ?? '';
+  static Future<void> setOkHash(String id, String h) => Store.p.setString('blk_ok_$id', h);
+  static bool oldLink(String id) => Store.p.getBool('blk_old_$id') ?? false;
+  static Future<void> setOldLink(String id, bool v) => Store.p.setBool('blk_old_$id', v);
+  static Future<void> forget(String id) async {
+    for (final k in ['blk_dev_$id', 'blk_ok_$id', 'blk_old_$id']) {
+      await Store.p.remove(k);
+    }
+  }
+
+  /// يبعت القواعد لجهاز لو مش متطبّقة عنده. reported = البصمة اللي رجعت في /usage (لو فيه)
+  static Future<String> pushIfNeeded(LinkDev d, {String? reported}) async {
+    if (d.kind != 'link') return 'pc';
+    final m = merged(d.id);
+    final h = blockHash(m);
+    if (reported != null && reported.isNotEmpty) await setOkHash(d.id, reported);
+    if ((reported ?? okHash(d.id)) == h) return 'ok';
+    if (m.isEmpty && (reported ?? okHash(d.id)).isEmpty) return 'ok';
+    final c = LinkClient(d.host, port: d.port, token: d.token);
+    try {
+      final r = await c.rules(blockPayload(m, DateTime.now().millisecondsSinceEpoch));
+      final got = '${r['h'] ?? ''}';
+      await setOldLink(d.id, false);
+      if (got == h) {
+        await setOkHash(d.id, h);
+        AppLog.add('BLOCK', '${d.name}: القواعد اتطبّقت ($h) مواقع=${m.sites.length} تطبيقات=${m.apps.length} فيديو_فيسبوك=${m.fbVideos}');
+        return 'ok';
+      }
+      return 'wait';
+    } catch (e) {
+      final s = '$e';
+      if (s.contains(linkErrAr('no_route'))) {
+        await setOldLink(d.id, true);
+        return 'old';
+      }
+      AppLog.add('BLOCK', '${d.name}: مقدرتش أبعت القواعد — $e');
+      return 'wait';
+    } finally {
+      c.close();
+    }
+  }
+
+  /// يبعت لكل الأجهزة (بعد أي تعديل)
+  static Future<Map<String, String>> pushAll() async {
+    final out = <String, String>{};
+    await Future.wait([
+      for (final d in LinkStore.devs)
+        if (d.kind == 'link') pushIfNeeded(d).timeout(const Duration(seconds: 8), onTimeout: () => 'wait').then((v) => out[d.id] = v)
+    ]);
+    return out;
+  }
+}
+
+extension LinkClientRules on LinkClient {
+  Future<Map<String, dynamic>> rules(Map<String, dynamic> payload) => _json('POST', '/rules', json: payload, timeout: const Duration(seconds: 8));
+}
+
+// ---------------- الشاشة ----------------
+class SiteBlockPage extends StatefulWidget {
+  final ZteRouter? router;
+  const SiteBlockPage({super.key, required this.router});
+  @override
+  State<SiteBlockPage> createState() => _SiteBlockPageState();
+}
+
+class _SiteBlockPageState extends State<SiteBlockPage> {
+  List<String>? rlist; // فلتر الراوتر
+  String rmsg = '';
+  bool rbusy = false;
+  final Map<String, Map<String, dynamic>?> snaps = {};
+  Map<String, String> push = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRouter();
+    _loadSnaps();
+  }
+
+  Future<void> _loadRouter() async {
+    final r = widget.router;
+    if (r == null) {
+      setState(() => rmsg = 'ادخل على الراوتر الأول من تبويب الشبكة');
+      return;
+    }
+    setState(() => rbusy = true);
+    try {
+      final l = await r.readUrlFilters();
+      if (mounted) setState(() => (rlist = l, rmsg = ''));
+    } catch (e) {
+      if (mounted) setState(() => rmsg = 'مقدرتش أقرا فلتر المواقع من الراوتر: $e');
+    } finally {
+      if (mounted) setState(() => rbusy = false);
+    }
+  }
+
+  Future<void> _loadSnaps() async {
+    for (final d in LinkStore.devs) {
+      snaps[d.id] = await LinkStore.snap(d.id);
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _rAdd(String raw, {String warn = ''}) async {
+    final r = widget.router;
+    if (r == null || rbusy) return;
+    if (warn.isNotEmpty && !await confirm(context, '$warn\n\nأحظره على الشبكة كلها؟')) return;
+    setState(() => rbusy = true);
+    final e = await r.addUrlFilter(raw).catchError((x) => 'حصل خطأ: $x');
+    if (!mounted) return;
+    toast(context, e.isEmpty ? 'اتحظر ✓ — جرّبه من جهاز تاني' : e);
+    setState(() => rbusy = false);
+    await _loadRouter();
+  }
+
+  Future<void> _rDel(String url) async {
+    final r = widget.router;
+    if (r == null || rbusy) return;
+    if (!await confirm(context, 'أشيل $url من فلتر الراوتر؟')) return;
+    setState(() => rbusy = true);
+    final e = await r.deleteUrlFilters([url]).catchError((x) => 'حصل خطأ: $x');
+    if (!mounted) return;
+    toast(context, e.isEmpty ? 'اتشال ✓' : e);
+    setState(() => rbusy = false);
+    await _loadRouter();
+  }
+
+  Widget _routerSection() {
+    final l = rlist ?? const <String>[];
+    final full = l.length >= kUrlFilterMax;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Icon(Icons.router_rounded, color: kGold, size: 20),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('الشبكة كلها (من الراوتر)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15))),
+            if (rlist != null) Badge2('${l.length}/$kUrlFilterMax', color: full ? kBad : kGold),
+            IconButton(onPressed: rbusy ? null : _loadRouter, icon: const Icon(Icons.refresh, size: 20)),
+          ]),
+          const Text('بيتقفل على كل جهاز على الراوتر، حتى اللي ورا الأكسس. الراوتر بياخد 10 مواقع بس. مواقع https بتتقفل ولا لأ ده على الراوتر نفسه — جرّب موقع واحد الأول من جهاز تاني. فيديوهات فيسبوك متنفعش تتفصل عن فيسبوك من الراوتر.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+          if (rbusy) const Padding(padding: EdgeInsets.symmetric(vertical: 6), child: LinearProgressIndicator()),
+          if (rmsg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(rmsg, style: const TextStyle(color: kBad, fontSize: 12.5))),
+          if (rlist != null) ...[
+            const SizedBox(height: 8),
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final c in kBlockChips)
+                Builder(builder: (_) {
+                  final on = urlFilterHas(l, c.router);
+                  return FilterChip(
+                    label: Text(c.name),
+                    selected: on,
+                    showCheckmark: true,
+                    onSelected: rbusy || (!on && full) ? null : (_) => on ? _rDel(l.firstWhere((e) => urlFilterHas([e], c.router))) : _rAdd(c.router, warn: c.warn),
+                  );
+                }),
+            ]),
+            const SizedBox(height: 8),
+            for (final u in l)
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.block, color: kBad, size: 20),
+                title: Text(u, textDirection: TextDirection.ltr),
+                trailing: IconButton(icon: const Icon(Icons.delete_outline), onPressed: rbusy ? null : () => _rDel(u)),
+              ),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                onPressed: rbusy || full
+                    ? null
+                    : () async {
+                        final t = await askText(context, 'موقع للشبكة كلها', hint: 'tiktok.com', type: TextInputType.url);
+                        if (t != null && t.trim().isNotEmpty) await _rAdd(t);
+                      },
+                icon: const Icon(Icons.add),
+                label: Text(full ? 'القايمة مليانة (10)' : 'ضيف موقع'),
+              ),
+            ),
+          ],
+        ]),
+      ),
+    );
+  }
+
+  String _statusAr(LinkDev d) {
+    final snap = snaps[d.id];
+    final m = BlockStore.merged(d.id);
+    final st = blockStatus(
+        merged: m,
+        reportedHash: BlockStore.okHash(d.id),
+        accessOn: (snap?['perm'] as Map?)?['access'] as bool?,
+        linkVersion: '${snap?['v'] ?? ''}',
+        oldLink: BlockStore.oldLink(d.id));
+    switch (st) {
+      case 'ok':
+        return 'اتطبّق ✓ (${m.sites.length} موقع • ${m.apps.length} تطبيق${m.fbVideos ? ' • فيديوهات فيسبوك' : ''})';
+      case 'wait':
+        return 'مستني الجهاز يتصل بالواي فاي علشان ياخد القواعد';
+      case 'old':
+        return 'A2R Link على الجهاز ده قديم — حدّثه لـ 1.4';
+      case 'acc':
+        return '⚠️ اتطبّق بس «A2R Link — المواقع» مقفول في تسهيل الاستخدام على الجهاز — الحظر مش هيشتغل';
+      default:
+        return 'مفيش حظر';
+    }
+  }
+
+  Future<void> _edit({LinkDev? d}) async {
+    final title = d == null ? 'كل الأجهزة' : d.name;
+    final apps = <String, String>{};
+    for (final s in (d == null ? snaps.values : [snaps[d.id]])) {
+      for (final a in (s?['apps'] as List? ?? const [])) {
+        final p = '${(a as Map)['p'] ?? ''}';
+        if (blockNormPkg(p) != null) apps[p] = '${a['n'] ?? p}';
+      }
+    }
+    final cur = d == null ? BlockStore.all : BlockStore.dev(d.id);
+    final res = await Navigator.push<BlockRules>(context, MaterialPageRoute(builder: (_) => BlockRulesEditPage(title: title, initial: cur, knownApps: apps, inherited: d == null ? null : BlockStore.all)));
+    if (res == null) return;
+    if (d == null) {
+      await BlockStore.setAll(res);
+    } else {
+      await BlockStore.setDev(d.id, res);
+    }
+    if (!mounted) return;
+    toast(context, 'اتحفظ — ببعته للأجهزة…');
+    push = await BlockStore.pushAll();
+    if (!mounted) return;
+    final ok = push.values.where((v) => v == 'ok').length;
+    toast(context, push.isEmpty ? 'اتحفظ' : 'اتطبّق على $ok من ${push.length} — الباقي هياخده أول ما يتصل');
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final devs = LinkStore.devs.where((d) => d.kind == 'link').toList();
+    final all = BlockStore.all;
+    return Scaffold(
+      appBar: AppBar(title: const Text('حظر مواقع وتطبيقات')),
+      body: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+        _routerSection(),
+        const SectionTitle('جهاز معين (عن طريق A2R Link)', icon: Icons.phone_android_rounded),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16),
+          child: Text('بتتحط هنا وبتتبعت لـ A2R Link على الجهاز لوحدها، وبيقفل الموقع في المتصفح والتطبيق نفسه — حتى على باقة الموبايل. لازم «A2R Link — المواقع» يبقى شغال في تسهيل الاستخدام على الجهاز.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+        ),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.devices_rounded, color: kGold),
+            title: const Text('كل الأجهزة'),
+            subtitle: Text(all.isEmpty ? 'مفيش — اللي هتحطه هنا بيتطبّق على كل جهاز فيه A2R Link' : '${all.sites.length} موقع • ${all.apps.length} تطبيق${all.fbVideos ? ' • فيديوهات فيسبوك' : ''}'),
+            trailing: const Icon(Icons.chevron_left),
+            onTap: () => _edit(),
+          ),
+        ),
+        if (devs.isEmpty)
+          const EmptyState(icon: Icons.phone_android_rounded, title: 'مفيش أجهزة مربوطة', hint: 'اربط الأجهزة الأول من «استهلاك الأجهزة»')
+        else
+          for (final d in devs)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.smartphone_rounded),
+                title: Text(d.name),
+                subtitle: Text(_statusAr(d), style: TextStyle(fontSize: 12.5, color: _statusAr(d).startsWith('⚠️') || _statusAr(d).contains('قديم') ? kBad : kMuted)),
+                trailing: const Icon(Icons.chevron_left),
+                onTap: () => _edit(d: d),
+              ),
+            ),
+      ]),
+    );
+  }
+}
+
+class BlockRulesEditPage extends StatefulWidget {
+  final String title;
+  final BlockRules initial;
+  final Map<String, String> knownApps; // package → اسم (من استهلاك الجهاز)
+  final BlockRules? inherited; // «كل الأجهزة» (للعرض بس في صفحة جهاز معين)
+  const BlockRulesEditPage({super.key, required this.title, required this.initial, required this.knownApps, this.inherited});
+  @override
+  State<BlockRulesEditPage> createState() => _BlockRulesEditPageState();
+}
+
+class _BlockRulesEditPageState extends State<BlockRulesEditPage> {
+  late BlockRules r = widget.initial;
+
+  String _appName(String p) {
+    for (final c in kBlockChips) {
+      if (c.apps.contains(p)) return c.name;
+    }
+    return widget.knownApps[p] ?? p;
+  }
+
+  Future<void> _chip(BlockChip c) async {
+    final on = blockChipOn(r, c);
+    if (on) {
+      if (!await confirm(context, 'أفك حظر ${c.name}؟')) return;
+    } else if (c.warn.isNotEmpty) {
+      if (!await confirm(context, '${c.warn}\n\nأحظره؟')) return;
+    }
+    setState(() => r = blockChipToggle(r, c, !on));
+  }
+
+  Future<void> _addSite() async {
+    final t = await askText(context, 'موقع', hint: 'example.com', type: TextInputType.url);
+    if (t == null || t.trim().isEmpty) return;
+    final d = blockNormDomain(t);
+    if (d == null) {
+      if (mounted) toast(context, 'اكتب اسم الموقع بس زي example.com');
+      return;
+    }
+    setState(() => r = r.copyWith(sites: <String>{...r.sites, d}.toList()..sort()));
+  }
+
+  Future<void> _addApp() async {
+    final known = widget.knownApps.entries.where((e) => !r.apps.contains(e.key)).toList()..sort((a, b) => a.value.compareTo(b.value));
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(c).size.height * 0.7,
+          child: ListView(children: [
+            ListTile(leading: const Icon(Icons.edit), title: const Text('اكتب اسم التطبيق (package) بإيدك'), onTap: () => Navigator.pop(c, '#type')),
+            if (known.isEmpty) const ListTile(title: Text('مفيش تطبيقات ظهرت في استهلاك الجهاز لسه', style: TextStyle(color: kMuted))),
+            for (final e in known) ListTile(title: Text(e.value), subtitle: Text(e.key, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, e.key)),
+          ]),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    var p = picked;
+    if (p == '#type') {
+      final t = await askText(context, 'اسم التطبيق (package)', hint: 'com.example.app');
+      if (t == null) return;
+      final n = blockNormPkg(t);
+      if (n == null) {
+        if (mounted) toast(context, 'الاسم ده مش مقبول (أو تطبيق نظام ممنوع يتقفل)');
+        return;
+      }
+      p = n;
+    }
+    setState(() => r = r.copyWith(apps: <String>{...r.apps, p}.toList()..sort()));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inh = widget.inherited;
+    return Scaffold(
+      appBar: AppBar(title: Text('حظر — ${widget.title}'), actions: [
+        TextButton(onPressed: () => Navigator.pop(context, r), child: const Text('حفظ')),
+      ]),
+      body: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+        const SectionTitle('أهم المواقع (الموقع + التطبيق بتاعه)', icon: Icons.star_rounded),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Wrap(spacing: 6, runSpacing: 6, children: [
+            for (final c in kBlockChips) FilterChip(label: Text(c.name), selected: blockChipOn(r, c), showCheckmark: true, onSelected: (_) => _chip(c)),
+          ]),
+        ),
+        if (inh != null && !inh.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text('ومن «كل الأجهزة» كمان: ${[...inh.sites, ...inh.apps.map(_appName)].join('، ')}${inh.fbVideos ? '، فيديوهات فيسبوك' : ''}', style: const TextStyle(fontSize: 12, color: kMuted)),
+          ),
+        SectionTitle('المواقع (${r.sites.length})', icon: Icons.public_off_rounded, trailing: TextButton.icon(onPressed: _addSite, icon: const Icon(Icons.add), label: const Text('موقع'))),
+        if (r.sites.isEmpty) const Padding(padding: EdgeInsets.symmetric(horizontal: 16), child: Text('الموقع بيتقفل هو وكل اللي تحته (m.example.com …)', style: TextStyle(fontSize: 12, color: kMuted))),
+        for (final s in r.sites)
+          ListTile(
+            dense: true,
+            leading: const Icon(Icons.block, color: kBad, size: 20),
+            title: Text(s, textDirection: TextDirection.ltr),
+            trailing: IconButton(icon: const Icon(Icons.close), onPressed: () => setState(() => r = r.copyWith(sites: r.sites.where((x) => x != s).toList()))),
+          ),
+        SectionTitle('التطبيقات (${r.apps.length})', icon: Icons.apps_rounded, trailing: TextButton.icon(onPressed: _addApp, icon: const Icon(Icons.add), label: const Text('تطبيق'))),
+        for (final p in r.apps)
+          ListTile(
+            dense: true,
+            leading: const Icon(Icons.block, color: kBad, size: 20),
+            title: Text(_appName(p)),
+            subtitle: Text(p, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11)),
+            trailing: IconButton(icon: const Icon(Icons.close), onPressed: () => setState(() => r = r.copyWith(apps: r.apps.where((x) => x != p).toList()))),
+          ),
+        const Divider(),
+        SwitchListTile(
+          value: r.fbVideos,
+          onChanged: (v) => setState(() => r = r.copyWith(fbVideos: v)),
+          title: const Text('فيديوهات الفيسبوك (تجريبي)'),
+          subtitle: const Text('فيسبوك يفضل شغال، ولما يفتح Reels أو الفيديوهات A2R Link يرجّعه. تجريبي: فيسبوك بيغيّر شكله، فممكن ميشتغلش على كل النسخ، وفيسبوك لايت غالبًا مش هيشتغل.',
+              style: TextStyle(fontSize: 12)),
+        ),
+      ]),
     );
   }
 }
