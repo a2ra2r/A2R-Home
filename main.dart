@@ -707,6 +707,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       Store.routerIp = ip;
       Store.p.setBool('router_last_ok', true);
       routerMsg = 'متصل بالراوتر ($ip) — ${r.scheme?.name}';
+      unawaited(NextDns.keepLinked(routerOk: true, routerIp: ip, why: 'دخول الراوتر'));
       if (mounted) setState(() {});
       return true;
     } catch (e) {
@@ -817,6 +818,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         }
         st = await router!.status();
         unawaited(NetLog.sample(st, source: 'app'));
+        unawaited(NextDns.keepLinked(routerOk: true, routerIp: router!.host, why: 'تحديث'));
         final list = await router!.stations();
         // v7: الأكسس (قراية بس، كل 4 دقايق على الأكتر) علشان نعرف مين عليه
         if (TotoStore.ip.isNotEmpty) {
@@ -18329,7 +18331,7 @@ class NetWatch {
 
   static Future<String> rearm() async {
     final tl = TimeLimit.counting;
-    if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled && !tl) {
+    if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled && !tl && !NextDns.on) {
       await Native4.cancelAlarm(1003);
       return 'off';
     }
@@ -18344,6 +18346,11 @@ class NetWatch {
     try {
       final st = await r.status();
       await NetLog.sample(st, source: 'bg');
+      // 2026-12-01: NextDNS — ربط عنوان البيت من الخلفية (دخلنا الراوتر = إحنا على واي فاي البيت)
+      if (NextDns.on) {
+        final l = await NextDns.keepLinked(routerOk: true, routerIp: r.host, why: 'خلفية');
+        if (l != 'wait') AppLog.add('NDNS', 'خلفية: $l');
+      }
       if (DeviceWatch.all.isNotEmpty || NewDevAlert.enabled) {
         final list = await r.stations();
         await DeviceWatch.update(watchPresentKeys(list));
@@ -25163,6 +25170,19 @@ class _BlockedListPageState extends State<BlockedListPage> {
 /// أقصى عدد في فلتر المواقع على راوتره (config.js: urlFilterMax:10)
 const int kUrlFilterMax = 10;
 
+/// نص «ازاي تجرّب» لفلتر الراوتر (pure). fw = حالة فلتر البورتات لو اتقرت
+String kUrlFilterTestHint(Map<String, dynamic>? fw) {
+  final en = '${fw?['IPPortFilterEnable'] ?? ''}';
+  final b = StringBuffer()
+    ..writeln('1) من جهاز تاني على الواي فاي: اقفل الواي فاي وافتحه، وبعدين افتح في المتصفح http://youtube.com (بـ http من غير s).')
+    ..writeln('2) لو اتقفل بـ http بس وفضل شغال بـ https أو من تطبيق يوتيوب: يبقى فلتر الراوتر بيشوف المواقع العادية بس. التطبيقات ومواقع https (وQUIC) ممكن تعدّي منه.')
+    ..writeln('3) الطريقة المضمونة للتطبيقات: الحظر من A2R Link تحت (جهاز معين أو «كل الأجهزة»).');
+  if (en == '0') {
+    b.writeln('4) فلتر البورتات على الراوتر مقفول. ممكن (مش متأكد) فلتر المواقع ميشتغلش غير وهو شغال. لو حابب تجرّب بنفسك من صفحة الراوتر: الجدار الناري ← فلتر البورتات ← شغّله، وسيب السياسة «سماح / Accept» ومن غير أي قواعد — لو اخترت «منع / Drop» النت هيقف على الكل. التطبيق مش بيغيّر الإعداد ده.');
+  }
+  return b.toString().trim();
+}
+
 /// المواقع الجاهزة — عدّل هنا بس. router = اللي بيتحط في فلتر الراوتر (خانة واحدة)، sites = اللي A2R Link بيقفله في المتصفح،
 /// apps = تطبيقات الموقع ده اللي A2R Link بيقفلها، warn = تحذير قبل الحظر
 class BlockChip {
@@ -25178,6 +25198,8 @@ const List<BlockChip> kBlockChips = [
   BlockChip('Instagram', 'instagram.com', ['instagram.com'], ['com.instagram.android', 'com.instagram.lite']),
   BlockChip('TikTok', 'tiktok.com', ['tiktok.com', 'tiktokv.com'], ['com.zhiliaoapp.musically', 'com.ss.android.ugc.trill', 'com.zhiliaoapp.musically.go']),
   BlockChip('YouTube', 'youtube.com', ['youtube.com', 'youtu.be', 'm.youtube.com'], ['com.google.android.youtube', 'app.revanced.android.youtube']),
+  // YouTube Kids منفصل: حظر YouTube مبيقفلش YouTube Kids (youtubekids.com مش تحت youtube.com، والتطبيق غير تطبيق يوتيوب)
+  BlockChip('YouTube Kids', 'youtubekids.com', ['youtubekids.com'], ['com.google.android.apps.youtube.kids']),
   BlockChip('WhatsApp', 'whatsapp.com', ['whatsapp.com', 'web.whatsapp.com'], ['com.whatsapp', 'com.whatsapp.w4b'],
       warn: 'ممكن يوقّف رسايل واتساب نفسها على الجهاز، مش بس الموقع'),
   BlockChip('Snapchat', 'snapchat.com', ['snapchat.com'], ['com.snapchat.android']),
@@ -25266,7 +25288,43 @@ bool urlFilterHas(List<String> list, String url) {
   return list.any((e) => (blockNormSite(e) ?? e.toLowerCase()) == u);
 }
 
+/// 2026-12-01 (pure): حالة فلتر البورتات/الجدار الناري من الراوتر (قراية بس — نفس الأوامر اللي صفحة port_filter بتقراها)
+/// IPPortFilterEnable: "1" شغال / "0" مقفول. DefaultFirewallPolicy بيتعرض زي ما هو (معناه مش مثبت من ملفات الراوتر).
+String fwEnableAr(String v) => v == '1' ? 'شغال' : (v == '0' ? 'مقفول' : (v.isEmpty ? 'مش معروف' : v));
+
+/// سطر حالة الجدار الناري اللي بيظهر في قسم الراوتر (pure)
+String fwStateLine(Map<String, dynamic> j) {
+  final en = '${j['IPPortFilterEnable'] ?? ''}';
+  final pol = '${j['DefaultFirewallPolicy'] ?? ''}';
+  return 'فلتر البورتات (Port Filter) على الراوتر: ${fwEnableAr(en)} (IPPortFilterEnable=${en.isEmpty ? '—' : en}) • DefaultFirewallPolicy=${pol.isEmpty ? '—' : pol}';
+}
+
+/// 2026-12-01 (pure): نفس قاعدة A2R Link — الموقع ده أو أي حاجة تحته (youtube.com بيقفل m.youtube.com بس مش youtubekids.com)
+bool blockHostMatches(String host, Iterable<String> domains) {
+  var h = host.trim().toLowerCase();
+  if (h.startsWith('www.')) h = h.substring(4);
+  for (final d0 in domains) {
+    var d = d0.trim().toLowerCase();
+    if (d.startsWith('www.')) d = d.substring(4);
+    if (d.isEmpty) continue;
+    if (h == d || h.endsWith('.$d')) return true;
+  }
+  return false;
+}
+
 extension ZteUrlFilter on ZteRouter {
+  /// 2026-12-01: قراية بس لحالة الجدار الناري (IPPortFilterEnable, DefaultFirewallPolicy) — للتشخيص، مفيش أي كتابة
+  Future<Map<String, dynamic>> readFirewallState() async {
+    try {
+      final j = await get(['IPPortFilterEnable', 'DefaultFirewallPolicy']);
+      AppLog.add('URLF', fwStateLine(j));
+      return j;
+    } catch (e) {
+      AppLog.add('URLF', 'قراية الجدار الناري ✗ $e');
+      return {};
+    }
+  }
+
   /// قراية فلتر المواقع
   Future<List<String>> readUrlFilters() async {
     Map<String, dynamic> j = {};
@@ -25497,6 +25555,733 @@ extension LinkClientRules on LinkClient {
 }
 
 // ---------------- الشاشة ----------------
+// ======================================================================
+// 2026-12-01 (أحمد 17:03 «نقفل على كل الشبكة شغلها»): حظر على الشبكة كلها بـ NextDNS
+//  - أحمد بيعمل الحساب بنفسه على my.nextdns.io (التطبيق عمره ما بيعمل حسابات)
+//  - DNS الراوتر بيتحط على عناوين NextDNS بنفس طريقة «DNS الراوتر» (APN_PROC_EX + AD جديد + قراية بعدها + رجوع للقديم)
+//  - Linked IP: التطبيق بيفتح رابط link-ip بس وهو على واي فاي البيت (بعد ما دخل الراوتر) — عمره ما بيفتحه من باقة الموبايل
+//  - لو فيه API key: الحظر من التطبيق نفسه (docs.nextdns.io: https://api.nextdns.io + X-Api-Key،
+//    /profiles/:id/parentalControl (services + blockBypass) و /profiles/:id/denylist)
+// ======================================================================
+
+const String kNextDnsLinkPrefix = 'https://link-ip.nextdns.io/';
+const String kNextDnsApi = 'https://api.nextdns.io';
+
+/// أقل وقت بين مرتين ربط العنوان (إلا لو أحمد داس «اربط دلوقتي»)
+const Duration kNextDnsLinkEvery = Duration(minutes: 10);
+
+/// زرار جاهز → خدمة في NextDNS (Parental Control ← Services). اللي مش هنا بيتحط دومينات في الـ Denylist.
+const Map<String, String> kNextDnsServiceOf = {
+  'Facebook': 'facebook',
+  'Instagram': 'instagram',
+  'TikTok': 'tiktok',
+  'YouTube': 'youtube',
+  'WhatsApp': 'whatsapp',
+  'Snapchat': 'snapchat',
+  'X / Twitter': 'twitter',
+  'Telegram': 'telegram',
+  'Netflix': 'netflix',
+  'Roblox': 'roblox',
+  'Discord': 'discord',
+  'Twitch': 'twitch',
+  'Reddit': 'reddit',
+  'Pinterest': 'pinterest',
+};
+
+/// (pure) الزرار ده بيتقفل في NextDNS ازاي: خدمة جاهزة أو دومينات في الـ Denylist
+({String? service, List<String> domains}) nextDnsTargetOf(BlockChip c) {
+  final s = kNextDnsServiceOf[c.name];
+  final d = <String>[];
+  for (final x in c.sites) {
+    final n = blockNormDomain(x);
+    if (n != null && !d.contains(n)) d.add(n);
+  }
+  return (service: s, domains: d);
+}
+
+/// (pure) رقم البروفايل (Endpoint ID) زي abc123
+bool nextDnsProfileOk(String s) => RegExp(r'^[a-z0-9]{4,16}$').hasMatch(s.trim());
+
+/// (pure) رابط Linked IP لازم يبدأ بـ https://link-ip.nextdns.io/ وبعده <البروفايل>/<المفتاح>
+bool nextDnsLinkUrlOk(String s) {
+  final t = s.trim();
+  if (!t.startsWith(kNextDnsLinkPrefix)) return false;
+  final rest = t.substring(kNextDnsLinkPrefix.length);
+  return RegExp(r'^[A-Za-z0-9]{4,16}/[A-Za-z0-9_\-]{6,128}/?$').hasMatch(rest);
+}
+
+/// (pure) رقم البروفايل من رابط Linked IP (أول جزء بعد الدومين)
+String? nextDnsProfileFromLink(String s) {
+  if (!nextDnsLinkUrlOk(s)) return null;
+  final p = s.trim().substring(kNextDnsLinkPrefix.length).split('/').first.toLowerCase();
+  return nextDnsProfileOk(p) ? p : null;
+}
+
+/// (pure) يخفي مفتاح رابط Linked IP وأي سر من السجل
+String maskNextDns(String s, [Iterable<String> secrets = const []]) {
+  var t = s.replaceAllMapped(RegExp(r'(link-ip\.nextdns\.io/[A-Za-z0-9]+/)[A-Za-z0-9_\-]+'), (m) => '${m[1]}***');
+  t = t.replaceAllMapped(RegExp(r'(X-Api-Key\s*[:=]\s*)\S+', caseSensitive: false), (m) => '${m[1]}***');
+  for (final x in secrets) {
+    if (x.length >= 6) t = t.replaceAll(x, '***');
+  }
+  return t;
+}
+
+bool _isPrivate4(String ip) =>
+    isIpv4(ip) && (ip.startsWith('192.168.') || ip.startsWith('10.') || RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(ip));
+
+/// (pure) ينفع نربط العنوان؟ بس لو دخلنا الراوتر فعلاً + الموبايل على نفس شبكة الراوتر (واي فاي البيت).
+/// من باقة الموبايل الراوتر مش هيرد، وعنوان الموبايل مش هيبقى على نفس الشبكة → false (علشان منربطش عنوان غلط).
+bool nextDnsCanLink({required bool routerOk, required String? phoneIp, required String? routerIp}) {
+  if (!routerOk) return false;
+  final a = phoneIp?.trim() ?? '', b = routerIp?.trim() ?? '';
+  if (!_isPrivate4(a) || !_isPrivate4(b) || a == b) return false;
+  final pa = a.split('.'), pb = b.split('.');
+  return pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2];
+}
+
+/// (pure) حالة الحظر من ردود الـ API
+class NextDnsState {
+  final Map<String, bool> services; // id → active
+  final Map<String, bool> deny; // دومين → active
+  final bool? blockBypass;
+  const NextDnsState(this.services, this.deny, this.blockBypass);
+
+  bool chipOn(BlockChip c) {
+    final t = nextDnsTargetOf(c);
+    if (t.service != null && services[t.service] == true) return true;
+    return t.domains.isNotEmpty && t.domains.every((d) => deny[d] == true);
+  }
+}
+
+Map<String, bool> _ndActiveList(dynamic l) {
+  final m = <String, bool>{};
+  if (l is List) {
+    for (final e in l) {
+      if (e is Map && e['id'] != null) m['${e['id']}'.toLowerCase()] = e['active'] != false;
+    }
+  }
+  return m;
+}
+
+/// (pure) GET /profiles/:id/parentalControl → {"data": {"services": [...], "blockBypass": ..}}
+({Map<String, bool> services, bool? blockBypass}) nextDnsParseParental(dynamic j) {
+  final d = j is Map ? (j['data'] is Map ? j['data'] as Map : j) : const {};
+  final bb = d['blockBypass'];
+  return (services: _ndActiveList(d['services']), blockBypass: bb is bool ? bb : null);
+}
+
+/// (pure) GET /profiles/:id/denylist → {"data": [{"id": "x.com", "active": true}]}
+Map<String, bool> nextDnsParseDeny(dynamic j) => _ndActiveList(j is Map ? j['data'] : j);
+
+/// (pure) كود الخطأ من رد الـ API (أول واحد)، أو '' لو مفيش
+String nextDnsErrCode(dynamic j) {
+  if (j is Map && j['errors'] is List && (j['errors'] as List).isNotEmpty) {
+    final e = (j['errors'] as List).first;
+    if (e is Map) return '${e['code'] ?? e['detail'] ?? 'error'}';
+    return '$e';
+  }
+  return '';
+}
+
+/// (pure) رسالة عربي لرد الـ API
+String nextDnsHttpAr(int code, String err) {
+  if (code == 401 || code == 403) return 'الـ API key غلط أو ملوش صلاحية على البروفايل ده';
+  if (code == 404) return 'البروفايل (Endpoint ID) مش موجود في الحساب ده';
+  if (code == 429) return 'NextDNS بيقول طلبات كتير — استنى شوية';
+  if (err.isNotEmpty) return 'NextDNS رد: $err';
+  return 'NextDNS رد بكود $code';
+}
+
+class NextDns {
+  static const _sec = FlutterSecureStorage();
+  static SharedPreferences get _p => Store.p;
+
+  static String get profile => _p.getString('nd_profile') ?? '';
+  static String get dns1 => _p.getString('nd_dns1') ?? '';
+  static String get dns2 => _p.getString('nd_dns2') ?? '';
+  static bool get on => _p.getBool('nd_on') ?? false;
+  static int get lastLinkMs => _p.getInt('nd_link_ms') ?? 0;
+  static String get lastLinkRes => _p.getString('nd_link_res') ?? '';
+  static int get lastLinkOkMs => _p.getInt('nd_link_ok_ms') ?? 0;
+
+  static Future<String?> linkUrl() => _sec.read(key: 'nd_linkip');
+  static Future<String?> apiKey() => _sec.read(key: 'nd_apikey');
+
+  static Future<void> save({required String profile, required String dns1, required String dns2, String? link, String? key}) async {
+    await _p.setString('nd_profile', profile.trim().toLowerCase());
+    await _p.setString('nd_dns1', dns1.trim());
+    await _p.setString('nd_dns2', dns2.trim());
+    if (link != null) link.trim().isEmpty ? await _sec.delete(key: 'nd_linkip') : await _sec.write(key: 'nd_linkip', value: link.trim());
+    if (key != null) key.trim().isEmpty ? await _sec.delete(key: 'nd_apikey') : await _sec.write(key: 'nd_apikey', value: key.trim());
+    AppLog.add('NDNS', 'اتحفظ: البروفايل=${profile.trim()} DNS=${dns1.trim()} / ${dns2.trim()} رابط=${link == null ? 'زي ما هو' : (link.trim().isEmpty ? 'اتمسح' : maskNextDns(link.trim()))} API=${key == null ? 'زي ما هو' : (key.trim().isEmpty ? 'اتمسح' : 'اتحفظ (مخفي)')}');
+  }
+
+  static Future<void> setOn(bool v) async {
+    await _p.setBool('nd_on', v);
+    await NetWatch.rearm();
+  }
+
+  /// يفتح رابط Linked IP — بس من واي فاي البيت. force = «اربط دلوقتي»/التشغيل (من غير الانتظار).
+  /// routerOk = دخلنا الراوتر دلوقتي (ده الدليل إننا في البيت).
+  static Future<String> keepLinked({required bool routerOk, required String? routerIp, String why = '', bool force = false}) async {
+    if (!on && !force) return 'off';
+    final url = await linkUrl();
+    if (url == null || !nextDnsLinkUrlOk(url)) return 'no-url';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && now - lastLinkMs < kNextDnsLinkEvery.inMilliseconds) return 'wait';
+    final phone = await phoneIpFor(routerIp);
+    if (!nextDnsCanLink(routerOk: routerOk, phoneIp: phone, routerIp: routerIp)) {
+      AppLog.add('NDNS', 'ربط العنوان اتلغى ($why): مش على واي فاي البيت (موبايل=$phone راوتر=$routerIp دخول=$routerOk)');
+      return 'not-home';
+    }
+    await _p.setInt('nd_link_ms', now);
+    String res;
+    try {
+      final r = await http.get(Uri.parse(url.trim())).timeout(const Duration(seconds: 12));
+      final b = utf8.decode(r.bodyBytes, allowMalformed: true).trim();
+      final short = b.length > 60 ? b.substring(0, 60) : b;
+      res = r.statusCode == 200 ? 'ok' : 'HTTP ${r.statusCode} $short';
+      AppLog.add('NDNS', maskNextDns('ربط العنوان ($why): ${r.statusCode} $short ← $url', [url]));
+    } catch (e) {
+      res = 'خطأ: ${e.runtimeType}';
+      AppLog.add('NDNS', 'ربط العنوان ($why) ✗ ${maskNextDns('$e', [url])}');
+    }
+    await _p.setString('nd_link_res', res);
+    if (res == 'ok') await _p.setInt('nd_link_ok_ms', now);
+    return res;
+  }
+
+  // ---------------- API ----------------
+  static Future<(int, dynamic)> _api(String method, String path, [Object? body]) async {
+    final key = await apiKey();
+    final pr = profile;
+    if (key == null || key.isEmpty || !nextDnsProfileOk(pr)) return (0, null);
+    final u = Uri.parse('$kNextDnsApi/profiles/$pr$path');
+    final h = {'X-Api-Key': key, if (body != null) 'Content-Type': 'application/json'};
+    final c = http.Client();
+    try {
+      final rq = http.Request(method, u)..headers.addAll(h);
+      if (body != null) rq.body = jsonEncode(body);
+      final rs = await http.Response.fromStream(await c.send(rq).timeout(const Duration(seconds: 15)));
+      final txt = utf8.decode(rs.bodyBytes, allowMalformed: true);
+      dynamic j;
+      try {
+        j = txt.trim().isEmpty ? null : jsonDecode(txt);
+      } catch (_) {
+        j = txt;
+      }
+      AppLog.add('NDNS', maskNextDns('API $method $path${body == null ? '' : ' ${jsonEncode(body)}'} → ${rs.statusCode} ${txt.length > 160 ? txt.substring(0, 160) : txt}', [key]));
+      return (rs.statusCode, j);
+    } finally {
+      c.close();
+    }
+  }
+
+  static Future<bool> hasApi() async => nextDnsProfileOk(profile) && ((await apiKey()) ?? '').isNotEmpty;
+
+  /// يقرا الحالة من NextDNS (الخدمات + الـ Denylist + منع التحايل)
+  static Future<(NextDnsState?, String)> read() async {
+    try {
+      final (c1, j1) = await _api('GET', '/parentalControl');
+      if (c1 != 200) return (null, nextDnsHttpAr(c1, nextDnsErrCode(j1)));
+      final (c2, j2) = await _api('GET', '/denylist');
+      if (c2 != 200) return (null, nextDnsHttpAr(c2, nextDnsErrCode(j2)));
+      final pc = nextDnsParseParental(j1);
+      return (NextDnsState(pc.services, nextDnsParseDeny(j2), pc.blockBypass), '');
+    } catch (e) {
+      return (null, 'مقدرتش أكلم NextDNS: ${e.runtimeType}');
+    }
+  }
+
+  static bool _ok(int code, dynamic j) => (code == 204 || code == 200) && nextDnsErrCode(j).isEmpty;
+
+  /// يضيف/يفعّل عنصر في list (services أو denylist). duplicate → PATCH active=true
+  static Future<String> _addActive(String listPath, String id) async {
+    final (c, j) = await _api('POST', listPath, {'id': id, 'active': true});
+    if (_ok(c, j)) return '';
+    if (nextDnsErrCode(j) == 'duplicate') {
+      final (c2, j2) = await _api('PATCH', '$listPath/${Uri.encodeComponent(id)}', {'active': true});
+      return _ok(c2, j2) ? '' : nextDnsHttpAr(c2, nextDnsErrCode(j2));
+    }
+    return nextDnsHttpAr(c, nextDnsErrCode(j));
+  }
+
+  static Future<String> _remove(String listPath, String id) async {
+    final (c, j) = await _api('DELETE', '$listPath/${Uri.encodeComponent(id)}');
+    if (_ok(c, j) || c == 404) return '';
+    return nextDnsHttpAr(c, nextDnsErrCode(j));
+  }
+
+  /// زرار جاهز: on=true يحظر. خدمة جاهزة الأول، ولو NextDNS رفض اسم الخدمة → الدومينات في الـ Denylist
+  static Future<String> setChip(BlockChip chip, bool block) async {
+    final t = nextDnsTargetOf(chip);
+    if (block) {
+      if (t.service != null) {
+        final e = await _addActive('/parentalControl/services', t.service!);
+        if (e.isEmpty) return '';
+        AppLog.add('NDNS', 'الخدمة ${t.service} اترفضت ($e) → هحط الدومينات في الـ Denylist');
+      }
+      for (final d in t.domains) {
+        final e = await _addActive('/denylist', d);
+        if (e.isNotEmpty) return e;
+      }
+      return '';
+    }
+    if (t.service != null) {
+      final e = await _remove('/parentalControl/services', t.service!);
+      if (e.isNotEmpty) return e;
+    }
+    for (final d in t.domains) {
+      final e = await _remove('/denylist', d);
+      if (e.isNotEmpty) return e;
+    }
+    return '';
+  }
+
+  static Future<String> addDomain(String raw) async {
+    final d = blockNormDomain(raw);
+    if (d == null) return 'اكتب اسم موقع صح زي tiktok.com';
+    return _addActive('/denylist', d);
+  }
+
+  static Future<String> removeDomain(String d) => _remove('/denylist', d);
+
+  static Future<String> setBlockBypass(bool v) async {
+    final (c, j) = await _api('PATCH', '/parentalControl', {'blockBypass': v});
+    return _ok(c, j) ? '' : nextDnsHttpAr(c, nextDnsErrCode(j));
+  }
+}
+
+/// تغيير DNS الراوتر من غير شاشة — نفس خطوات «DNS الراوتر» بالظبط (planApnDns / planApnRestore + setFreshAd + قراية بعدها).
+/// p=null + restore=null → تلقائي. بيرجّع (نجح؟، الرسالة). snapKeys = مفاتيح المخزن الآمن اللي تتحفظ فيها الحالة قبل التغيير.
+Future<(bool, String)> routerDnsChange(ZteRouter router,
+    {String? p, String? s, Map<String, String>? restore, List<String> snapKeys = const ['apn_dns_prev'], Future<bool> Function(String target)? ask}) async {
+  const sec = FlutterSecureStorage();
+  Map<String, dynamic> apn;
+  try {
+    apn = await router.getApn();
+  } catch (e) {
+    return (false, 'مقدرتش أقرا بروفايل الـ APN: $e — مش هغيّر حاجة.');
+  }
+  final plan = restore != null ? planApnRestore(restore) : planApnDns(apn, p, p == null ? null : (s ?? ''));
+  AppLog.add('DNS', 'الخطة: ${plan.how}${plan.refuse == null ? '' : ' (مش هبعت: ${plan.refuse})'}');
+  if (plan.refuse == 'already') return (true, 'الـ APN على «تلقائي» أصلاً، يعني الـ DNS جاي من الشبكة. مفيش حاجة تتغير.');
+  if (plan.refuse != null || plan.steps.isEmpty) {
+    return (false, 'مش هغيّر حاجة: مش قادر أعرف بروفايل الـ APN الحالي بأمان. غيّرها من صفحة الراوتر وابعتلي السجل.');
+  }
+  final target = restore != null ? 'القديم (${_apnPrevLabel(restore)})' : (p == null ? 'تلقائي' : '$p${(s ?? '').isNotEmpty ? ' / $s' : ''}');
+  if (ask != null && !await ask(target)) return (false, '');
+  if (restore == null) {
+    final snap = apnSnapshot(apn);
+    for (final k in snapKeys) {
+      await sec.write(key: k, value: jsonEncode(snap));
+    }
+  }
+  var failed = '';
+  try {
+    for (final f in plan.steps) {
+      final res = await router.setFreshAd(f, maskLog: true);
+      final r = '${res['result'] ?? ''}';
+      AppLog.add('DNS', 'رد ${f['apn_action'] ?? f['apn_mode']}: $r');
+      if (r != 'success') {
+        failed = r.isEmpty ? '?' : r;
+        break;
+      }
+    }
+    await Future.delayed(const Duration(seconds: 3));
+    final raw = await router.get(kDnsReadCmds);
+    final apn2 = await router.getApn();
+    AppLog.add('DNS', 'قراية بعد التغيير: ${jsonEncode(raw)}');
+    bool ok;
+    if (restore != null) {
+      final wantManual = (restore['apn_mode'] ?? '').toLowerCase() == 'manual';
+      ok = wantManual
+          ? '${apn2['apn_mode']}'.toLowerCase() == 'manual' && '${apn2['dns_mode'] ?? ''}'.toLowerCase() == (restore['dns_mode'] ?? '').toLowerCase()
+          : '${apn2['apn_mode']}'.toLowerCase() == 'auto';
+    } else {
+      ok = routerDnsApplied({...raw, ...apn2}, p, p == null ? null : (s ?? ''));
+    }
+    if (ok) return (true, 'اتطبق ✓ (الراوتر شايل القيمة الجديدة). لو جهاز لسه مش متأثر: اقفل الواي فاي فيه وافتحه، أو ريستارت للراوتر.');
+    return (false, failed.isNotEmpty ? 'الراوتر رد «$failed» ووقفت. القراية مش مطابقة — ابعتلي السجل.' : 'الراوتر رد success بس القراية مش مطابقة — ابعتلي السجل.');
+  } catch (e) {
+    return (false, 'خطأ: $e — النت لو قطع استنى دقيقة، ولو مرجعش ادخل صفحة الراوتر وشوف الـ APN، وابعتلي السجل.');
+  }
+}
+
+const String kNextDnsSetupSteps = '1) افتح my.nextdns.io واعمل حساب مجاني (إيميل وباسورد) — الحساب بتاعك انت، التطبيق مش بيعمل حسابات.\n'
+    '2) من تبويب Setup انسخ: الـ Endpoint ID (زي abc123)، والعنوانين بتوع IPv4 اللي تحت «Linked IP».\n'
+    '3) في نفس الجزء دوس «Show advanced options» وانسخ رابط التحديث اللي بيبدأ بـ https://link-ip.nextdns.io/ — ده سر، متبعتهوش لحد.\n'
+    '4) (اختياري، علشان تحظر من هنا) من Account ← API انسخ الـ API key.\n'
+    '5) الصقهم هنا ودوس «احفظ»، وبعدين «شغّل الحظر على الشبكة» وانت على واي فاي البيت.';
+
+const String kNextDnsNotes = '• المجاني 300,000 طلب في الشهر. لو خلصوا الحظر بيقف لوحده لحد أول الشهر (النت نفسه شغال عادي).\n'
+    '• الحظر على كل الشبكة: تليفونك كمان وهو على واي فاي البيت. وكل الأجهزة اللي ورا الأكسس (TOTOLINK) معاهم، إلا جهاز عليه DNS يدوي.\n'
+    '• «DNS خاص» في أندرويد أو «DNS آمن» في كروم ممكن يعدّي من الحظر — شغّل «امنع طرق التحايل».\n'
+    '• نت 4G عنوانه بيتغير كتير: التطبيق بيحدّث الربط كل ربع ساعة تقريباً وانت على واي فاي البيت. لو العنوان اتغير بين مرتين، الحظر ممكن يقف شوية لحد التحديث الجاي.\n'
+    '• الحظر بيتفعّل على الجهاز بعد ما يقفل الواي فاي ويفتحه، أو بعد دقايق (لحد ما الذاكرة القديمة تخلص).\n'
+    '• قفل يوتيوب من الـ DNS غالبًا هيقفل YouTube Kids كمان (نفس السيرفرات). وقفل YouTube Kids لوحده بيقفل موقع youtubekids.com، بس تطبيق Kids ممكن يفضل شغال لأنه بيستخدم سيرفرات يوتيوب العامة.';
+
+/// 2026-12-01 (أحمد 17:12 «متنساش يوتيوب كيدز»): التنبيه اللي جنب زرار YouTube في قسم NextDNS
+const String kNextDnsYtKidsNote = 'قفل يوتيوب من الـ DNS غالبًا هيقفل YouTube Kids كمان (نفس السيرفرات) — لو عايز Kids شغال ويوتيوب مقفول استخدم A2R Link على الجهاز';
+const String kNextDnsKidsOnlyNote = 'YouTube Kids لوحده: بيتقفل موقع youtubekids.com. تطبيق Kids ممكن يفضل يفتح لأنه بيكلم سيرفرات يوتيوب العامة — لو عايز تقفل التطبيق أكيد استخدم A2R Link.';
+
+class NextDnsSection extends StatefulWidget {
+  final ZteRouter? router;
+  const NextDnsSection({super.key, required this.router});
+  @override
+  State<NextDnsSection> createState() => _NextDnsSectionState();
+}
+
+class _NextDnsSectionState extends State<NextDnsSection> {
+  final prC = TextEditingController(), d1C = TextEditingController(), d2C = TextEditingController();
+  final linkC = TextEditingController(), keyC = TextEditingController();
+  bool hasLink = false, hasKey = false, stepsOpen = false, notesOpen = false, setupOpen = false, busy = false;
+  String msg = '', routerDns = '';
+  NextDnsState? st;
+  String apiMsg = '';
+
+  @override
+  void initState() {
+    super.initState();
+    prC.text = NextDns.profile;
+    d1C.text = NextDns.dns1;
+    d2C.text = NextDns.dns2;
+    _init();
+  }
+
+  Future<void> _init() async {
+    hasLink = ((await NextDns.linkUrl()) ?? '').isNotEmpty;
+    hasKey = ((await NextDns.apiKey()) ?? '').isNotEmpty;
+    setupOpen = !(hasLink && nextDnsProfileOk(NextDns.profile));
+    if (mounted) setState(() {});
+    await _readRouterDns();
+    if (hasKey) await _readApi();
+  }
+
+  Future<void> _readRouterDns() async {
+    final r = widget.router;
+    if (r == null) return;
+    try {
+      final raw = await r.get(kDnsReadCmds);
+      final d = parseRouterDns(raw);
+      routerDns = d.supported ? dnsLabel(d.mode, d.primary, d.secondary) : '';
+      final mine = d.mode == 'manual' && d.primary == NextDns.dns1 && NextDns.dns1.isNotEmpty;
+      if (NextDns.on && !mine && d.supported) routerDns += '  ⚠️ مش عناوين NextDNS (حد غيّره؟)';
+    } catch (_) {}
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _readApi() async {
+    final (s, e) = await NextDns.read();
+    if (!mounted) return;
+    setState(() => (st = s, apiMsg = e));
+  }
+
+  Future<void> _save() async {
+    final pr = prC.text.trim().toLowerCase(), a = d1C.text.trim(), b = d2C.text.trim();
+    final link = linkC.text.trim(), key = keyC.text.trim();
+    var prof = pr;
+    if (prof.isEmpty && link.isNotEmpty) prof = nextDnsProfileFromLink(link) ?? '';
+    if (!nextDnsProfileOk(prof)) return toast(context, 'الـ Endpoint ID شكله غلط (زي abc123)');
+    if (!isIpv4(a) || !isIpv4(b)) return toast(context, 'اكتب العنوانين بتوع IPv4 زي 45.90.28.0');
+    if (link.isNotEmpty && !nextDnsLinkUrlOk(link)) return toast(context, 'رابط Linked IP لازم يبدأ بـ https://link-ip.nextdns.io/');
+    if (link.isNotEmpty && nextDnsProfileFromLink(link) != prof) return toast(context, 'الرابط لبروفايل تاني غير $prof');
+    if (link.isEmpty && !hasLink) return toast(context, 'الصق رابط Linked IP (من Show advanced options)');
+    await NextDns.save(profile: prof, dns1: a, dns2: b, link: link.isEmpty ? null : link, key: key.isEmpty ? null : key);
+    prC.text = prof;
+    linkC.clear();
+    keyC.clear();
+    hasLink = true;
+    if (key.isNotEmpty) hasKey = true;
+    setupOpen = false;
+    if (mounted) toast(context, 'اتحفظ ✓');
+    setState(() {});
+    if (hasKey) await _readApi();
+  }
+
+  Future<bool> _routerOk() async {
+    final r = widget.router;
+    if (r == null) return false;
+    try {
+      return await r.isLoggedIn();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _linkNow() async {
+    setState(() => busy = true);
+    final r = await NextDns.keepLinked(routerOk: await _routerOk(), routerIp: widget.router?.host, why: 'زرار', force: true);
+    if (!mounted) return;
+    setState(() => (busy = false, msg = _linkAr(r)));
+  }
+
+  String _linkAr(String r) => switch (r) {
+        'ok' => 'اتربط ✓ — NextDNS عارف عنوان النت بتاع البيت دلوقتي',
+        'not-home' => 'مش هربط: لازم تبقى على واي فاي البيت وداخل الراوتر (من باقة الموبايل هيربط عنوان غلط)',
+        'no-url' => 'الصق رابط Linked IP الأول واحفظ',
+        _ => 'الربط مانفعش: $r',
+      };
+
+  Future<void> _enable() async {
+    final r = widget.router;
+    if (r == null) return setState(() => msg = 'ادخل على الراوتر الأول من تبويب الشبكة');
+    if (!isIpv4(NextDns.dns1) || !isIpv4(NextDns.dns2) || !hasLink) return setState(() => msg = 'كمّل البيانات واحفظ الأول');
+    setState(() => busy = true);
+    final l = await NextDns.keepLinked(routerOk: await _routerOk(), routerIp: r.host, why: 'تشغيل', force: true);
+    if (l != 'ok') {
+      if (mounted) setState(() => (busy = false, msg = '${_linkAr(l)}\nمغيّرتش DNS الراوتر.'));
+      return;
+    }
+    if (mounted) setState(() => busy = false);
+    if (!mounted) return;
+    final (ok, m) = await routerDnsChange(r,
+        p: NextDns.dns1,
+        s: NextDns.dns2,
+        snapKeys: const ['apn_dns_prev', 'nd_prev'],
+        ask: (target) => confirm(
+            context,
+            'أشغّل الحظر على الشبكة كلها؟\n\nDNS الراوتر هيبقى NextDNS ($target).\n'
+            'ده بيغيّر بروفايل الـ APN بتاع الخط (نفس «DNS الراوتر»)، والنت ممكن يقطع ثواني أو دقيقة. ممكن الأجهزة متاخدش الجديد غير بعد ما تقفل الواي فاي وتفتحه أو ريستارت للراوتر.\n\n'
+            'الحظر هيبقى على كل الأجهزة وتليفونك معاها. هحفظ الحالة الحالية وتقدر ترجعلها بـ «وقّف».'));
+    if (m.isEmpty) return;
+    if (ok) await NextDns.setOn(true);
+    if (!mounted) return;
+    setState(() => msg = ok ? 'الحظر على الشبكة اشتغل ✓\n$m' : m);
+    await _readRouterDns();
+  }
+
+  Future<void> _disable() async {
+    final r = widget.router;
+    if (r == null) return setState(() => msg = 'ادخل على الراوتر الأول من تبويب الشبكة');
+    Map<String, String>? prev;
+    try {
+      final v = await const FlutterSecureStorage().read(key: 'nd_prev');
+      if (v != null && v.isNotEmpty) prev = Map<String, String>.from(jsonDecode(v) as Map);
+    } catch (_) {}
+    if (!mounted) return;
+    final (ok, m) = await routerDnsChange(r,
+        restore: prev,
+        ask: (target) => confirm(context, 'أوقف الحظر على الشبكة؟\n\nDNS الراوتر هيرجع ${prev == null ? 'تلقائي من الشبكة' : target}. النت ممكن يقطع ثواني.'));
+    if (m.isEmpty) return;
+    if (ok) await NextDns.setOn(false);
+    if (!mounted) return;
+    setState(() => msg = ok ? 'الحظر على الشبكة وقف ✓\n$m' : m);
+    await _readRouterDns();
+  }
+
+  Future<void> _chip(BlockChip c) async {
+    final s = st;
+    if (s == null || busy) return;
+    final on = s.chipOn(c);
+    final w = [
+      if (c.warn.isNotEmpty) c.warn,
+      if (c.name == 'YouTube') kNextDnsYtKidsNote,
+      if (c.name == 'YouTube Kids') kNextDnsKidsOnlyNote,
+    ].join('\n\n');
+    if (!on && w.isNotEmpty && !await confirm(context, '$w\n\nأحظره على الشبكة كلها؟')) return;
+    if (on && !await confirm(context, 'أفك حظر ${c.name} على الشبكة؟')) return;
+    setState(() => busy = true);
+    final e = await NextDns.setChip(c, !on).catchError((x) => 'خطأ: ${x.runtimeType}');
+    await _readApi();
+    if (!mounted) return;
+    final now = st?.chipOn(c);
+    toast(context, e.isNotEmpty ? e : (now == !on ? (on ? 'اتفك ✓' : 'اتحظر ✓ — على الأجهزة بعد ما تقفل الواي فاي وتفتحه') : 'اتبعت بس القراية مش مطابقة — ابعتلي السجل'));
+    setState(() => busy = false);
+  }
+
+  Future<void> _bypass(bool v) async {
+    setState(() => busy = true);
+    final e = await NextDns.setBlockBypass(v).catchError((x) => 'خطأ: ${x.runtimeType}');
+    await _readApi();
+    if (!mounted) return;
+    if (e.isNotEmpty) toast(context, e);
+    setState(() => busy = false);
+  }
+
+  Future<void> _addDomain() async {
+    final t = await askText(context, 'موقع تحظره على الشبكة', hint: 'tiktok.com', type: TextInputType.url);
+    if (t == null || t.trim().isEmpty) return;
+    setState(() => busy = true);
+    final e = await NextDns.addDomain(t).catchError((x) => 'خطأ: ${x.runtimeType}');
+    await _readApi();
+    if (!mounted) return;
+    toast(context, e.isEmpty ? 'اتحظر ✓' : e);
+    setState(() => busy = false);
+  }
+
+  Future<void> _delDomain(String d) async {
+    if (!await confirm(context, 'أشيل $d من الحظر؟')) return;
+    setState(() => busy = true);
+    final e = await NextDns.removeDomain(d).catchError((x) => 'خطأ: ${x.runtimeType}');
+    await _readApi();
+    if (!mounted) return;
+    toast(context, e.isEmpty ? 'اتشال ✓' : e);
+    setState(() => busy = false);
+  }
+
+  Widget _fold(String title, bool open, VoidCallback t, Widget body) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        InkWell(
+          onTap: t,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(children: [
+              const Icon(Icons.help_outline, size: 18, color: kGold),
+              const SizedBox(width: 6),
+              Expanded(child: Text(title, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600))),
+              Icon(open ? Icons.expand_less : Icons.expand_more, size: 18),
+            ]),
+          ),
+        ),
+        if (open)
+          Container(
+            margin: const EdgeInsets.only(top: 4),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(color: kGold.withValues(alpha: 0.08), borderRadius: BorderRadius.circular(8)),
+            child: body,
+          ),
+      ]);
+
+  String _ago(int ms) {
+    if (ms == 0) return 'لسه';
+    final d = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(ms));
+    if (d.inMinutes < 1) return 'دلوقتي';
+    if (d.inMinutes < 60) return 'من ${d.inMinutes} دقيقة';
+    if (d.inHours < 24) return 'من ${d.inHours} ساعة';
+    return 'من ${d.inDays} يوم';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final on = NextDns.on;
+    final s = st;
+    final deny = s == null ? const <String>[] : [for (final e in s.deny.entries) if (e.value) e.key];
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Icon(Icons.shield_rounded, color: kGold, size: 20),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('حظر على الشبكة كلها (NextDNS)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15))),
+            Badge2(on ? 'شغال' : 'مقفول', color: on ? kOk : kMuted),
+          ]),
+          const Text('بيقفل التطبيق والموقع مع بعض (تيك توك، فيسبوك، يوتيوب…) على كل جهاز على الواي فاي — من غير A2R Link. مينفعش جهاز واحد بس.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+          if (routerDns.isNotEmpty)
+            Padding(padding: const EdgeInsets.only(top: 6), child: Text('DNS الراوتر دلوقتي: $routerDns', style: const TextStyle(fontSize: 12))),
+          if (on || NextDns.lastLinkMs > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                  'ربط عنوان البيت: ${NextDns.lastLinkRes == 'ok' ? 'تمام ✓' : (NextDns.lastLinkRes.isEmpty ? '—' : NextDns.lastLinkRes)} • آخر محاولة ${_ago(NextDns.lastLinkMs)} • آخر نجاح ${_ago(NextDns.lastLinkOkMs)}',
+                  style: TextStyle(fontSize: 12, color: NextDns.lastLinkRes == 'ok' || NextDns.lastLinkRes.isEmpty ? kMuted : kBad)),
+            ),
+          _fold('ازاي تجهّزه (مرة واحدة)', stepsOpen, () => setState(() => stepsOpen = !stepsOpen),
+              const Text(kNextDnsSetupSteps, style: TextStyle(fontSize: 12, height: 1.5))),
+          _fold('مهم تعرفه', notesOpen, () => setState(() => notesOpen = !notesOpen), const Text(kNextDnsNotes, style: TextStyle(fontSize: 12, height: 1.5))),
+          _fold(setupOpen ? 'البيانات' : 'البيانات (${NextDns.profile.isEmpty ? 'فاضية' : NextDns.profile})', setupOpen, () => setState(() => setupOpen = !setupOpen),
+              Column(children: [
+                TextField(controller: prC, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'Endpoint ID', hintText: 'abc123')),
+                Row(children: [
+                  Expanded(child: TextField(controller: d1C, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'IPv4 الأول'))),
+                  const SizedBox(width: 8),
+                  Expanded(child: TextField(controller: d2C, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'IPv4 التاني'))),
+                ]),
+                TextField(
+                    controller: linkC,
+                    obscureText: true,
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(labelText: hasLink ? 'رابط Linked IP (محفوظ ✓ — الصق تاني لو عايز تغيّره)' : 'رابط Linked IP', hintText: kNextDnsLinkPrefix)),
+                TextField(
+                    controller: keyC,
+                    obscureText: true,
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(labelText: hasKey ? 'API key (محفوظ ✓)' : 'API key (اختياري)')),
+                const SizedBox(height: 8),
+                Row(children: [
+                  FilledButton(onPressed: busy ? null : _save, child: const Text('احفظ')),
+                  const SizedBox(width: 8),
+                  if (hasKey)
+                    TextButton(
+                        onPressed: busy
+                            ? null
+                            : () async {
+                                await NextDns.save(profile: NextDns.profile, dns1: NextDns.dns1, dns2: NextDns.dns2, key: '');
+                                setState(() => (hasKey = false, st = null));
+                              },
+                        child: const Text('امسح الـ API key')),
+                ]),
+              ])),
+          if (busy) const Padding(padding: EdgeInsets.symmetric(vertical: 6), child: LinearProgressIndicator()),
+          if (msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(msg, style: const TextStyle(color: kGold, fontSize: 12.5))),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 6, children: [
+            if (!on)
+              FilledButton.icon(onPressed: busy ? null : _enable, icon: const Icon(Icons.shield_rounded), label: const Text('شغّل الحظر على الشبكة'))
+            else
+              OutlinedButton.icon(onPressed: busy ? null : _disable, icon: const Icon(Icons.undo_rounded), label: const Text('وقّف الحظر')),
+            OutlinedButton.icon(onPressed: busy || !hasLink ? null : _linkNow, icon: const Icon(Icons.link_rounded), label: const Text('اربط العنوان دلوقتي')),
+            TextButton.icon(
+                onPressed: () => launchUrl(Uri.parse('https://my.nextdns.io'), mode: LaunchMode.externalApplication),
+                icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                label: const Text('افتح my.nextdns.io')),
+          ]),
+          const Divider(height: 20),
+          if (!hasKey)
+            const Text('اختار المواقع والتطبيقات اللي تتقفل من موقع NextDNS نفسه (Parental Control و Denylist). لو حطيت الـ API key فوق، هتقدر تختارها من هنا.',
+                style: TextStyle(fontSize: 12, color: kMuted))
+          else if (s == null)
+            Row(children: [
+              Expanded(child: Text(apiMsg.isEmpty ? 'بقرا الحظر من NextDNS…' : apiMsg, style: TextStyle(fontSize: 12, color: apiMsg.isEmpty ? kMuted : kBad))),
+              IconButton(onPressed: busy ? null : _readApi, icon: const Icon(Icons.refresh, size: 20)),
+            ])
+          else ...[
+            Row(children: [
+              const Expanded(child: Text('اللي مقفول على الشبكة', style: TextStyle(fontWeight: FontWeight.w600))),
+              IconButton(onPressed: busy ? null : _readApi, icon: const Icon(Icons.refresh, size: 20)),
+            ]),
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final c in kBlockChips)
+                FilterChip(label: Text(c.name), selected: s.chipOn(c), showCheckmark: true, onSelected: busy ? null : (_) => _chip(c)),
+            ]),
+            Container(
+              margin: const EdgeInsets.only(top: 6),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(color: kGold.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(8)),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('YouTube: $kNextDnsYtKidsNote', style: const TextStyle(fontSize: 12)),
+                const SizedBox(height: 4),
+                const Text(kNextDnsKidsOnlyNote, style: TextStyle(fontSize: 12, color: kMuted)),
+              ]),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: s.blockBypass ?? false,
+              title: const Text('امنع طرق التحايل (VPN / DNS خاص)'),
+              subtitle: const Text('بيقفل برامج الـ VPN ومواقع الـ DNS الخاص المعروفة اللي بتعدّي الحظر', style: TextStyle(fontSize: 12, color: kMuted)),
+              onChanged: busy || s.blockBypass == null ? null : _bypass,
+            ),
+            for (final d in deny)
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.block, color: kBad, size: 20),
+                title: Text(d, textDirection: TextDirection.ltr),
+                trailing: IconButton(icon: const Icon(Icons.delete_outline), onPressed: busy ? null : () => _delDomain(d)),
+              ),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(onPressed: busy ? null : _addDomain, icon: const Icon(Icons.add), label: const Text('ضيف موقع')),
+            ),
+          ],
+        ]),
+      ),
+    );
+  }
+}
+
 class SiteBlockPage extends StatefulWidget {
   final ZteRouter? router;
   const SiteBlockPage({super.key, required this.router});
@@ -25506,6 +26291,8 @@ class SiteBlockPage extends StatefulWidget {
 
 class _SiteBlockPageState extends State<SiteBlockPage> {
   List<String>? rlist; // فلتر الراوتر
+  Map<String, dynamic>? fw; // حالة فلتر البورتات (قراية بس)
+  bool hintOpen = false;
   String rmsg = '';
   bool rbusy = false;
   final Map<String, Map<String, dynamic>?> snaps = {};
@@ -25527,7 +26314,8 @@ class _SiteBlockPageState extends State<SiteBlockPage> {
     setState(() => rbusy = true);
     try {
       final l = await r.readUrlFilters();
-      if (mounted) setState(() => (rlist = l, rmsg = ''));
+      final f = await r.readFirewallState();
+      if (mounted) setState(() => (rlist = l, rmsg = '', fw = f));
     } catch (e) {
       if (mounted) setState(() => rmsg = 'مقدرتش أقرا فلتر المواقع من الراوتر: $e');
     } finally {
@@ -25582,6 +26370,29 @@ class _SiteBlockPageState extends State<SiteBlockPage> {
           ]),
           const Text('بيتقفل على كل جهاز على الراوتر، حتى اللي ورا الأكسس. الراوتر بياخد 10 مواقع بس. مواقع https بتتقفل ولا لأ ده على الراوتر نفسه — جرّب موقع واحد الأول من جهاز تاني. فيديوهات فيسبوك متنفعش تتفصل عن فيسبوك من الراوتر.',
               style: TextStyle(fontSize: 12, color: kMuted)),
+          if (fw != null && fw!.isNotEmpty)
+            Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(fwStateLine(fw!), textDirection: TextDirection.rtl, style: const TextStyle(fontSize: 11.5, color: kMuted))),
+          InkWell(
+            onTap: () => setState(() => hintOpen = !hintOpen),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Row(children: [
+                const Icon(Icons.help_outline, size: 18, color: kGold),
+                const SizedBox(width: 6),
+                const Expanded(child: Text('اتحظر ومش بيتقفل؟ ازاي تجرّب', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600))),
+                Icon(hintOpen ? Icons.expand_less : Icons.expand_more, size: 18),
+              ]),
+            ),
+          ),
+          if (hintOpen)
+            Container(
+              margin: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(color: kGold.withValues(alpha: 0.08), borderRadius: BorderRadius.circular(8)),
+              child: Text(kUrlFilterTestHint(fw), style: const TextStyle(fontSize: 12)),
+            ),
           if (rbusy) const Padding(padding: EdgeInsets.symmetric(vertical: 6), child: LinearProgressIndicator()),
           if (rmsg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(rmsg, style: const TextStyle(color: kBad, fontSize: 12.5))),
           if (rlist != null) ...[
@@ -25682,6 +26493,7 @@ class _SiteBlockPageState extends State<SiteBlockPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('حظر مواقع وتطبيقات')),
       body: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+        NextDnsSection(router: widget.router),
         _routerSection(),
         const SectionTitle('جهاز معين (عن طريق A2R Link)', icon: Icons.phone_android_rounded),
         const Padding(
