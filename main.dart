@@ -883,7 +883,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       if (router != null) {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
         await Quota.sample(total);
-        if (Schedule.rules.isNotEmpty) {
+        if (Schedule.rules.isNotEmpty || TimeLimit.rules.isNotEmpty) {
           final m = await Schedule.syncRouter(router: router);
           if (m.startsWith('تم')) blockedMacs = (await router!.blockList()).macs;
         }
@@ -11366,7 +11366,10 @@ class Schedule {
 
   /// المنبه الجاي (عند أقرب بداية/نهاية)
   static Future<String> rearm() async {
-    final n = nextRuleEvent(rules, DateTime.now());
+    final now = DateTime.now();
+    var n = nextRuleEvent([...rules, ...TimeLimit.windowRules()], now);
+    final mid = TimeLimit.needsMidnight() ? DateTime(now.year, now.month, now.day + 1, 0, 0, 30) : null;
+    if (mid != null && (n == null || mid.isBefore(n))) n = mid;
     if (n == null) {
       await Native4.cancelAlarm(1001);
       await Store.p.remove('sched_next');
@@ -11380,32 +11383,192 @@ class Schedule {
   /// يطبّق الحظر على الراوتر (من التطبيق أو من الخلفية)
   static Future<String> syncRouter({ZteRouter? router, bool background = false}) async {
     final l = rules;
-    if (l.isEmpty) return 'مفيش قواعد';
+    final tl = TimeLimit.rules.where((e) => e.enabled).toList();
+    // حد وقت اتقفل أو اتمسح لازم يتفك الحظر اللي عمله، فبنكمّل لو في أجهزة كان عليها حد وقت
+    if (l.isEmpty && tl.isEmpty && TimeLimit.everMacs.isEmpty) return 'مفيش قواعد';
     final r = router ?? await Bg.router();
     if (r == null) return 'مقدرتش أدخل الراوتر (الموبايل لازم يكون على واي فاي البيت)';
     try {
+      // 2026-12-01: حد الوقت — نعدّ دقايق الاتصال من قايمة الراوتر الأول، وبعدين نضيف المحظورين بسببه
+      if (tl.any((e) => e.dailyMin > 0)) {
+        try {
+          await TimeLimit.tick(await r.stations(), background: background);
+        } catch (e) {
+          AppLog.add('TIME', 'مقدرتش أقرا قايمة الأجهزة للعدّ: $e');
+        }
+      }
       final cur = await r.blockList();
-      final wanted = macsBlockedAt(l, DateTime.now());
-      final managed = l.map((e) => e.mac).toSet();
+      final now = DateTime.now();
+      final tlWanted = TimeLimit.blockedNow(now);
+      final wanted = macsBlockedAt(l, now).union(tlWanted);
+      final managed = {...l.map((e) => e.mac), ...TimeLimit.everMacs};
       final d = scheduleDiff(current: cur.macs.toSet(), wanted: wanted, managed: managed, appliedBySchedule: applied);
       if (d.add.isEmpty && d.remove.isEmpty) return 'مفيش تغيير';
-      final names = {for (final x in l) x.mac: x.name};
+      final names = {for (final x in TimeLimit.rules) x.mac: x.name, for (final x in l) x.mac: x.name};
       final ok = await r.setBlockedMany(add: {for (final m in d.add) m: names[m] ?? ''}, remove: d.remove);
       if (ok) await setApplied(applied.union(d.add).difference(d.remove));
       final msg = '${ok ? 'تم' : 'الراوتر مأكدش'}: حظر ${d.add.length} / فك ${d.remove.length}';
       AppLog.add('ROUTER', 'schedule $msg add=${d.add} remove=${d.remove}');
       if (background && ok) {
         for (final m in d.add) {
-          Native.notify('مواعيد الحظر', 'اتحظر ${names[m]?.isNotEmpty == true ? names[m] : m}');
+          final why = tlWanted.contains(m) ? TimeLimit.whyAr(m, now) : '';
+          Native.notify(why.isNotEmpty ? 'حد الوقت' : 'مواعيد الحظر', 'اتحظر ${names[m]?.isNotEmpty == true ? names[m] : m}${why.isNotEmpty ? ' — $why' : ''}');
         }
         for (final m in d.remove) {
-          Native.notify('مواعيد الحظر', 'اتفك الحظر عن ${names[m]?.isNotEmpty == true ? names[m] : m}');
+          Native.notify(TimeLimit.has(m) ? 'حد الوقت' : 'مواعيد الحظر', 'اتفك الحظر عن ${names[m]?.isNotEmpty == true ? names[m] : m}');
         }
       }
       return msg;
     } finally {
       if (router == null) r.close();
     }
+  }
+}
+
+// ---------------- حد الوقت لكل جهاز (2026-12-01) ----------------
+// عدد ساعات في اليوم + وقت مسموح من … لـ … . العدّ من قايمة أجهزة الراوتر (الجهاز ظاهر بعنوان = متصل)،
+// كل ما التطبيق يشيك (كل 5 دقايق في الخلفية تقريبًا + لما صفحة الشبكة تتحدّث). الحظر بنفس طريق «مواعيد الحظر».
+class TimeRule {
+  String id, mac, name;
+  int dailyMin; // 0 = مفيش حد ساعات
+  bool windowOn;
+  int from, to; // الوقت المسموح (دقايق من نص الليل)
+  bool enabled;
+  TimeRule({required this.id, required this.mac, required this.name, this.dailyMin = 0, this.windowOn = false, this.from = 16 * 60, this.to = 22 * 60, this.enabled = true});
+  Map<String, dynamic> toJson() => {'id': id, 'mac': mac, 'name': name, 'min': dailyMin, 'w': windowOn, 'from': from, 'to': to, 'on': enabled};
+  static TimeRule fromJson(Map m) => TimeRule(
+        id: '${m['id']}',
+        mac: normMac('${m['mac']}'),
+        name: '${m['name'] ?? ''}',
+        dailyMin: (m['min'] as num?)?.toInt() ?? 0,
+        windowOn: m['w'] == true,
+        from: (m['from'] as num?)?.toInt() ?? 16 * 60,
+        to: (m['to'] as num?)?.toInt() ?? 22 * 60,
+        enabled: m['on'] != false,
+      );
+}
+
+/// جوه الوقت المسموح؟ (from == to = اليوم كله؛ from > to = بيعدّي نص الليل)
+bool tlInWindow(int from, int to, DateTime t) {
+  final m = t.hour * 60 + t.minute;
+  if (from == to) return true;
+  if (from < to) return m >= from && m < to;
+  return m >= from || m < to;
+}
+
+/// يزوّد الثواني: لو الجهاز كان متصل في الشيكة اللي فاتت ومتصل دلوقتي → نحسب الفرق (أقصى 20 دقيقة علشان لو الموبايل كان برا البيت).
+/// يوم جديد = يبدأ من صفر. بيرجّع {d, s, last}
+Map<String, dynamic> tlAdvance(Map<String, dynamic>? u, bool present, DateTime now) {
+  final today = dayKey(now);
+  var sec = (u?['s'] as num?)?.toInt() ?? 0;
+  final last = (u?['last'] as num?)?.toInt() ?? 0;
+  if (u?['d'] != today) sec = 0;
+  if (present && last > 0) {
+    final lastT = DateTime.fromMillisecondsSinceEpoch(last);
+    final from = dayKey(lastT) == today ? lastT : DateTime(now.year, now.month, now.day);
+    final gap = now.difference(from).inSeconds;
+    if (gap > 0) sec += min(gap, 20 * 60);
+  }
+  final warned = (u != null && u['d'] == today) ? u['w'] : null;
+  return {'d': today, 's': sec, 'last': present ? now.millisecondsSinceEpoch : 0, 'w': warned};
+}
+
+/// المفروض يتحظر دلوقتي؟ ('' = لأ، غير كده السبب)
+String tlWhy(TimeRule r, int usedSec, DateTime now, {bool grantedToday = false}) {
+  if (!r.enabled || grantedToday) return '';
+  if (r.windowOn && !tlInWindow(r.from, r.to, now)) return 'برا الوقت المسموح (${fmtMin(r.from)} - ${fmtMin(r.to)})';
+  if (r.dailyMin > 0 && usedSec >= r.dailyMin * 60) return 'خلص ${fmtDur(r.dailyMin)} النهارده';
+  return '';
+}
+
+String fmtDur(int minutes) {
+  final h = minutes ~/ 60, m = minutes % 60;
+  if (h == 0) return '$m دقيقة';
+  if (m == 0) return h == 1 ? 'ساعة' : (h == 2 ? 'ساعتين' : '$h ساعات');
+  return '$h:${m.toString().padLeft(2, '0')} ساعة';
+}
+
+class TimeLimit {
+  static List<TimeRule> get rules {
+    try {
+      return (jsonDecode(Store.p.getString('tl_rules') ?? '[]') as List).map((e) => TimeRule.fromJson(e as Map)).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// كل الأجهزة اللي كان عليها حد وقت (علشان لو اتمسح يتفك الحظر اللي هو عمله بس)
+  static Set<String> get everMacs => (Store.p.getStringList('tl_ever') ?? []).toSet();
+
+  static Future<void> save(List<TimeRule> l) async {
+    await Store.p.setString('tl_rules', jsonEncode(l.map((e) => e.toJson()).toList()));
+    await Store.p.setStringList('tl_ever', {...everMacs, ...l.map((e) => e.mac)}.toList());
+    await Schedule.rearm();
+    await NetWatch.rearm();
+  }
+
+  static bool has(String mac) => rules.any((e) => e.mac == normMac(mac));
+  static bool get counting => rules.any((e) => e.enabled && e.dailyMin > 0);
+  static Map<String, dynamic> get used => _jsonMap('tl_used');
+  static Map<String, dynamic> get grants => _jsonMap('tl_grant');
+
+  static int usedSec(String mac, [DateTime? now]) {
+    final u = used[normMac(mac)];
+    if (u is! Map || u['d'] != dayKey(now ?? DateTime.now())) return 0;
+    return (u['s'] as num?)?.toInt() ?? 0;
+  }
+
+  static bool grantedToday(String mac, [DateTime? now]) => grants[normMac(mac)] == dayKey(now ?? DateTime.now());
+
+  /// «سيبه النهارده»: حد الوقت ميحظرهوش لحد نص الليل
+  static Future<void> grantToday(String mac) async {
+    final g = grants..[normMac(mac)] = dayKey(DateTime.now());
+    await Store.p.setString('tl_grant', jsonEncode(g));
+    await Schedule.rearm();
+  }
+
+  static Set<String> blockedNow(DateTime now) => {
+        for (final r in rules)
+          if (tlWhy(r, usedSec(r.mac, now), now, grantedToday: grantedToday(r.mac, now)).isNotEmpty) r.mac
+      };
+
+  static String whyAr(String mac, DateTime now) {
+    final r = rules.where((e) => e.mac == normMac(mac)).firstOrNull;
+    if (r == null) return '';
+    return tlWhy(r, usedSec(r.mac, now), now, grantedToday: grantedToday(r.mac, now));
+  }
+
+  /// الوقت المسموح كمواعيد حظر وهمية (من نهاية المسموح لبدايته) علشان منبه التغيير الجاي
+  static List<BlockRule> windowRules() => [
+        for (final r in rules)
+          if (r.enabled && r.windowOn && r.from != r.to)
+            BlockRule(id: 'tl_${r.id}', mac: r.mac, name: r.name, days: {1, 2, 3, 4, 5, 6, 7}, from: r.to, to: r.from)
+      ];
+
+  /// نص الليل بيرجّع الساعات + بيلغي «سيبه النهارده»
+  static bool needsMidnight() => rules.any((e) => e.enabled && e.dailyMin > 0) || grants.isNotEmpty;
+
+  /// يعدّ الدقايق من قايمة الراوتر + تنبيه «فاضل 10 دقايق» مرة في اليوم
+  static Future<void> tick(List<RouterStation> list, {bool background = false}) async {
+    final now = DateTime.now();
+    final present = {for (final s in list) if (s.mac.isNotEmpty && s.ip.isNotEmpty && s.ip != '0.0.0.0') normMac(s.mac)};
+    final u = used;
+    for (final r in rules.where((e) => e.enabled && e.dailyMin > 0)) {
+      final prev = u[r.mac] is Map ? Map<String, dynamic>.from(u[r.mac] as Map) : null;
+      final nx = tlAdvance(prev, present.contains(r.mac), now);
+      final left = r.dailyMin * 60 - (nx['s'] as int);
+      if (left > 0 && left <= 10 * 60 && nx['w'] != true && !grantedToday(r.mac, now)) {
+        nx['w'] = true;
+        Native.notify('حد الوقت', 'فاضل ${(left / 60).ceil()} دقيقة لـ ${r.name.isEmpty ? r.mac : r.name} النهارده');
+      }
+      u[r.mac] = nx;
+    }
+    // نشيل الأجهزة اللي اتمسحت وأيام «السماح» القديمة
+    u.removeWhere((k, _) => !rules.any((e) => e.mac == k));
+    await Store.p.setString('tl_used', jsonEncode(u));
+    final g = grants..removeWhere((_, v) => v != dayKey(now));
+    await Store.p.setString('tl_grant', jsonEncode(g));
+    if (background) AppLog.add('TIME', 'عدّ: ${rules.where((e) => e.dailyMin > 0).map((e) => '${e.name}=${(usedSec(e.mac, now) / 60).floor()}/${e.dailyMin}د${present.contains(e.mac) ? ' متصل' : ''}').join(', ')}');
   }
 }
 
@@ -11633,7 +11796,135 @@ class SchedulePage extends StatefulWidget {
 
 class _SchedulePageState extends State<SchedulePage> {
   List<BlockRule> rules = Schedule.rules;
+  List<TimeRule> tl = TimeLimit.rules;
   String status = '';
+
+  Future<void> _saveTl() async {
+    await TimeLimit.save(tl);
+    if (widget.router != null) status = await Schedule.syncRouter(router: widget.router);
+    if (mounted) setState(() {});
+  }
+
+  /// حد الوقت لجهاز: عدد ساعات في اليوم و/أو وقت مسموح من … لـ …
+  Future<void> editTl([TimeRule? r]) async {
+    final isNew = r == null;
+    final devs = widget.devices.where((d) => d.mac.isNotEmpty).toList();
+    if (isNew && devs.isEmpty) {
+      toast(context, 'ادخل الراوتر الأول علشان أعرف الـ MAC بتاع الأجهزة');
+      return;
+    }
+    final x = r == null
+        ? TimeRule(id: '${DateTime.now().millisecondsSinceEpoch}', mac: normMac(devs.first.mac), name: devs.first.name, dailyMin: 120)
+        : TimeRule.fromJson(r.toJson());
+    final mins = [for (var m = 15; m <= 16 * 60; m += 15) m];
+    if (x.dailyMin > 0 && !mins.contains(x.dailyMin)) mins.add(x.dailyMin);
+    mins.sort();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => StatefulBuilder(
+        builder: (d, ss) => AlertDialog(
+          title: Text(isNew ? 'حد وقت جديد' : 'تعديل حد الوقت'),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              DropdownButtonFormField<String>(
+                isExpanded: true,
+                initialValue: devs.any((e) => normMac(e.mac) == x.mac) ? x.mac : null,
+                decoration: const InputDecoration(labelText: 'الجهاز'),
+                items: [for (final e in devs) DropdownMenuItem(value: normMac(e.mac), child: Text('${e.name} (${e.mac.substring(9)})', overflow: TextOverflow.ellipsis))],
+                onChanged: (v) => ss(() {
+                  x.mac = v ?? x.mac;
+                  x.name = devs.firstWhere((e) => normMac(e.mac) == x.mac).name;
+                }),
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('عدد ساعات في اليوم'),
+                value: x.dailyMin > 0,
+                onChanged: (v) => ss(() => x.dailyMin = v ? 120 : 0),
+              ),
+              if (x.dailyMin > 0)
+                DropdownButtonFormField<int>(
+                  isExpanded: true,
+                  initialValue: x.dailyMin,
+                  decoration: const InputDecoration(labelText: 'مسموح له في اليوم'),
+                  items: [for (final m in mins) DropdownMenuItem(value: m, child: Text(fmtDur(m)))],
+                  onChanged: (v) => ss(() => x.dailyMin = v ?? x.dailyMin),
+                ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('متصل بس من ساعة لساعة'),
+                value: x.windowOn,
+                onChanged: (v) => ss(() => x.windowOn = v),
+              ),
+              if (x.windowOn) Row(children: [
+                Expanded(child: OutlinedButton(onPressed: () async {
+                  final t = await showTimePicker(context: d, initialTime: TimeOfDay(hour: x.from ~/ 60, minute: x.from % 60));
+                  if (t != null) ss(() => x.from = t.hour * 60 + t.minute);
+                }, child: Text('من ${fmtMin(x.from)}'))),
+                const SizedBox(width: 8),
+                Expanded(child: OutlinedButton(onPressed: () async {
+                  final t = await showTimePicker(context: d, initialTime: TimeOfDay(hour: x.to ~/ 60, minute: x.to % 60));
+                  if (t != null) ss(() => x.to = t.hour * 60 + t.minute);
+                }, child: Text('لـ ${fmtMin(x.to)}'))),
+              ]),
+              if (x.windowOn && x.from > x.to) const Padding(padding: EdgeInsets.only(top: 4), child: Text('بيعدّي نص الليل (لحد تاني يوم)', style: TextStyle(fontSize: 11, color: kMuted))),
+              const SizedBox(height: 8),
+              const Text('برا الوقت ده أو لما الساعات تخلص بيتحظر لحد نص الليل. الساعات بتتعدّ من وقت ما الجهاز ظاهر متصل في الراوتر (مش وقت استخدام الشاشة).',
+                  style: TextStyle(fontSize: 11, color: kMuted)),
+            ]),
+          ),
+          actions: [
+            if (!isNew) TextButton(onPressed: () {
+              tl.removeWhere((e) => e.id == x.id);
+              Navigator.pop(d, true);
+            }, child: const Text('امسح', style: TextStyle(color: kBad))),
+            TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () {
+              if (x.dailyMin <= 0 && !x.windowOn) {
+                toast(d, 'اختار عدد ساعات أو وقت مسموح');
+                return;
+              }
+              if (tl.any((e) => e.mac == x.mac && e.id != x.id)) {
+                toast(d, 'الجهاز ده عليه حد وقت بالفعل — عدّله من القايمة');
+                return;
+              }
+              tl.removeWhere((e) => e.id == x.id);
+              tl.add(x);
+              Navigator.pop(d, true);
+            }, child: const Text('حفظ')),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) await _saveTl();
+  }
+
+  Widget _tlCard(TimeRule r) {
+    final now = DateTime.now();
+    final usedM = (TimeLimit.usedSec(r.mac, now) / 60).floor();
+    final why = TimeLimit.whyAr(r.mac, now);
+    final parts = <String>[
+      if (r.dailyMin > 0) 'النهارده: ${fmtDur(usedM)} من ${fmtDur(r.dailyMin)}',
+      if (r.windowOn) 'مسموح ${fmtMin(r.from)} ← ${fmtMin(r.to)}',
+      if (TimeLimit.grantedToday(r.mac, now)) 'متساب النهارده',
+      if (why.isNotEmpty) 'محظور دلوقتي: $why',
+    ];
+    return Card(
+      child: ListTile(
+        leading: Icon(Icons.timer_outlined, color: why.isNotEmpty ? kBad : (r.enabled ? kGold : kMuted)),
+        title: Text(r.name.isEmpty ? r.mac : r.name),
+        subtitle: Text(parts.join('\n')),
+        isThreeLine: parts.length > 1,
+        trailing: Switch(value: r.enabled, onChanged: (v) {
+          r.enabled = v;
+          _saveTl();
+        }),
+        onTap: () => editTl(r),
+      ),
+    );
+  }
 
   Future<void> _save() async {
     await Schedule.save(rules);
@@ -11715,7 +12006,7 @@ class _SchedulePageState extends State<SchedulePage> {
   Widget build(BuildContext context) {
     final next = (Store.p.getString('sched_next') ?? '').split('|');
     return Scaffold(
-      appBar: AppBar(title: const Text('مواعيد الحظر')),
+      appBar: AppBar(title: const Text('مواعيد الحظر وحد الوقت')),
       floatingActionButton: FloatingActionButton.extended(onPressed: () => edit(), icon: const Icon(Icons.add_alarm_rounded), label: const Text('ميعاد جديد')),
       body: ListView(padding: const EdgeInsets.only(bottom: 90), children: [
         const Card(
@@ -11734,6 +12025,16 @@ class _SchedulePageState extends State<SchedulePage> {
           child: Text('التغيير الجاي: ${next[0].replaceFirst('T', ' ').substring(0, 16)}${next[1] == 'inexact' ? ' (أندرويد ممكن يأخره كام دقيقة — فعّل "المنبهات والتذكيرات" للتطبيق)' : ''}', style: const TextStyle(fontSize: 12, color: kMuted)),
         ),
         Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 0), child: Text('آخر شغل في الخلفية: ${Store.p.getString('bg_last') ?? '—'}', style: const TextStyle(fontSize: 11, color: kMuted))),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: Row(children: [
+            const Expanded(child: SectionTitle('حد الوقت لكل جهاز', icon: Icons.timer_outlined)),
+            TextButton.icon(onPressed: () => editTl(), icon: const Icon(Icons.add), label: const Text('حد وقت')),
+          ]),
+        ),
+        if (tl.isEmpty) const Padding(padding: EdgeInsets.symmetric(horizontal: 16), child: Text('مثال: موبايل البنت ساعتين في اليوم، ومسموح بس من 4 العصر لـ 9 بالليل', style: TextStyle(fontSize: 12, color: kMuted))),
+        for (final r in tl) _tlCard(r),
+        const Padding(padding: EdgeInsets.fromLTRB(16, 12, 16, 0), child: SectionTitle('مواعيد الحظر', icon: Icons.schedule_rounded)),
         if (rules.isEmpty) const EmptyState(icon: Icons.schedule_rounded, title: 'مفيش مواعيد', hint: 'مثال: موبايل الولد يتقفل من 12 بالليل لـ 7 الصبح'),
         for (final r in rules)
           Card(
@@ -17438,24 +17739,63 @@ class NewDevAlert {
   }
 
   /// أول مرة بيحفظ اللي موجود من غير إشعار. بعد كده أي MAC جديد = إشعار. بيرجّع الجدد (للاختبار)
+  /// 2026-12-01: الأجهزة اللي ورا الأكسس الراوتر بيشوفها بـ MAC الأكسس نفسه، فالجهاز الجديد وراه كان بيبان «معروف»
+  /// ومفيش إشعار. دلوقتي لو الـ MAC مشترك (MAC الأكسس) أو اسمه اتغيّر لاسم حقيقي تاني → ده جهاز تاني وراه = إشعار.
   static Future<List<RouterStation>> check(List<RouterStation> list) async {
     if (!enabled) return const [];
     final seen = known;
     final first = !(Store.p.containsKey('newdev_known'));
-    final fresh = <RouterStation>[];
-    for (final s in list) {
-      final k = s.mac.isNotEmpty ? s.mac.toUpperCase() : s.ip;
-      if (k.isEmpty) continue;
-      if (seen.add(k) && !first) fresh.add(s);
-    }
+    final namesInit = Store.p.containsKey('newdev_names');
+    final names = <String, Set<String>>{
+      for (final e in _jsonMap('newdev_names').entries) e.key: {for (final v in (e.value as List? ?? const [])) '$v'}
+    };
+    final everShared = (Store.p.getStringList('newdev_shared') ?? []).toSet();
+    final sharedNow = sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.selfMacs);
+    everShared.addAll(sharedNow);
+    final fresh = newDevFresh(list, seen: seen, names: names, shared: everShared, silent: first || !namesInit);
     await Store.p.setStringList('newdev_known', seen.toList());
+    await Store.p.setString('newdev_names', jsonEncode({for (final e in names.entries) e.key: e.value.toList()}));
+    await Store.p.setStringList('newdev_shared', everShared.toList());
     for (final s in fresh) {
-      final n = s.hostname.isNotEmpty ? s.hostname : (Oui.vendorOf(s.mac).isNotEmpty ? Oui.vendorOf(s.mac) : 'جهاز مجهول');
-      Native.notify('جهاز جديد دخل الشبكة', '$n • ${s.ip} • ${s.mac}');
-      AppLog.add('NEWDEV', '$n ${s.ip} ${s.mac}');
+      final n = s.hostname.isNotEmpty && !isBadHostName(s.hostname) ? s.hostname : (Oui.vendorOf(s.mac).isNotEmpty ? Oui.vendorOf(s.mac) : 'جهاز مجهول');
+      final via = everShared.contains(normMac(s.mac)) ? ' • عن طريق الأكسس' : '';
+      Native.notify('جهاز جديد دخل الشبكة', '$n • ${s.ip} • ${s.mac}$via');
+      AppLog.add('NEWDEV', '$n ${s.ip} ${s.mac}$via');
     }
     return fresh;
   }
+}
+
+/// منطق «جهاز جديد» (للاختبار): بيعدّل seen/names، وبيرجّع الجدد.
+/// - MAC عمره ما اتشاف = جديد.
+/// - MAC معروف بس الاسم الحقيقي جديد عليه: جديد لو الـ MAC مشترك (MAC الأكسس) أو كان عليه اسم حقيقي تاني قبل كده.
+/// silent = أول مرة (أو أول مرة بعد التحديث) → نحفظ بس من غير إشعار.
+List<RouterStation> newDevFresh(List<RouterStation> list,
+    {required Set<String> seen, required Map<String, Set<String>> names, required Set<String> shared, bool silent = false}) {
+  final fresh = <RouterStation>[];
+  for (final s in list) {
+    if (s.ip.isEmpty || s.ip == '0.0.0.0') {
+      // من غير عنوان = مش متصل فعلًا؛ نحفظ الـ MAC بس
+      final k0 = s.mac.isNotEmpty ? normMac(s.mac) : '';
+      if (k0.isNotEmpty && !seen.contains(k0) && !seen.contains(s.mac.toUpperCase())) seen.add(k0);
+      continue;
+    }
+    final m = s.mac.isNotEmpty ? normMac(s.mac) : '';
+    final k = m.isNotEmpty ? m : s.ip;
+    final host = isBadHostName(s.hostname) ? '' : s.hostname.trim().toLowerCase();
+    final wasSeen = seen.contains(k) || (m.isNotEmpty && seen.contains(s.mac.toUpperCase()));
+    var isNew = false;
+    if (!wasSeen) {
+      seen.add(k);
+      isNew = true;
+    } else if (m.isNotEmpty && host.isNotEmpty) {
+      final prev = names[m] ?? <String>{};
+      if (!prev.contains(host) && (shared.contains(m) || prev.isNotEmpty)) isNew = true;
+    }
+    if (m.isNotEmpty && host.isNotEmpty) (names[m] ??= <String>{}).add(host);
+    if (isNew && !silent) fresh.add(s);
+  }
+  return fresh;
 }
 
 class NetWatch {
@@ -17466,12 +17806,14 @@ class NetWatch {
   }
 
   static Future<String> rearm() async {
-    if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled) {
+    final tl = TimeLimit.counting;
+    if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled && !tl) {
       await Native4.cancelAlarm(1003);
       return 'off';
     }
-    await Native4.setAlarm(1003, DateTime.now().add(const Duration(minutes: 15)), {'type': 'watch'}, exact: false);
-    return 'كل ربع ساعة';
+    // حد الوقت: كل 5 دقايق علشان العدّ يبقى قريب (أندرويد ممكن يأخرها شوية)
+    await Native4.setAlarm(1003, DateTime.now().add(Duration(minutes: tl ? 5 : 15)), {'type': 'watch'}, exact: false);
+    return tl ? 'كل 5 دقايق' : 'كل ربع ساعة';
   }
 
   static Future<String> backgroundCheck() async {
@@ -17484,6 +17826,11 @@ class NetWatch {
         final list = await r.stations();
         await DeviceWatch.update({for (final s in list) s.mac.isNotEmpty ? s.mac : s.ip});
         await NewDevAlert.check(list);
+      }
+      if (TimeLimit.rules.any((e) => e.enabled)) {
+        final m = await Schedule.syncRouter(router: r, background: true);
+        AppLog.add('TIME', 'خلفية: $m');
+        await Schedule.rearm();
       }
       return 'RSRP ${st['lte_rsrp']} ${st['ppp_status']}';
     } finally {
@@ -23649,6 +23996,8 @@ class _BlockedListPageState extends State<BlockedListPage> {
     final rules = _rulesOf(it.mac).where((r) => r.enabled).toList();
     final now = DateTime.now();
     if (rules.any((r) => r.activeAt(now))) return 'مواعيد الحظر (الميعاد شغال دلوقتي)';
+    final tw = TimeLimit.whyAr(it.mac, now);
+    if (tw.isNotEmpty) return 'حد الوقت: $tw';
     if (Schedule.applied.contains(it.mac)) return 'مواعيد الحظر';
     return 'حظر يدوي';
   }
@@ -23728,6 +24077,8 @@ class _BlockedListPageState extends State<BlockedListPage> {
           ? '\nعليه ميعاد حظر شغال دلوقتي (${fmtMin(activeRule.first.from)} - ${fmtMin(activeRule.first.to)}). لو فكّيته بس، التطبيق هيحظره تاني أول ما صفحة الشبكة تتحدّث. علشان يفضل شغال: «فك ووقّف الميعاد».'
           : '\nعليه ميعاد حظر — هيتحظر تاني في الميعاد الجاي. علشان ده ميحصلش: «فك ووقّف الميعاد».');
     }
+    final tlWhyNow = TimeLimit.whyAr(it.mac, now);
+    if (tlWhyNow.isNotEmpty) lines.add('\nعليه حد وقت ($tlWhyNow). الفك هنا بيسيبه لحد نص الليل، وبكرة حد الوقت يرجع يشتغل عادي.');
     if (it.zte && acl != null && acl!.kind == 'off') lines.add('\n(فلتر الـ MAC على الراوتر مقفول دلوقتي، يعني الجهاز مش ممنوع فعلًا — الفك هيشيله من القايمة بس.)');
     final choice = await showDialog<String>(
       context: context,
@@ -23756,6 +24107,11 @@ class _BlockedListPageState extends State<BlockedListPage> {
         res.add('ميعاد الحظر بتاعه اتوقف (تقدر تشغّله تاني من «مواعيد الحظر»)');
       } else if (rules.isNotEmpty) {
         await Schedule.setApplied(Schedule.applied.difference({it.mac}));
+      }
+      if (tlWhyNow.isNotEmpty) {
+        await TimeLimit.grantToday(it.mac);
+        await Schedule.setApplied(Schedule.applied.difference({it.mac}));
+        res.add('حد الوقت: متساب لحد نص الليل');
       }
       // 1) لو القطع التلقائي هو اللي حظره: نفس «رجّع النت» (بيسجّل إنه اترجّع بإيدك للباقة دي)
       if (cut != null && cut.owned) {
