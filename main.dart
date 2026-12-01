@@ -219,7 +219,7 @@ class ToolGrid extends StatelessWidget {
     return Wrap(spacing: 8, runSpacing: 8, children: [
       for (final t in shown) _ActTile(icon: t.icon, label: Text(t.label), onTap: t.onTap),
       if (shown.length < items.length)
-        _ActTile(icon: Icons.apps_rounded, label: Text('المزيد (${items.length - shown.length})'), onTap: () => openAll(context, items, title)),
+        _ActTile(icon: Icons.apps_rounded, label: Text('المزيد (${items.length - shown.length})'), onTap: () => openAll(context, items.skip(shown.length).toList(), title)),
     ]);
   }
 }
@@ -1126,33 +1126,53 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     );
   }
 
+  /// v1.0.44: أداة محتاجة الراوتر — لو مش داخل عليه بنطلب الدخول الأول
+  VoidCallback _needRouter(String action) => () {
+        if (router == null) {
+          toast(context, 'ادخل على الراوتر الأول');
+          loginDialog();
+          return;
+        }
+        _routerAction(action);
+      };
+
   Widget _infoCard() {
     final n = net;
+    final smsNew = '${st['sms_unread_num'] ?? ''}';
+    // v1.0.44: أهم الأدوات ظاهرة برا (أول 11)، والباقي في «المزيد» متقسم
     final tools = <ToolItem>[
-      ToolItem(Icons.speed, 'سرعة النت', _speed, group: 'أدوات الشبكة'),
       ToolItem(Icons.monitor_heart_rounded, 'مراقبة الأجهزة', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => DeviceWatchPage(hosts: hosts.values.toList(), labelOf: label)));
         if (mounted) setState(() {});
-      }, group: 'الحظر والمراقبة'),
+      }),
       ToolItem(Icons.schedule_rounded, 'مواعيد الحظر', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => SchedulePage(router: router, devices: [
               for (final h in hosts.values)
                 if (h.mac.isNotEmpty) (mac: h.mac, name: label(h))
             ])));
         if (mounted) setState(() {});
-      }, group: 'الحظر والمراقبة'),
-      ToolItem(Icons.network_ping, 'Ping', () => _pingAsk(), group: 'أدوات الشبكة'),
-      ToolItem(Icons.power_settings_new, 'تشغيل جهاز (WOL)', () => _wol(null), group: 'أدوات الشبكة'),
-      ToolItem(Icons.qr_code_2_rounded, 'QR الواي فاي', _qr, group: 'أدوات الشبكة'),
+      }),
+      ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage()))),
       ToolItem(Icons.data_usage_rounded, 'باقة النت', () {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
         Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : total)));
-      }, group: 'الحظر والمراقبة'),
-      ToolItem(Icons.history_rounded, 'سجل الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HistoryPage())), group: 'الحظر والمراقبة'),
-      ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage())), group: 'الحظر والمراقبة'),
-      ToolItem(Icons.show_chart_rounded, 'سجل الإشارة والسرعة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SignalHistoryPage())), group: 'سجلات وإعدادات'),
-      ToolItem(Icons.settings_backup_restore_rounded, 'نسخة احتياطية + قفل', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const BackupPage())), group: 'سجلات وإعدادات'),
-      ToolItem(Icons.business, Oui.table.isEmpty ? 'نزّل أسماء الشركات' : 'شركات: ${Oui.table.length}', _ouiDownload, group: 'سجلات وإعدادات'),
+      }),
+      ToolItem(Icons.speed, 'سرعة النت', _speed),
+      ToolItem(Icons.dns_rounded, 'DNS الراوتر', _needRouter('dns')),
+      ToolItem(Icons.network_check_rounded, 'حد السرعة', _needRouter('bw')),
+      ToolItem(Icons.wifi_password_rounded, 'باسورد الواي فاي', _needRouter('wifi')),
+      ToolItem(Icons.sms_rounded, smsNew.isNotEmpty && smsNew != '0' ? 'الرسايل ($smsNew)' : 'الرسايل SMS', _needRouter('sms')),
+      ToolItem(Icons.wifi_tethering_rounded, 'الأكسس TOTOLINK', _openToto),
+      ToolItem(Icons.restart_alt_rounded, 'ريستارت الراوتر', _needRouter('reboot')),
+      // ---- المزيد ----
+      ToolItem(Icons.qr_code_2_rounded, 'QR الواي فاي', _qr, group: 'أدوات الشبكة'),
+      ToolItem(Icons.network_ping, 'Ping', () => _pingAsk(), group: 'أدوات الشبكة'),
+      ToolItem(Icons.power_settings_new, 'تشغيل جهاز (WOL)', () => _wol(null), group: 'أدوات الشبكة'),
+      ToolItem(Icons.history_rounded, 'سجل الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HistoryPage())), group: 'السجلات'),
+      ToolItem(Icons.show_chart_rounded, 'سجل الإشارة والسرعة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SignalHistoryPage())), group: 'السجلات'),
+      ToolItem(Icons.place_rounded, 'مكان الراوتر', _needRouter('place'), group: 'السجلات'),
+      ToolItem(Icons.settings_backup_restore_rounded, 'نسخة احتياطية + قفل', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const BackupPage())), group: 'الإعدادات'),
+      ToolItem(Icons.business, Oui.table.isEmpty ? 'نزّل أسماء الشركات' : 'أسماء الشركات (${Oui.table.length})', _ouiDownload, group: 'الإعدادات'),
     ];
     return Card(
       child: Padding(
@@ -1161,7 +1181,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
           Row(children: [
             const Icon(Icons.wifi_rounded, color: kGold, size: 20),
             const SizedBox(width: 8),
-            Expanded(child: Text(n?.ssid ?? 'مش متصل بواي فاي', style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis)),
+            Expanded(child: Text(wifiTitle(n?.ssid, n?.ip, n?.gateway), style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis)),
           ]),
           const SizedBox(height: 6),
           Wrap(spacing: 18, runSpacing: 6, children: [
@@ -1169,7 +1189,11 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             _kv('البوابة', n?.gateway ?? 'مش متصل'),
           ]),
           const SizedBox(height: 12),
-          ToolGrid(items: tools, main: 3, title: 'أدوات الشبكة'),
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text('أهم الأدوات', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white70)),
+          ),
+          ToolGrid(items: tools, main: 11, title: 'أدوات تانية'),
         ]),
       ),
     );
@@ -1251,6 +1275,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       return '';
     }
     final tx = int.tryParse(g('monthly_tx_bytes')) ?? 0, rx = int.tryParse(g('monthly_rx_bytes')) ?? 0;
+    final ci = parseCellInfo(st);
     final upK = (int.tryParse(g('realtime_tx_thrpt')) ?? 0) * 8 / 1000, downK = (int.tryParse(g('realtime_rx_thrpt')) ?? 0) * 8 / 1000;
     return Card(
       child: Padding(
@@ -1263,17 +1288,10 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             PopupMenuButton<String>(
               onSelected: _routerAction,
               itemBuilder: (_) => const [
-                PopupMenuItem(value: 'sms', child: Text('الرسايل SMS')),
-                PopupMenuItem(value: 'wifi', child: Text('باسورد الواي فاي')),
                 PopupMenuItem(value: 'qr', child: Text('QR الواي فاي (للضيوف)')),
-                PopupMenuItem(value: 'wifi_off', child: Text('قفل الواي فاي (تجريبي)')),
-                PopupMenuItem(value: 'wifi_on', child: Text('فتح الواي فاي (تجريبي)')),
-                PopupMenuItem(value: 'dns', child: Text('DNS الراوتر (تجريبي)')),
-                PopupMenuItem(value: 'bw', child: Text('حد السرعة Bandwidth (تجريبي)')),
-                PopupMenuItem(value: 'acl', child: Text('ابعتلي حالة الحظر (للسجل)')),
                 PopupMenuItem(value: 'signal', child: Text('سجل الإشارة + الانقطاعات')),
                 PopupMenuItem(value: 'place', child: Text('مكان الراوتر (أحسن إشارة)')),
-                PopupMenuItem(value: 'reboot', child: Text('ريستارت الراوتر')),
+                PopupMenuItem(value: 'acl', child: Text('ابعتلي حالة الحظر (للسجل)')),
                 PopupMenuItem(value: 'login', child: Text('تغيير العنوان/الباسورد')),
                 PopupMenuItem(value: 'logout', child: Text('امسح الباسورد')),
               ],
@@ -1288,7 +1306,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             if (g('sms_unread_num').isNotEmpty && g('sms_unread_num') != '0') _kv('رسايل جديدة', g('sms_unread_num')),
           ]),
           if (g('lte_rsrp').isNotEmpty) _signalHint(int.tryParse(g('lte_rsrp')) ?? 0),
-          // v6: التفاصيل + أزرار fix19 (DNS والحظر) جوه «تفاصيل» علشان الكارت ميبقاش زحمة
+          // v1.0.44: «تفاصيل» = أرقام الإشارة + البرج بس — أزرار DNS/حد السرعة/الأكسس بقت في «أهم الأدوات»
           Theme(
             data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
             child: ExpansionTile(
@@ -1297,7 +1315,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
               expandedCrossAxisAlignment: CrossAxisAlignment.start,
               initiallyExpanded: Store.p.getBool('fold_router_more') ?? false,
               onExpansionChanged: (v) => Store.p.setBool('fold_router_more', v),
-              title: const Text('تفاصيل الإشارة + DNS والحظر', style: TextStyle(fontSize: 13, color: kGold, fontWeight: FontWeight.w600)),
+              title: const Text('تفاصيل الإشارة والبرج', style: TextStyle(fontSize: 13, color: kGold, fontWeight: FontWeight.w600)),
               children: [
                 Wrap(spacing: 18, runSpacing: 6, children: [
                   _kv('RSRP', g('lte_rsrp')),
@@ -1305,15 +1323,28 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                   _kv('SINR', gAny(['lte_snr', 'Z4g_SINR', 'lte_sinr', 'Z5g_SINR'])),
                   _kv('Band', gAny(['lte_band', 'lte_ca_pcell_band', 'wan_active_band', 'lte_main_band'])),
                   _kv('IP الخارجي', g('wan_ipaddr')),
+                  if (ci.enb != null) _kv('البرج eNB', '${ci.enb}'),
+                  if (ci.cell != null) _kv('Cell ID', '${ci.cell}'),
+                  if (ci.pci != null) _kv('PCI', '${ci.pci}'),
+                  if (ci.earfcn.isNotEmpty) _kv('EARFCN', ci.earfcn),
+                  if (ci.temp.isNotEmpty) _kv('حرارة المودم', '${ci.temp}°C'),
                 ]),
+                if (ci.ca || ci.scells.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                        '${ci.ca ? 'دمج Bands شغال' : 'Bands'}: ${[if (ci.mainBand.isNotEmpty) 'B${ci.mainBand}${ci.mainBw.isEmpty ? '' : '@${ci.mainBw}MHz'} (الأساسي)', ...ci.scells.map((x) => x.label)].join(' + ')}',
+                        textDirection: TextDirection.ltr,
+                        style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                  ),
+                if (ci.cellmapperUrl != null)
+                  TextButton.icon(
+                    onPressed: () => launchUrl(Uri.parse(ci.cellmapperUrl!), mode: LaunchMode.externalApplication),
+                    icon: const Icon(Icons.map_rounded, size: 18),
+                    label: const Text('مكان البرج على CellMapper'),
+                  ),
                 const SizedBox(height: 8),
                 if (acl != null) Text('فلتر الـ MAC (واي فاي الراوتر): ${acl!.kindAr}${acl!.black.isEmpty ? '' : ' • في القايمة السودا ${acl!.black.length}'}', style: const TextStyle(fontSize: 12, color: kMuted)),
-                Wrap(spacing: 8, runSpacing: 4, children: [
-                  OutlinedButton.icon(onPressed: () => _routerAction('dns'), icon: const Icon(Icons.dns_rounded, size: 18), label: const Text('DNS الراوتر')),
-                  OutlinedButton.icon(onPressed: () => _routerAction('bw'), icon: const Icon(Icons.speed_rounded, size: 18), label: const Text('حد السرعة')),
-                  OutlinedButton.icon(onPressed: _openToto, icon: const Icon(Icons.wifi_tethering_rounded, size: 18), label: const Text('DNS/حظر الأكسس')),
-                  OutlinedButton.icon(onPressed: () => _routerAction('acl'), icon: const Icon(Icons.bug_report_rounded, size: 18), label: const Text('ابعتلي حالة الحظر')),
-                ]),
               ],
             ),
           ),
@@ -1356,12 +1387,6 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
               ],
             ),
           );
-        case 'wifi_off':
-        case 'wifi_on':
-          final on = a == 'wifi_on';
-          if (!on && !await confirm(context, 'لو قفلت الواي فاي الموبايل ده هيفصل كمان (لو متوصل بالواي فاي). متأكد؟')) return;
-          final res = await r.set('SET_WIFI_INFO', {'wifiEnabled': on ? '1' : '0'});
-          if (mounted) toast(context, 'رد الراوتر: ${res['result']}');
         case 'dns':
           await Navigator.push(context, MaterialPageRoute(builder: (_) => RouterDnsPage(router: r)));
         case 'bw':
@@ -1406,7 +1431,8 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       if (h.vendor.isNotEmpty) h.vendor.split(RegExp(r'[,(]')).first.trim(),
       if (h.vendor.isEmpty && !sharedMac && isRandomMac(h.mac)) 'MAC عشوائي',
       if (h.source != 'scan' && route == 'direct') (h.wifi ? 'واي فاي' : 'كابل'),
-      if (h.connectTime.isNotEmpty) 'متصل من ${_dur(h.connectTime)}',
+      // v1.0.44: رقم connect_time بتاع الـ ZTE مش بيمشي مع الوقت الحقيقي (من سجلاتك: نفس الرقم بعد 25 دقيقة)
+      // فكان بيطلع «0 دقيقة» غلط — اتشال. أول وآخر مرة الجهاز ظهر موجودين في «سجل الأجهزة».
       if (!ni.guess && ni.src.isNotEmpty && ni.src != 'custom') 'الاسم ${kNameSrcAr[ni.src] ?? ni.src}',
     ].join(' • ');
     return Card(
@@ -1516,7 +1542,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       AppLog.add('ACL', 'block ${h.ip} ${h.mac}: wired → اترفض');
       return;
     }
-    if (!blocked && !await confirm(context, 'تحظر «${label(h)}» من واي فاي الراوتر؟ (تجريبي)')) return;
+    if (!blocked && !await confirm(context, 'تحظر «${label(h)}» من واي فاي الراوتر؟')) return;
     try {
       toast(context, blocked ? 'بفك الحظر…' : 'بحظر… هستنى لحد 15 ثانية أتأكد إن الجهاز فصل');
       var r = await router!.blockDevice(h.mac, label(h), !blocked);
@@ -1534,14 +1560,6 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     } catch (e) {
       if (mounted) toast(context, 'خطأ: $e');
     }
-  }
-
-  String _dur(String secs) {
-    final s = int.tryParse(secs);
-    if (s == null) return secs;
-    if (s < 3600) return '${s ~/ 60} دقيقة';
-    if (s < 86400) return '${s ~/ 3600} ساعة';
-    return '${s ~/ 86400} يوم';
   }
 
   IconData _icon(String t) {
@@ -2453,9 +2471,17 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
               Expanded(child: Text(cs.note, style: const TextStyle(fontSize: 12, color: kGold))),
             ]),
           ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-          child: ToolGrid(title: 'اعرض على الشاشة', main: 3, items: [
+        // v1.0.44: أهم طرق العرض ظاهرة (7) والباقي في «المزيد»
+        Card(
+          margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text('اعرض على الشاشة', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white70)),
+              ),
+              ToolGrid(title: 'أدوات تانية', main: 7, items: [
             ToolItem(Icons.public, 'المتصفح', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const BrowserPage())), group: 'اعرض من'),
             ToolItem(Icons.video_library, 'من الموبايل', pickLocal, group: 'اعرض من'),
             ToolItem(Icons.link, 'رابط', addLink, group: 'اعرض من'),
@@ -2468,7 +2494,9 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
             }, group: 'محفوظ'),
             ToolItem(Icons.history_rounded, 'اللي اتعرض قبل كده', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const CastHistoryPage())), group: 'محفوظ'),
             ToolItem(Icons.school_rounded, 'تعلّم من Web Video Caster', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LearnPage())), group: 'مساعدة'),
-          ]),
+              ]),
+            ]),
+          ),
         ),
         if (cs.playing >= 0 && cs.playing < cs.queue.length) _remote(),
         if (cs.queue.isNotEmpty) CastExtrasBar(cs: cs),
@@ -3940,10 +3968,11 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             ]),
           ),
           if (busy) const Padding(padding: EdgeInsets.all(8), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
-          IconButton(tooltip: 'بدّل الريسيفر', icon: const Icon(Icons.swap_horiz_rounded, color: kGold), onPressed: busy ? null : _switcher),
-          if (on) IconButton(tooltip: 'أمر صوتي (تجريبي)', icon: const Icon(Icons.mic_rounded, color: kGold), onPressed: () => voice()),
+          IconButton(visualDensity: VisualDensity.compact, tooltip: 'بدّل الريسيفر', icon: const Icon(Icons.swap_horiz_rounded, color: kGold), onPressed: busy ? null : _switcher),
+          if (on) IconButton(visualDensity: VisualDensity.compact, tooltip: 'أمر صوتي (تجريبي)', icon: const Icon(Icons.mic_rounded, color: kGold), onPressed: () => voice()),
           if (on && view == 0)
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: touchpad ? 'زراير' : 'تاتش باد',
               icon: Icon(touchpad ? Icons.dialpad_rounded : Icons.touch_app_rounded, color: kGold),
               onPressed: () {
@@ -3984,17 +4013,19 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
               }
             },
             itemBuilder: (c) => [
+              if (on) const PopupMenuItem(value: 'reload', child: ListTile(leading: Icon(Icons.refresh_rounded), title: Text('حدّث القنوات'))),
+              if (on) const PopupMenuItem(value: 'timers', child: ListTile(leading: Icon(Icons.alarm_rounded), title: Text('المؤقتات (تسجيل/تشغيل)'))),
+              if (on) const PopupMenuItem(value: 'info', child: ListTile(leading: Icon(Icons.info_outline_rounded), title: Text('معلومات الريسيفر'))),
+              if (on) const PopupMenuItem(value: 'export', child: ListTile(leading: Icon(Icons.save_alt_rounded), title: Text('احفظ ملف القنوات'))),
+              if (on) const PopupMenuDivider(),
+              if (on) const PopupMenuItem(value: 'organize', child: ListTile(leading: Icon(Icons.swap_vert_rounded), title: Text('ترتيب القنوات بالسحب (تجريبي)'))),
+              if (on) const PopupMenuItem(value: 'sort', child: ListTile(leading: Icon(Icons.sort_rounded), title: Text('رتّب القنوات (تجريبي)'))),
+              if (on) const PopupMenuItem(value: 'security', child: ListTile(leading: Icon(Icons.admin_panel_settings_rounded), title: Text('الأمان والرقابة والمسح (تجريبي)'))),
+              if (on) const PopupMenuDivider(),
+              PopupMenuItem(value: 'notif', child: ListTile(leading: const Icon(Icons.notifications_active_rounded), title: Text(notifRemote ? 'شيل الريموت من الإشعارات' : 'ريموت في الإشعارات'))),
               const PopupMenuItem(value: 'find', child: ListTile(leading: Icon(Icons.search_rounded), title: Text('دوّر على ريسيفر'))),
               const PopupMenuItem(value: 'ip', child: ListTile(leading: Icon(Icons.edit_rounded), title: Text('عنوان يدوي'))),
               if (on) const PopupMenuItem(value: 'rename', child: ListTile(leading: Icon(Icons.drive_file_rename_outline_rounded), title: Text('سمّي الريسيفر ده'))),
-              if (on) const PopupMenuItem(value: 'info', child: ListTile(leading: Icon(Icons.info_outline_rounded), title: Text('معلومات الريسيفر'))),
-              if (on) const PopupMenuItem(value: 'timers', child: ListTile(leading: Icon(Icons.alarm_rounded), title: Text('المؤقتات (تسجيل/تشغيل)'))),
-              if (on) const PopupMenuItem(value: 'organize', child: ListTile(leading: Icon(Icons.swap_vert_rounded), title: Text('ترتيب القنوات بالسحب (تجريبي)'))),
-              if (on) const PopupMenuItem(value: 'export', child: ListTile(leading: Icon(Icons.save_alt_rounded), title: Text('احفظ ملف القنوات'))),
-              if (on) const PopupMenuItem(value: 'sort', child: ListTile(leading: Icon(Icons.sort_rounded), title: Text('رتّب القنوات (تجريبي)'))),
-              if (on) const PopupMenuItem(value: 'security', child: ListTile(leading: Icon(Icons.admin_panel_settings_rounded), title: Text('الأمان والرقابة والمسح (تجريبي)'))),
-              if (on) const PopupMenuItem(value: 'reload', child: ListTile(leading: Icon(Icons.refresh_rounded), title: Text('حدّث القنوات'))),
-              PopupMenuItem(value: 'notif', child: ListTile(leading: const Icon(Icons.notifications_active_rounded), title: Text(notifRemote ? 'شيل الريموت من الإشعارات' : 'ريموت في الإشعارات'))),
               if (on) const PopupMenuItem(value: 'off', child: ListTile(leading: Icon(Icons.link_off_rounded), title: Text('اقفل الاتصال'))),
             ],
           ),
@@ -7937,7 +7968,7 @@ class ZteRouter {
   }
 
   /// GET goform_get_cmd_process
-  Future<Map<String, dynamic>> get(List<String> cmds, {Map<String, String> extra = const {}}) async {
+  Future<Map<String, dynamic>> get(List<String> cmds, {Map<String, String> extra = const {}, bool maskApn = false}) async {
     final q = <String, String>{
       'isTest': 'false',
       'cmd': cmds.join(','),
@@ -7950,7 +7981,8 @@ class ZteRouter {
     final r = await _c.get(u, headers: _headers).timeout(const Duration(seconds: 8));
     _takeCookie(r);
     final body = utf8.decode(r.bodyBytes, allowMalformed: true);
-    AppLog.add('ROUTER', '← ${r.statusCode} ${body.length > 1500 ? '${body.substring(0, 1500)}…' : body}');
+    final lb = maskApn ? maskApnLog(body) : body;
+    AppLog.add('ROUTER', '← ${r.statusCode} ${lb.length > 1500 ? '${lb.substring(0, 1500)}…' : lb}');
     if (r.statusCode != 200) throw HttpException('HTTP ${r.statusCode}');
     final d = jsonDecode(body);
     if (d is Map<String, dynamic>) return d;
@@ -7982,6 +8014,37 @@ class ZteRouter {
             headers: {..._headers, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
             body: body)
         .timeout(const Duration(seconds: 10));
+    _takeCookie(r);
+    final txt = utf8.decode(r.bodyBytes, allowMalformed: true);
+    AppLog.add('ROUTER', '← ${r.statusCode} $txt');
+    try {
+      final d = jsonDecode(txt);
+      if (d is Map<String, dynamic>) return d;
+    } catch (_) {}
+    return {'result': txt};
+  }
+
+  /// قراية بروفايل الـ APN (نفس قايمة صفحة الراوتر) — الاسم/الباسورد مخفيين في السجل
+  Future<Map<String, dynamic>> getApn() async {
+    final j = await get(kApnReadCmds, maskApn: true);
+    AppLog.add('APN', maskApnLog('mode=${j['apn_mode']} Current_index=${j['Current_index']} index=${j['index']} profile=${j['m_profile_name'] ?? j['profile_name']} wan_apn=${j['wan_apn']} pdp=${j['pdp_type']} auth=${j['ppp_auth_mode']} dns=${j['dns_mode']} ${j['prefer_dns_manual']}/${j['standby_dns_manual']}'));
+    return j;
+  }
+
+  /// POST بـ AD جديد زي سكريبت ZTE Manager v801: GET wa_inner_version,cr_version,RD (multi_data) قبل كل أمر
+  /// → AD = md5(md5(inner+cr)+RD) آخر حقل. maskLog: يخفي يوزر/باسورد الـ APN من السجل.
+  Future<Map<String, dynamic>> setFreshAd(Map<String, String> fields, {bool maskLog = false}) async {
+    final info = await get(['wa_inner_version', 'cr_version', 'RD']);
+    final body = <String, String>{
+      ...fields,
+      'AD': md5Hex(md5Hex('${info['wa_inner_version'] ?? ''}${info['cr_version'] ?? ''}') + '${info['RD'] ?? ''}'),
+    };
+    final line = 'POST ${body.entries.map((e) => '${e.key}=${e.value}').join('&')}';
+    AppLog.add('ROUTER', maskLog ? maskApnLog(line) : line);
+    final r = await _c
+        .post(Uri.parse('$base/goform/goform_set_cmd_process'),
+            headers: {..._headers, 'Origin': base, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'}, body: body)
+        .timeout(const Duration(seconds: 15));
     _takeCookie(r);
     final txt = utf8.decode(r.bodyBytes, allowMalformed: true);
     AppLog.add('ROUTER', '← ${r.statusCode} $txt');
@@ -8209,6 +8272,9 @@ class ZteRouter {
         'lte_ca_pcell_band', 'wan_active_band', 'lte_main_band', 'wan_ipaddr', 'ppp_status', 'realtime_tx_thrpt',
         'realtime_rx_thrpt', 'monthly_tx_bytes', 'monthly_rx_bytes', 'realtime_time',
         'SSID1', 'sms_unread_num', 'wa_inner_version',
+        // 2026-12-01: معلومات البرج (من قايمة سكريبت ZTE Manager v801) — قراية بس
+        'cell_id', 'lte_pci', 'rmcc', 'rmnc', 'wan_active_channel', 'lte_ca_pcell_arfcn', 'lte_ca_pcell_bandwidth',
+        'wan_lte_ca', 'lte_multi_ca_scell_info', 'lte_ca_scell_band', 'lte_ca_scell_bandwidth', 'lte_ca_scell_arfcn', 'pm_sensor_mdm',
       ]);
 
   Future<List<ZteSms>> sms() async {
@@ -8565,6 +8631,20 @@ class Oui {
   }
 }
 
+/// v1.0.44: أندرويد بيرجّع «<unknown ssid>» أو فاضي لما إذن الموقع مقفول — ده مش معناه إن الموبايل مش على الواي فاي
+String? cleanSsid(String? raw) {
+  final v = (raw ?? '').replaceAll('"', '').trim();
+  if (v.isEmpty || v.toLowerCase() == '<unknown ssid>' || v == '0x') return null;
+  return v;
+}
+
+/// عنوان كارت الواي فاي: لو في IP + بوابة يبقى متصل حتى لو اسم الشبكة مش معروف
+String wifiTitle(String? ssid, String? ip, String? gateway) {
+  if (ssid != null && ssid.isNotEmpty) return ssid;
+  if ((ip ?? '').isNotEmpty && (gateway ?? '').isNotEmpty) return 'متصل بالواي فاي';
+  return 'مش متصل بواي فاي';
+}
+
 /// معلومات شبكة الموبايل
 class PhoneNet {
   String? ip, gateway, mask, ssid, bssid, broadcast;
@@ -8590,7 +8670,7 @@ Future<PhoneNet> readPhoneNet() async {
   n.gateway = await safe(ni.getWifiGatewayIP);
   n.mask = await safe(ni.getWifiSubmask);
   n.broadcast = await safe(ni.getWifiBroadcast);
-  n.ssid = (await safe(ni.getWifiName))?.replaceAll('"', '');
+  n.ssid = cleanSsid(await safe(ni.getWifiName));
   n.bssid = await safe(ni.getWifiBSSID);
   if (n.ip == null) {
     // احتياطي: أول عنوان IPv4 خاص على الموبايل
@@ -15489,7 +15569,8 @@ Map<String, dynamic> _jsonMap(String key) {
 // ---------------- حد السرعة (Bandwidth Settings) ----------------
 // صفحة الراوتر: Bandwidth Switch + Upload + Download بالـ kbit. أسماء الأمر والحقول مش موثقة في أي مكان،
 // فالتطبيق بيقراها من جافاسكريبت/صفحات الراوتر نفسها (GET بس)، وبيقرا القيمة الحالية الأول، ومش بيبعت أي أمر
-// إلا لو القراية رجّعت أرقام. بعد التطبيق بيقرا تاني ويقارن. «تجريبي».
+// إلا لو القراية رجّعت أرقام. بعد التطبيق بيقرا تاني ويقارن. v1.0.44: BAND_WIDTH_SET وحقوله موجودين في service.js بتاع راوترك
+// وصفحة #band_width في المنيو بتاعه — اتشالت «تجريبي».
 class BwFields {
   final String goform, sw, up, down, rsw, rup, rdown;
   const BwFields(this.goform, this.sw, this.up, this.down, {this.rsw = '', this.rup = '', this.rdown = ''});
@@ -16064,7 +16145,7 @@ class _RouterBandwidthPageState extends State<RouterBandwidthPage> {
     if (newOn && (u < 512 || d < 512) && !await confirm(context, 'الرقم أقل من 512 كيلوبت، النت هيبقى بطيء جدًا لكل الأجهزة. متأكد؟')) return;
     if (!mounted) return;
     final head = undo ? 'رجوع للقيم القديمة' : (newOn ? 'تفعيل حد السرعة' : 'إيقاف حد السرعة');
-    if (!await confirm(context, '$head\n\nدلوقتي: $oldLine\nهيبقى: $newLine (kbit)\n\nده بيأثر على كل الأجهزة. الأمر «تجريبي»: هقرا القيمة من الراوتر بعد التطبيق وأقولك لو مطابقة.')) return;
+    if (!await confirm(context, '$head\n\nدلوقتي: $oldLine\nهيبقى: $newLine (kbit)\n\nده بيأثر على كل الأجهزة. هقرا القيمة من الراوتر بعد التطبيق وأقولك لو مطابقة.')) return;
     setState(() => busy = true);
     if (!await _ensureSession()) {
       msg = 'جلسة الراوتر واقعة ومقدرتش أرجّعها، فمبعتش أي تغيير. افتح شاشة الراوتر وسجّل دخول وجرّب تاني.';
@@ -16107,7 +16188,7 @@ class _RouterBandwidthPageState extends State<RouterBandwidthPage> {
         ? 'الراوتر: مش مقروء'
         : 'الراوتر دلوقتي: ${bwSwitchOn(curSw) == true ? 'شغّال' : 'مقفول'} • رفع ${curUp!.trim()} / تحميل ${curDown!.trim()} kbit';
     return Scaffold(
-      appBar: AppBar(title: const Text('حد سرعة الراوتر (تجريبي)'), actions: [
+      appBar: AppBar(title: const Text('حد سرعة الراوتر'), actions: [
         IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: loading || busy ? null : () => _load(relearn: f == null)),
       ]),
       body: loading
@@ -16189,7 +16270,7 @@ class _RouterBandwidthPageState extends State<RouterBandwidthPage> {
                         child: OutlinedButton.icon(onPressed: () => _load(relearn: true), icon: const Icon(Icons.search_rounded), label: const Text('دوّر تاني في صفحات الراوتر')),
                       ),
                     const SizedBox(height: 8),
-                    const Text('تجريبي • بيقرا القيمة من الراوتر الأول وبيتأكد منها بعد التطبيق • الرقم اللي بتطبقه بيتحفظ • الوحدة kbit (1024 = حوالي 1 ميجابت/ث)', style: TextStyle(color: kMuted, fontSize: 11)),
+                    const Text('بيقرا القيمة من الراوتر الأول وبيتأكد منها بعد التطبيق • الرقم اللي بتطبقه بيتحفظ • الوحدة kbit (1024 = حوالي 1 ميجابت/ث)', style: TextStyle(color: kMuted, fontSize: 11)),
                   ]),
                 ),
               ),
@@ -16198,11 +16279,229 @@ class _RouterBandwidthPageState extends State<RouterBandwidthPage> {
   }
 }
 
+
+// ---------------- معلومات البرج (زي سكريبت ZTE Manager v801، قراية بس) ----------------
+int? hexToInt(String v) {
+  final t = v.trim().toLowerCase().replaceFirst('0x', '');
+  if (t.isEmpty || !RegExp(r'^[0-9a-f]+$').hasMatch(t)) return null;
+  return int.tryParse(t, radix: 16);
+}
+
+class CaCell {
+  final String pci, band, earfcn, bw;
+  const CaCell(this.pci, this.band, this.earfcn, this.bw);
+  String get label => 'B$band${bw.isEmpty ? '' : '@${bw}MHz'}${earfcn.isEmpty ? '' : ' (EARFCN $earfcn)'}';
+}
+
+/// lte_multi_ca_scell_info: نشيل آخر حرف، نقسم بـ ; وكل واحد بـ , → [1]=PCI [3]=band [4]=EARFCN [5]=bandwidth
+List<CaCell> parseCaScells(String raw) {
+  var t = raw.trim();
+  if (t.isEmpty) return [];
+  t = t.substring(0, t.length - 1);
+  final out = <CaCell>[];
+  for (final e in t.split(';')) {
+    final f = e.split(',');
+    if (f.length < 6 || f[3].trim().isEmpty) continue;
+    out.add(CaCell(f[1].trim(), f[3].trim(), f[4].trim(), f[5].trim()));
+  }
+  return out;
+}
+
+class CellInfo {
+  final int? cell, enb, pci;
+  final String earfcn, plmn, mainBand, mainBw, temp;
+  final bool ca;
+  final List<CaCell> scells;
+  const CellInfo(this.cell, this.enb, this.pci, this.earfcn, this.plmn, this.mainBand, this.mainBw, this.temp, this.ca, this.scells);
+  String? get cellmapperUrl => enb == null || plmn.isEmpty ? null : 'https://www.cellmapper.net/enbid?net=LTE&cellid=$plmn.$enb';
+}
+
+CellInfo parseCellInfo(Map<String, dynamic> st) {
+  String g(String k) => '${st[k] ?? ''}'.trim();
+  final cell = hexToInt(g('cell_id'));
+  final mcc = g('rmcc'), mnc0 = g('rmnc');
+  final mnc = mnc0.length == 1 ? '0$mnc0' : mnc0;
+  final earfcn = g('lte_ca_pcell_arfcn').isNotEmpty ? g('lte_ca_pcell_arfcn') : g('wan_active_channel');
+  var scells = parseCaScells(g('lte_multi_ca_scell_info'));
+  if (scells.isEmpty && g('lte_ca_scell_band').isNotEmpty) {
+    scells = [CaCell('', g('lte_ca_scell_band'), g('lte_ca_scell_arfcn'), g('lte_ca_scell_bandwidth'))];
+  }
+  return CellInfo(cell, cell == null ? null : cell ~/ 256, hexToInt(g('lte_pci')), earfcn, mcc.isEmpty || mnc.isEmpty ? '' : '$mcc$mnc',
+      g('lte_ca_pcell_band'), g('lte_ca_pcell_bandwidth'), g('pm_sensor_mdm'), g('wan_lte_ca') == 'ca_activated', scells);
+}
+
+
+// ---------------- قفل Band الـ 4G ----------------
+// الأمر من سكريبت ZTE Manager v801: goformId=BAND_SELECT is_gw_band=0 gw_band_mask=0 is_lte_band=1 lte_band_mask=0x…
+// القراية من service.js بتاع راوتره: cmd=lte_band_lock,gw_band_lock. مش بنستخدم الماسك الثابت بتاع السكريبت:
+// أول قراية بتتحفظ كـ «الأصلي» وزرار «كل الـ Bands» بيرجّعها. لو القراية مش ماسك مفهوم → القفل مقفول.
+// مستبعد عمداً: قفل البرج LTE_LOCK_CELL_SET (رجوعه محتاج ضبط مصنع)، 5G.
+const List<int> kEgyptLteBands = [1, 3, 7, 8, 20, 28, 38, 40, 41];
+
+BigInt? parseBandMask(String v) {
+  final t = v.trim().toLowerCase();
+  if (t.startsWith('0x')) {
+    final h = t.substring(2);
+    if (h.isEmpty || !RegExp(r'^[0-9a-f]+$').hasMatch(h)) return null;
+    return BigInt.parse(h, radix: 16);
+  }
+  if (RegExp(r'^[0-9]+$').hasMatch(t)) return BigInt.parse(t);
+  return null;
+}
+
+List<int> bandsOfMask(BigInt m) => [for (var b = 1; b <= 128; b++) if ((m >> (b - 1)) & BigInt.one == BigInt.one) b];
+
+BigInt maskOfBands(Iterable<int> bands) => bands.fold(BigInt.zero, (a, b) => a | (BigInt.one << (b - 1)));
+
+String bandMaskHex(BigInt m) => '0x${m.toRadixString(16).toUpperCase()}';
+
+Map<String, String> bandSelectFields(BigInt mask) => {
+      'isTest': 'false',
+      'goformId': 'BAND_SELECT',
+      'is_gw_band': '0',
+      'gw_band_mask': '0',
+      'is_lte_band': '1',
+      'lte_band_mask': bandMaskHex(mask),
+    };
+
+class RouterBandLockPage extends StatefulWidget {
+  final ZteRouter router;
+  const RouterBandLockPage({super.key, required this.router});
+  @override
+  State<RouterBandLockPage> createState() => _RouterBandLockPageState();
+}
+
+class _RouterBandLockPageState extends State<RouterBandLockPage> {
+  String rawLte = '', rawGw = '', msg = '';
+  BigInt? orig; // الأصلي المحفوظ (كل الـ Bands)
+  final Set<int> pick = {};
+  bool loading = true, busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+  }
+
+  Future<void> _read() async {
+    setState(() => loading = true);
+    try {
+      final j = await widget.router.get(['lte_band_lock', 'gw_band_lock']);
+      rawLte = '${j['lte_band_lock'] ?? ''}'.trim();
+      rawGw = '${j['gw_band_lock'] ?? ''}'.trim();
+      AppLog.add('BAND', 'قراية: lte_band_lock=$rawLte gw_band_lock=$rawGw');
+      final saved = Store.p.getString('band_orig_lte') ?? '';
+      if (saved.isEmpty && parseBandMask(rawLte) != null && parseBandMask(rawLte)! > BigInt.zero) {
+        await Store.p.setString('band_orig_lte', rawLte);
+        await Store.p.setString('band_orig_gw', rawGw);
+        AppLog.add('BAND', 'اتحفظ الأصلي: $rawLte');
+      }
+      orig = parseBandMask(Store.p.getString('band_orig_lte') ?? '');
+      final cur = parseBandMask(rawLte);
+      if (pick.isEmpty && cur != null && orig != null && cur != orig) pick.addAll(bandsOfMask(cur));
+    } catch (e) {
+      msg = 'مقدرتش أقرا الـ Bands: $e';
+    }
+    if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _send(BigInt mask, String what) async {
+    if (!await confirm(
+        context,
+        '$what؟\n\nالنت ممكن يقطع دقيقة لحد ما الراوتر يلقط تاني. لو النت مرجعش أو بقى أبطأ: ارجع هنا ودوس «رجّع كل الـ Bands (الأصلي)»، '
+        'أو اعمل ريستارت للراوتر وجرّب تاني.')) {
+      return;
+    }
+    setState(() => busy = true);
+    try {
+      final res = await widget.router.setFreshAd(bandSelectFields(mask));
+      final r = '${res['result'] ?? ''}';
+      AppLog.add('BAND', 'رد BAND_SELECT ${bandMaskHex(mask)}: $r');
+      await Future.delayed(const Duration(seconds: 3));
+      final j = await widget.router.get(['lte_band_lock', 'gw_band_lock']);
+      rawLte = '${j['lte_band_lock'] ?? ''}'.trim();
+      rawGw = '${j['gw_band_lock'] ?? ''}'.trim();
+      AppLog.add('BAND', 'قراية بعد التغيير: lte_band_lock=$rawLte gw_band_lock=$rawGw');
+      final back = parseBandMask(rawLte);
+      msg = back == mask
+          ? 'اتطبق ✓ (القراية مطابقة). استنى دقيقة وشوف الإشارة والسرعة.'
+          : 'الراوتر رد «$r» والقراية «$rawLte» مش مطابقة لـ ${bandMaskHex(mask)} — ابعتلي السجل.';
+    } catch (e) {
+      msg = 'خطأ: $e — لو النت قطع استنى دقيقة، ولو مرجعش اعمل ريستارت للراوتر.';
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cur = parseBandMask(rawLte);
+    final o = orig;
+    final supported = o == null ? kEgyptLteBands : bandsOfMask(o);
+    final canLock = o != null && !busy;
+    return Scaffold(
+      appBar: AppBar(title: const Text('قفل Band الـ 4G (تجريبي)')),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(padding: const EdgeInsets.all(12), children: [
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.cell_tower_rounded, color: kGold),
+                  title: Text(cur == null
+                      ? 'الراوتر رجّع: ${rawLte.isEmpty ? '(فاضي)' : rawLte}'
+                      : o != null && cur == o
+                          ? 'كل الـ Bands (مش مقفول)'
+                          : 'مقفول على: ${bandsOfMask(cur).map((b) => 'B$b').join(' ')}'),
+                  subtitle: Text('lte_band_lock = ${rawLte.isEmpty ? '-' : rawLte}', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 12, color: kMuted)),
+                  trailing: IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: busy ? null : _read),
+                ),
+              ),
+              if (msg.isNotEmpty) Padding(padding: const EdgeInsets.all(8), child: Text(msg, style: const TextStyle(color: kGold))),
+              if (busy) const LinearProgressIndicator(),
+              if (o == null)
+                const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Text(
+                      'مقدرتش أقرا ماسك الـ Bands الأصلي من الراوتر، فالقفل مقفول علشان مقدرش أرجّعك للأصلي بأمان. ابعتلي السجل. (الـ Bands اللي تحت دي المشهورة في مصر بس، مش من الراوتر.)',
+                      style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+                ),
+              SectionTitle(o == null ? 'Bands مشهورة في مصر (مش من الراوتر)' : 'الـ Bands اللي الراوتر بيدعمها', icon: Icons.tune_rounded),
+              Wrap(spacing: 8, runSpacing: 6, children: [
+                for (final b in supported)
+                  FilterChip(
+                    label: Text('B$b'),
+                    selected: pick.contains(b),
+                    onSelected: canLock ? (v) => setState(() => v ? pick.add(b) : pick.remove(b)) : null,
+                  ),
+              ]),
+              const SizedBox(height: 10),
+              FilledButton.icon(
+                icon: const Icon(Icons.lock_rounded),
+                label: Text(pick.isEmpty ? 'اختار Band أو أكتر' : 'اقفل على ${(pick.toList()..sort()).map((b) => 'B$b').join(' + ')}'),
+                onPressed: canLock && pick.isNotEmpty ? () => _send(maskOfBands(pick), 'تقفل الراوتر على ${(pick.toList()..sort()).map((b) => 'B$b').join(' + ')}') : null,
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.lock_open_rounded),
+                label: const Text('رجّع كل الـ Bands (الأصلي)'),
+                onPressed: canLock ? () => _send(o, 'ترجّع كل الـ Bands (${bandMaskHex(o)})') : null,
+              ),
+              const Padding(
+                padding: EdgeInsets.only(top: 10),
+                child: Text(
+                    'القفل بيخلي الراوتر يشتغل على الـ Band اللي تختاره بس. ممكن يحسّن السرعة لو Band معين زحمة، وممكن يبوّظها. جرّب وقارن، ولو مش أحسن رجّع الأصلي.',
+                    style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+              ),
+            ]),
+    );
+  }
+}
+
 // ---------------- DNS الراوتر ----------------
-// الدليل: مكتبة zte-cpe-rs (اتجربت على ZTE MF289F) وسكريبت Miononno المشهور لراوترات ZTE:
-//   goformId=ROUTER_DNS_SETTING  dns_mode=manual|auto  prefer_dns_manual  standby_dns_manual  (+AD)
-// وقراية القيم: cmd=dns_mode,prefer_dns_manual,standby_dns_manual
-// مش متجرّب على MF286R1 بتاع أحمد → «تجريبي»: بنقرا الأول، وبعد التغيير بنقرا تاني ونقارن، والقديم محفوظ للتراجع.
+// 2026-12-01: الأمر القديم ROUTER_DNS_SETTING رجع «failure» على MF286R1 بتاع أحمد (السجل 04:20).
+// اللي غيّر الـ DNS فعلاً = سكريبت Miononno «ZTE Manager v801-3.0b» (نسخة الكمبيوتر): بيحط الـ DNS جوه بروفايل الـ APN
+// بأمرين APN_PROC_EX (save ثم set_default)، كل واحد بـ AD جديد. وده نفس اللي صفحة الراوتر بتعمله (service.js:
+// N() = حفظ بروفايل، M() = اختيار البروفايل الافتراضي، USE_IPV6_INTERFACE=true في config.js بتاعه → APN_PROC_EX).
+// التطبيق مبيبعتش أي goformId غير APN_PROC_EX هنا.
 class DnsPreset {
   final String name, primary, secondary, note;
   const DnsPreset(this.name, this.primary, this.secondary, [this.note = '']);
@@ -16218,6 +16517,29 @@ const List<DnsPreset> kDnsPresets = [
 
 const List<String> kDnsReadCmds = ['dns_mode', 'prefer_dns_manual', 'standby_dns_manual', 'prefer_dns_auto', 'standby_dns_auto', 'wan_ipaddr'];
 
+/// نفس قايمة القراية اللي صفحة الـ APN بتاعة راوترك بتطلبها (service.js)
+const List<String> kApnReadCmds = [
+  'APN_config0', 'APN_config1', 'APN_config2', 'APN_config3', 'APN_config4', 'APN_config5', 'APN_config6', 'APN_config7',
+  'APN_config8', 'APN_config9', 'APN_config10', 'APN_config11', 'APN_config12', 'APN_config13', 'APN_config14',
+  'APN_config15', 'APN_config16', 'APN_config17', 'APN_config18', 'APN_config19',
+  'ipv6_APN_config0', 'ipv6_APN_config1', 'ipv6_APN_config2', 'ipv6_APN_config3', 'ipv6_APN_config4', 'ipv6_APN_config5',
+  'ipv6_APN_config6', 'ipv6_APN_config7', 'ipv6_APN_config8', 'ipv6_APN_config9', 'ipv6_APN_config10', 'ipv6_APN_config11',
+  'ipv6_APN_config12', 'ipv6_APN_config13', 'ipv6_APN_config14', 'ipv6_APN_config15', 'ipv6_APN_config16',
+  'ipv6_APN_config17', 'ipv6_APN_config18', 'ipv6_APN_config19',
+  'm_profile_name', 'profile_name', 'wan_dial', 'apn_select', 'pdp_type', 'pdp_select', 'pdp_addr', 'index', 'Current_index',
+  'apn_auto_config', 'ipv6_apn_auto_config', 'apn_mode', 'wan_apn', 'ppp_auth_mode', 'ppp_username', 'ppp_passwd',
+  'dns_mode', 'prefer_dns_manual', 'standby_dns_manual', 'ipv6_wan_apn', 'ipv6_pdp_type', 'ipv6_ppp_auth_mode',
+  'ipv6_ppp_username', 'ipv6_ppp_passwd', 'ipv6_dns_mode', 'ipv6_prefer_dns_manual', 'ipv6_standby_dns_manual', 'apn_num_preset',
+];
+
+/// اسم البروفايل اللي التطبيق بيعمله لو الـ APN كان «تلقائي» (السكريبت كان بيسميه miononno)
+const String kA2rApnProfile = 'A2R';
+
+/// يخفي اسم/باسورد الـ APN والـ AD من السجل
+String maskApnLog(String s) => s
+    .replaceAllMapped(RegExp(r'"((?:ipv6_)?ppp_(?:passwd|username)|AD|RD)"\s*:\s*"[^"]*"'), (m) => '"${m[1]}":"***"')
+    .replaceAllMapped(RegExp(r'((?:ipv6_)?ppp_(?:passwd|username)|(?<![A-Za-z0-9_])AD)=([^&\s]*)'), (m) => '${m[1]}=***');
+
 /// (الوضع، الأساسي، الاحتياطي) من رد الراوتر
 ({String mode, String primary, String secondary, bool supported}) parseRouterDns(Map<String, dynamic> j) {
   final mode = '${j['dns_mode'] ?? ''}'.trim().toLowerCase();
@@ -16226,12 +16548,6 @@ const List<String> kDnsReadCmds = ['dns_mode', 'prefer_dns_manual', 'standby_dns
   final s = '${j[manual ? 'standby_dns_manual' : 'standby_dns_auto'] ?? ''}'.trim();
   return (mode: mode, primary: p, secondary: s, supported: mode == 'manual' || mode == 'auto');
 }
-
-Map<String, String> routerDnsFields(String? primary, String? secondary) => {
-      'dns_mode': primary == null ? 'auto' : 'manual',
-      'prefer_dns_manual': primary ?? '',
-      'standby_dns_manual': secondary ?? '',
-    };
 
 /// القراية بعد التغيير طابقت المطلوب؟
 bool routerDnsApplied(Map<String, dynamic> j, String? primary, String? secondary) {
@@ -16249,6 +16565,145 @@ String dnsLabel(String mode, String p, String s) {
   return 'مش معروف';
 }
 
+/// الحقول اللي بنحفظها علشان «ارجع للقديم»
+const List<String> kApnSnapKeys = [
+  'apn_mode', 'Current_index', 'index', 'm_profile_name', 'profile_name', 'wan_apn', 'ppp_auth_mode', 'ppp_username',
+  'ppp_passwd', 'pdp_type', 'dns_mode', 'prefer_dns_manual', 'standby_dns_manual',
+];
+
+Map<String, String> apnSnapshot(Map<String, dynamic> j) => {for (final k in kApnSnapKeys) k: '${j[k] ?? ''}'.trim()};
+
+/// خطة تغيير: حفظ البروفايل + اختياره افتراضي (نفس ترتيب صفحة الراوتر/السكريبت)
+class ApnDnsPlan {
+  final List<Map<String, String>> steps; // كل خطوة POST لوحدها (AD جديد بيتضاف وقت الإرسال)
+  final String how; // شرح للسجل
+  final String? refuse; // لو مش هنبعت حاجة: السبب
+  const ApnDnsPlan(this.steps, this.how, [this.refuse]);
+}
+
+int? _apnIndex(Map<String, String> a) => int.tryParse(a['Current_index'] ?? '');
+
+/// حفظ بروفايل بشكل صفحة الراوتر N() (USE_IPV6_INTERFACE، pdp_type=IP)
+Map<String, String> apnSaveFieldsPage({
+  required int index,
+  required String profileName,
+  required String wanApn,
+  required String authMode,
+  required String user,
+  required String pass,
+  required String dnsMode,
+  required String dns1,
+  required String dns2,
+}) =>
+    {
+      'isTest': 'false',
+      'goformId': 'APN_PROC_EX',
+      'apn_action': 'save',
+      'apn_mode': 'manual',
+      'profile_name': profileName,
+      'wan_dial': '*99#',
+      'apn_select': 'manual',
+      'pdp_type': 'IP',
+      'pdp_select': 'auto',
+      'pdp_addr': '',
+      'index': '$index',
+      'wan_apn': wanApn,
+      'ppp_auth_mode': authMode.toLowerCase(),
+      'ppp_username': user,
+      'ppp_passwd': pass,
+      'dns_mode': dnsMode,
+      'prefer_dns_manual': dns1,
+      'standby_dns_manual': dns2,
+    };
+
+/// حفظ بروفايل زي سكريبت Miononno v801 بالظبط (اللي اتجرب على راوتر أحمد)
+Map<String, String> apnSaveFieldsBookmarklet(String wanApn, String dns1, String dns2) => {
+      'isTest': 'false',
+      'goformId': 'APN_PROC_EX',
+      'wan_apn': wanApn,
+      'profile_name': kA2rApnProfile,
+      'apn_action': 'save',
+      'apn_mode': 'manual',
+      'pdp_type': 'IP',
+      'dns_mode': 'manual',
+      'prefer_dns_manual': dns1,
+      'standby_dns_manual': dns2,
+      'index': '1',
+    };
+
+/// اختيار البروفايل افتراضي — زي السكريبت (فيه pdp_type_roaming زيادة عن صفحة الراوتر)
+Map<String, String> apnSetDefaultFields(int index) => {
+      'isTest': 'false',
+      'goformId': 'APN_PROC_EX',
+      'apn_mode': 'manual',
+      'apn_action': 'set_default',
+      'set_default_flag': '1',
+      'pdp_type': 'IP',
+      'pdp_type_roaming': 'IP',
+      'index': '$index',
+    };
+
+/// رجوع الـ APN لـ «تلقائي» = صفحة الراوتر M() لما apnMode=auto
+Map<String, String> apnAutoModeFields() => {'isTest': 'false', 'goformId': 'APN_PROC_EX', 'apn_mode': 'auto'};
+
+/// primary=null → DNS تلقائي من الشبكة
+ApnDnsPlan planApnDns(Map<String, dynamic> apnRaw, String? primary, String? secondary) {
+  final a = apnSnapshot(apnRaw);
+  final manual = a['apn_mode']!.toLowerCase() == 'manual';
+  final idx = _apnIndex(a);
+  final ip = a['pdp_type']!.isEmpty || a['pdp_type']!.toUpperCase() == 'IP';
+  final name = a['m_profile_name']!.isNotEmpty ? a['m_profile_name']! : a['profile_name']!;
+  if (primary == null) {
+    if (!manual) return const ApnDnsPlan([], 'الـ APN تلقائي أصلاً → الـ DNS من الشبكة', 'already');
+    if (idx == null || !ip || a['wan_apn']!.isEmpty) {
+      return const ApnDnsPlan([], 'بروفايل مش واضح', 'unclear');
+    }
+    return ApnDnsPlan([
+      apnSaveFieldsPage(
+          index: idx, profileName: name.isEmpty ? kA2rApnProfile : name, wanApn: a['wan_apn']!, authMode: a['ppp_auth_mode']!,
+          user: a['ppp_username']!, pass: a['ppp_passwd']!, dnsMode: 'auto', dns1: '', dns2: ''),
+      apnSetDefaultFields(idx),
+    ], 'تعديل البروفايل الحالي رقم $idx: dns_mode=auto');
+  }
+  final s = secondary ?? '';
+  if (manual && idx != null && ip && a['wan_apn']!.isNotEmpty) {
+    return ApnDnsPlan([
+      apnSaveFieldsPage(
+          index: idx, profileName: name.isEmpty ? kA2rApnProfile : name, wanApn: a['wan_apn']!, authMode: a['ppp_auth_mode']!,
+          user: a['ppp_username']!, pass: a['ppp_passwd']!, dnsMode: 'manual', dns1: primary, dns2: s),
+      apnSetDefaultFields(idx),
+    ], 'تعديل البروفايل الحالي رقم $idx (نفس الـ APN والاسم واليوزر)، DNS بس اللي اتغير');
+  }
+  if (a['wan_apn']!.isEmpty) return const ApnDnsPlan([], 'مفيش wan_apn', 'noapn');
+  return ApnDnsPlan([apnSaveFieldsBookmarklet(a['wan_apn']!, primary, s), apnSetDefaultFields(1)],
+      'زي سكريبت ZTE Manager v801: بروفايل $kA2rApnProfile رقم 1 بالـ APN الحالي (${a['wan_apn']})');
+}
+
+/// رجوع لحالة محفوظة قبل التغيير
+ApnDnsPlan planApnRestore(Map<String, String> prev) {
+  final manual = (prev['apn_mode'] ?? '').toLowerCase() == 'manual';
+  if (!manual) return ApnDnsPlan([apnAutoModeFields()], 'رجوع الـ APN لتلقائي (زي ما كان)');
+  final idx = int.tryParse(prev['Current_index'] ?? '');
+  final ip = (prev['pdp_type'] ?? '').isEmpty || prev['pdp_type']!.toUpperCase() == 'IP';
+  if (idx == null || !ip || (prev['wan_apn'] ?? '').isEmpty) return const ApnDnsPlan([], 'الحالة القديمة مش كاملة', 'unclear');
+  final name = (prev['m_profile_name'] ?? '').isNotEmpty ? prev['m_profile_name']! : (prev['profile_name'] ?? '');
+  final mode = (prev['dns_mode'] ?? '').toLowerCase() == 'manual' ? 'manual' : 'auto';
+  return ApnDnsPlan([
+    apnSaveFieldsPage(
+        index: idx, profileName: name.isEmpty ? kA2rApnProfile : name, wanApn: prev['wan_apn']!, authMode: prev['ppp_auth_mode'] ?? '',
+        user: prev['ppp_username'] ?? '', pass: prev['ppp_passwd'] ?? '', dnsMode: mode,
+        dns1: mode == 'manual' ? prev['prefer_dns_manual'] ?? '' : '', dns2: mode == 'manual' ? prev['standby_dns_manual'] ?? '' : ''),
+    apnSetDefaultFields(idx),
+  ], 'رجوع البروفايل رقم $idx زي ما كان');
+}
+
+String _apnPrevLabel(Map<String, String> p) {
+  if ((p['apn_mode'] ?? '').toLowerCase() != 'manual') return 'APN تلقائي';
+  if ((p['dns_mode'] ?? '').toLowerCase() != 'manual') return 'تلقائي';
+  final s = p['standby_dns_manual'] ?? '';
+  return '${p['prefer_dns_manual'] ?? ''}${s.isEmpty ? '' : ' / $s'}';
+}
+
 class RouterDnsPage extends StatefulWidget {
   final ZteRouter router;
   const RouterDnsPage({super.key, required this.router});
@@ -16257,7 +16712,10 @@ class RouterDnsPage extends StatefulWidget {
 }
 
 class _RouterDnsPageState extends State<RouterDnsPage> {
+  static const _sec = FlutterSecureStorage(); // الحالة القديمة فيها باسورد الـ APN → مخزن آمن
   Map<String, dynamic> raw = {};
+  Map<String, dynamic> apn = {};
+  Map<String, String>? prev;
   bool loading = true, busy = false;
   String msg = '';
   final pC = TextEditingController(), sC = TextEditingController();
@@ -16265,66 +16723,127 @@ class _RouterDnsPageState extends State<RouterDnsPage> {
   @override
   void initState() {
     super.initState();
+    _loadPrev();
     _read();
+  }
+
+  Future<void> _loadPrev() async {
+    try {
+      final v = await _sec.read(key: 'apn_dns_prev');
+      if (v != null && v.isNotEmpty) prev = Map<String, String>.from(jsonDecode(v) as Map);
+    } catch (_) {}
+    if (mounted) setState(() {});
   }
 
   Future<void> _read() async {
     setState(() => loading = true);
     try {
       raw = await widget.router.get(kDnsReadCmds);
-      // fix19: لو multi_data رجّع فاضي (حصل قبل كده مع station_list على راوتره) نقرا كل حقل لوحده
       if ('${raw['dns_mode'] ?? ''}'.isEmpty) {
         for (final k in kDnsReadCmds) {
           raw[k] = await widget.router.getOne(k);
         }
       }
       AppLog.add('DNS', 'قراية: ${jsonEncode(raw)}');
+      apn = await widget.router.getApn();
     } catch (e) {
       msg = 'مقدرتش أقرا الـ DNS: $e';
     }
     if (mounted) setState(() => loading = false);
   }
 
-  ({String? p, String? s})? get _prev {
-    final m = _jsonMap('dns_prev');
-    if (m.isEmpty) return null;
-    return (p: m['p'] as String?, s: m['s'] as String?);
-  }
-
   Future<void> _apply(String? p, String? s, {bool undo = false}) async {
-    if (p != null && (!isIpv4(p) || (s != null && s.isNotEmpty && !isIpv4(s)))) {
+    if (!undo && p != null && (!isIpv4(p) || (s != null && s.isNotEmpty && !isIpv4(s)))) {
       toast(context, 'اكتب عنوان صحيح زي 8.8.8.8');
       return;
     }
-    final target = p == null ? 'تلقائي من الشبكة' : '$p${(s ?? '').isNotEmpty ? ' / $s' : ''}';
-    if (!await confirm(context, 'تغيّر DNS الراوتر لـ $target؟\n\nده هيأثر على كل الأجهزة. الأمر ده «تجريبي» على راوترك — هقرا القيمة بعد التغيير وأقولك لو اتطبقت، وتقدر ترجع بدوسة.')) return;
-    final cur = parseRouterDns(raw);
+    // نقرا الـ APN من جديد قبل أي تغيير
+    setState(() => busy = true);
+    try {
+      apn = await widget.router.getApn();
+    } catch (e) {
+      if (mounted) setState(() {
+        busy = false;
+        msg = 'مقدرتش أقرا بروفايل الـ APN: $e — مش هغيّر حاجة.';
+      });
+      return;
+    }
+    if (mounted) setState(() => busy = false);
+    final pr = prev;
+    final plan = undo && pr != null ? planApnRestore(pr) : planApnDns(apn, p, p == null ? null : (s ?? ''));
+    AppLog.add('DNS', 'الخطة: ${plan.how}${plan.refuse == null ? '' : ' (مش هبعت: ${plan.refuse})'}');
+    if (plan.refuse == 'already') {
+      setState(() => msg = 'الـ APN على «تلقائي» أصلاً، يعني الـ DNS جاي من الشبكة (اتصالات). مفيش حاجة تتغير.');
+      return;
+    }
+    if (plan.refuse != null || plan.steps.isEmpty) {
+      setState(() => msg =
+          'مش هغيّر حاجة: مش قادر أعرف بروفايل الـ APN الحالي بأمان. غيّرها من صفحة الراوتر (الإعدادات ← APN) وابعتلي السجل.');
+      return;
+    }
+    if (!mounted) return;
+    final target = undo
+        ? 'القديم (${_apnPrevLabel(pr!)})'
+        : p == null
+            ? 'تلقائي من الشبكة'
+            : '$p${(s ?? '').isNotEmpty ? ' / $s' : ''}';
+    if (!await confirm(
+        context,
+        'تغيّر DNS الراوتر لـ $target؟\n\n'
+        'ده بيغيّر بروفايل الـ APN بتاع الخط (نفس طريقة سكريبت ZTE Manager اللي جربته)، والنت ممكن يقطع ثواني أو دقيقة لحد ما الراوتر يعيد الاتصال. '
+        'ممكن الأجهزة متاخدش الـ DNS الجديد غير بعد ريستارت للراوتر.\n\n'
+        'هحفظ الحالة الحالية وتقدر ترجعلها بزرار «ارجع للقديم».')) {
+      return;
+    }
     setState(() => busy = true);
     try {
       if (!undo) {
-        await Store.p.setString('dns_prev', jsonEncode(cur.mode == 'manual' ? {'p': '${raw['prefer_dns_manual'] ?? ''}', 's': '${raw['standby_dns_manual'] ?? ''}'} : {'p': null, 's': null}));
+        final snap = apnSnapshot(apn);
+        await _sec.write(key: 'apn_dns_prev', value: jsonEncode(snap));
+        prev = snap;
       }
-      final res = await widget.router.set('ROUTER_DNS_SETTING', routerDnsFields(p, p == null ? null : (s ?? '')));
-      AppLog.add('DNS', 'رد التغيير: ${jsonEncode(res)}');
-      await Future.delayed(const Duration(seconds: 2));
+      var failed = '';
+      for (final f in plan.steps) {
+        final res = await widget.router.setFreshAd(f, maskLog: true);
+        final r = '${res['result'] ?? ''}';
+        AppLog.add('DNS', 'رد ${f['apn_action'] ?? f['apn_mode']}: $r');
+        if (r != 'success') {
+          failed = r.isEmpty ? '?' : r;
+          break;
+        }
+      }
+      await Future.delayed(const Duration(seconds: 3));
       raw = await widget.router.get(kDnsReadCmds);
+      apn = await widget.router.getApn();
       AppLog.add('DNS', 'قراية بعد التغيير: ${jsonEncode(raw)}');
-      final ok = routerDnsApplied(raw, p, p == null ? null : (s ?? ''));
+      bool ok;
+      if (undo) {
+        final want = pr!;
+        final wantManual = (want['apn_mode'] ?? '').toLowerCase() == 'manual';
+        ok = wantManual
+            ? '${apn['apn_mode']}'.toLowerCase() == 'manual' && '${apn['dns_mode'] ?? ''}'.toLowerCase() == (want['dns_mode'] ?? '').toLowerCase()
+            : '${apn['apn_mode']}'.toLowerCase() == 'auto';
+      } else {
+        ok = routerDnsApplied({...raw, ...apn}, p, p == null ? null : (s ?? ''));
+      }
       msg = ok
-          ? 'اتطبق ✓ — الأجهزة هتاخد الـ DNS الجديد لما تفصل وتوصل الواي فاي (أو بعد شوية)'
-          : 'الراوتر رد بـ «${res['result'] ?? '?'}» بس القراية مش مطابقة — يمكن الفيرموير ده مش بيقبل الأمر. جرّب من صفحة الراوتر (الزرار تحت) وابعتلي السجل.';
+          ? 'اتطبق ✓ (الراوتر شايل القيمة الجديدة). لو الأجهزة لسه بتطلع اتصالات في dnsleaktest، اعمل ريستارت للراوتر.'
+          : failed.isNotEmpty
+              ? 'الراوتر رد «$failed» ووقفت. القراية مش مطابقة — ابعتلي السجل.'
+              : 'الراوتر رد success بس القراية مش مطابقة — ابعتلي السجل.';
     } catch (e) {
-      msg = 'خطأ: $e';
+      msg = 'خطأ: $e — النت لو قطع استنى دقيقة، ولو مرجعش ادخل صفحة الراوتر وشوف الـ APN، وابعتلي السجل.';
     }
     if (mounted) setState(() => busy = false);
   }
 
   @override
   Widget build(BuildContext context) {
-    final d = parseRouterDns(raw);
-    final prev = _prev;
+    final d = parseRouterDns({...raw, ...apn});
+    final pr = prev;
+    final apnMode = '${apn['apn_mode'] ?? ''}'.toLowerCase();
     return Scaffold(
-      appBar: AppBar(title: const Text('DNS الراوتر (تجريبي)')),
+      appBar: AppBar(title: const Text('DNS الراوتر')),
       body: loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(padding: const EdgeInsets.all(12), children: [
@@ -16332,49 +16851,44 @@ class _RouterDnsPageState extends State<RouterDnsPage> {
                 child: ListTile(
                   leading: const Icon(Icons.dns_rounded, color: kGold),
                   title: Text(d.supported ? dnsLabel(d.mode, d.primary, d.secondary) : 'الراوتر مرجّعش إعداد الـ DNS'),
-                  subtitle: const Text('الـ DNS الحالي للراوتر (لكل الأجهزة)', style: TextStyle(fontSize: 12, color: kMuted)),
+                  subtitle: Text(
+                      'الـ DNS الحالي للراوتر (لكل الأجهزة)${apnMode.isEmpty ? '' : ' • APN: ${apnMode == 'manual' ? 'يدوي' : 'تلقائي'}${'${apn['wan_apn'] ?? ''}'.isEmpty ? '' : ' (${apn['wan_apn']})'}'}',
+                      style: const TextStyle(fontSize: 12, color: kMuted)),
                   trailing: IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _read),
                 ),
               ),
               if (msg.isNotEmpty) Padding(padding: const EdgeInsets.all(8), child: Text(msg, style: const TextStyle(color: kGold))),
               if (busy) const LinearProgressIndicator(),
-              if (!d.supported)
-                const Padding(
-                  padding: EdgeInsets.all(8),
-                  child: Text('الراوتر مرجّعش dns_mode، فمش هبعت أوامر تغيير متخمّنة. غيّره من صفحة الراوتر نفسها:', style: TextStyle(color: kMuted)),
-                )
-              else ...[
-                const SectionTitle('اختار', icon: Icons.tune_rounded),
+              const SectionTitle('اختار', icon: Icons.tune_rounded),
+              ListTile(
+                leading: const Icon(Icons.autorenew_rounded),
+                title: const Text('تلقائي من الشبكة (اتصالات)'),
+                onTap: busy ? null : () => _apply(null, null),
+              ),
+              for (final x in kDnsPresets)
                 ListTile(
-                  leading: const Icon(Icons.autorenew_rounded),
-                  title: const Text('تلقائي من الشبكة (اتصالات)'),
-                  onTap: busy ? null : () => _apply(null, null),
+                  leading: Icon(x.primary == d.primary && d.mode == 'manual' ? Icons.radio_button_checked : Icons.radio_button_off, color: kGold),
+                  title: Text(x.name),
+                  subtitle: Text('${x.primary} / ${x.secondary}${x.note.isEmpty ? '' : ' — ${x.note}'}', textDirection: TextDirection.ltr, textAlign: TextAlign.right),
+                  onTap: busy ? null : () => _apply(x.primary, x.secondary),
                 ),
-                for (final x in kDnsPresets)
-                  ListTile(
-                    leading: Icon(x.primary == d.primary && d.mode == 'manual' ? Icons.radio_button_checked : Icons.radio_button_off, color: kGold),
-                    title: Text(x.name),
-                    subtitle: Text('${x.primary} / ${x.secondary}${x.note.isEmpty ? '' : ' — ${x.note}'}', textDirection: TextDirection.ltr, textAlign: TextAlign.right),
-                    onTap: busy ? null : () => _apply(x.primary, x.secondary),
+              const SectionTitle('يدوي', icon: Icons.edit_rounded),
+              Row(children: [
+                Expanded(child: TextField(controller: pC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'الأساسي'))),
+                const SizedBox(width: 8),
+                Expanded(child: TextField(controller: sC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'الاحتياطي'))),
+              ]),
+              const SizedBox(height: 8),
+              FilledButton(onPressed: busy ? null : () => _apply(pC.text.trim(), sC.text.trim()), child: const Text('طبّق')),
+              if (pr != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.undo_rounded),
+                    label: Text('ارجع للقديم (${_apnPrevLabel(pr)})'),
+                    onPressed: busy ? null : () => _apply(null, null, undo: true),
                   ),
-                const SectionTitle('يدوي', icon: Icons.edit_rounded),
-                Row(children: [
-                  Expanded(child: TextField(controller: pC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'الأساسي'))),
-                  const SizedBox(width: 8),
-                  Expanded(child: TextField(controller: sC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'الاحتياطي'))),
-                ]),
-                const SizedBox(height: 8),
-                FilledButton(onPressed: busy ? null : () => _apply(pC.text.trim(), sC.text.trim()), child: const Text('طبّق')),
-                if (prev != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.undo_rounded),
-                      label: Text('ارجع للقديم (${prev.p == null ? 'تلقائي' : '${prev.p} / ${prev.s ?? ''}'})'),
-                      onPressed: busy ? null : () => _apply(prev.p, prev.s, undo: true),
-                    ),
-                  ),
-              ],
+                ),
               const SizedBox(height: 8),
               OutlinedButton.icon(
                 icon: const Icon(Icons.open_in_browser_rounded),
@@ -16383,12 +16897,13 @@ class _RouterDnsPageState extends State<RouterDnsPage> {
               ),
               const Padding(
                 padding: EdgeInsets.only(top: 8),
-                child: Text('ده الـ DNS اللي الراوتر بيوزّعه على كل الأجهزة — حتى اللي متوصلين بالأكسس (TOTOLINK)، لأن الأكسس شغال Repeater والـ DHCP بتاعه مقفول. DNS الأكسس نفسه من صفحة الأكسس ← «DNS الأكسس».',
+                child: Text(
+                    'الـ DNS ده بيتحفظ جوه بروفايل الـ APN بتاع الخط، والراوتر بيوزّعه على كل الأجهزة (حتى اللي على الأكسس). لو حصلت مشكلة في النت: «ارجع للقديم»، أو من صفحة الراوتر خلي الـ APN «تلقائي».',
                     style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
               ),
               const SectionTitle('DNS للموبايل ده بس', icon: Icons.smartphone_rounded),
               const Text(
-                  'لو عايز تغيّر للموبايل ده بس من غير الراوتر: الإعدادات ← الشبكة والإنترنت ← DNS الخاص (Private DNS) ← اكتب مثلًا dns.adguard-dns.com (يمنع إعلانات) أو one.one.one.one',
+                  'لو عايز تغيّر للموبايل ده بس من غير الراوتر: الإعدادات ← الشبكة والإنترنت ← DNS الخاص (Private DNS) ← اكتب مثلًا one.one.one.one أو dns.adguard-dns.com (يمنع إعلانات).',
                   style: TextStyle(color: kMuted, fontSize: 13, height: 1.6)),
               const SizedBox(height: 6),
               OutlinedButton.icon(
