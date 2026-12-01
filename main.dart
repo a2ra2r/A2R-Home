@@ -7546,6 +7546,8 @@ class ZteLoginResult {
 /// لو لقينا أمر الفلتر في جافاسكريبت صفحة الراوتر نفسه (ZteAclLearn.learn) بنستخدم الأسماء اللي هناك.
 class ZteAclFields {
   final String goform, mode, blackMacs, blackNames, whiteMacs, whiteNames;
+  /// v1.1.1: صفحة الراوتر (Tn في /js/service.js) بتبعت الوضع مرتين: ACL_mode و macFilteringMode بنفس القيمة
+  final String modeMirror;
   final String blackValue; // قيمة «قايمة سودا» في ACL_mode
   final bool learned;
   const ZteAclFields({
@@ -7555,11 +7557,12 @@ class ZteAclFields {
     this.blackNames = 'wifi_hostname_black_list',
     this.whiteMacs = 'wifi_mac_white_list',
     this.whiteNames = 'wifi_hostname_white_list',
+    this.modeMirror = 'macFilteringMode',
     this.blackValue = '2',
     this.learned = false,
   });
   String describe() => '$goform{$mode=$blackValue,$blackMacs,$blackNames|$whiteMacs,$whiteNames}${learned ? ' (من صفحة الراوتر)' : ' (افتراضي)'}';
-  Map<String, dynamic> toJson() => {'g': goform, 'm': mode, 'b': blackMacs, 'bn': blackNames, 'w': whiteMacs, 'wn': whiteNames, 'bv': blackValue};
+  Map<String, dynamic> toJson() => {'g': goform, 'm': mode, 'b': blackMacs, 'bn': blackNames, 'w': whiteMacs, 'wn': whiteNames, 'fm': modeMirror, 'bv': blackValue};
   static ZteAclFields fromJson(Map<String, dynamic> j) => ZteAclFields(
         goform: '${j['g'] ?? 'WIFI_MAC_FILTER'}',
         mode: '${j['m'] ?? 'ACL_mode'}',
@@ -7567,6 +7570,7 @@ class ZteAclFields {
         blackNames: '${j['bn'] ?? 'wifi_hostname_black_list'}',
         whiteMacs: '${j['w'] ?? 'wifi_mac_white_list'}',
         whiteNames: '${j['wn'] ?? 'wifi_hostname_white_list'}',
+        modeMirror: '${j['fm'] ?? 'macFilteringMode'}',
         blackValue: '${j['bv'] ?? '2'}',
         learned: true,
       );
@@ -7598,6 +7602,7 @@ ZteAclJs? parseZteAclJs(String js) {
   final bn = pick((k) => k.toLowerCase().contains('host') && k.toLowerCase().contains('black'));
   final wm = pick((k) => k.toLowerCase().contains('mac') && k.toLowerCase().contains('white'));
   final wn = pick((k) => k.toLowerCase().contains('host') && k.toLowerCase().contains('white'));
+  final fm = pick((k) => k != mode && k.toLowerCase().contains('filter') && k.toLowerCase().contains('mode'));
   // قيم الوضع لو مكتوبة جنب كلمة black/white في نفس الملف
   final mv = <String, String>{};
   final em = RegExp.escape(mode);
@@ -7614,6 +7619,7 @@ ZteAclJs? parseZteAclJs(String js) {
     blackNames: bn ?? d.blackNames,
     whiteMacs: wm ?? d.whiteMacs,
     whiteNames: wn ?? d.whiteNames,
+    modeMirror: fm ?? d.modeMirror,
     // بنقبل قيمة من الجافاسكريبت بس لو مش هي نفس قيمة «المسموح بس»
     blackValue: (mv['black'] != null && mv['black'] != mv['white']) ? mv['black']! : d.blackValue,
     learned: true,
@@ -7737,16 +7743,36 @@ class ZteBlockResult {
   return (refuse: null, needsEnable: false);
 }
 
-/// الطلب اللي هيتبعت (pure — عليه اختبارات). الوضع + القايمتين مع بعض في أمر واحد، MAC كابيتال ومفصولة بـ ;
-Map<String, String> zteBlackRequest(ZteAclFields f, List<String> macs, List<String> names) {
-  final n = [...names];
-  while (n.length < macs.length) {
-    n.add('A2R');
+/// v1.1.1: اسم الجهاز في قايمة الراوتر — إنجليزي بس (حروف/أرقام/- _ .)، من غير مسافات ولا أقواس ولا عربي.
+/// لو مفيش حروف إنجليزي خالص: Dev + آخر 4 خانات من الـ MAC (مثلاً Dev6FED). (pure — عليه اختبارات)
+String zteAsciiName(String name, String mac) {
+  var a = name.replaceAll(RegExp(r'[^A-Za-z0-9_.\-]+'), '_').replaceAll(RegExp(r'_+'), '_');
+  a = a.replaceAll(RegExp(r'^[_.\-]+|[_.\-]+$'), '');
+  if (a.isEmpty || a == '--') {
+    final hex = normMac(mac).replaceAll(':', '');
+    a = 'Dev${hex.length >= 4 ? hex.substring(hex.length - 4) : 'A2R'}';
   }
+  return a.length > 32 ? a.substring(0, 32) : a;
+}
+
+/// الطلب اللي هيتبعت (pure — عليه اختبارات). v1.1.1: نفس اللي صفحة الراوتر بتبعته بالظبط (Tn في /js/service.js):
+/// ACL_mode, macFilteringMode (نفس القيمة), wifi_hostname_black_list, wifi_mac_black_list,
+/// wifi_hostname_white_list (= أسماء السودا), wifi_mac_white_list (= MACs السودا) — بنفس الترتيب.
+/// MAC كابيتال ومفصولة بـ ; والأسماء إنجليزي بس.
+Map<String, String> zteBlackRequest(ZteAclFields f, List<String> macs, List<String> names) {
+  final ms = macs.map(normMac).toList();
+  final n = <String>[
+    for (var i = 0; i < ms.length; i++) zteAsciiName(i < names.length ? names[i] : '', ms[i]),
+  ];
+  final macStr = ms.join(';');
+  final nameStr = n.join(';');
   return {
     f.mode: f.blackValue,
-    f.blackMacs: macs.map(normMac).join(';'),
-    f.blackNames: n.take(macs.length).map((e) => e.replaceAll(';', ' ')).join(';'),
+    if (f.modeMirror.isNotEmpty && f.modeMirror != f.mode) f.modeMirror: f.blackValue,
+    f.blackNames: nameStr,
+    f.blackMacs: macStr,
+    f.whiteNames: nameStr,
+    f.whiteMacs: macStr,
   };
 }
 
@@ -7838,8 +7864,11 @@ class ZteRouter {
   }
 
   /// POST goform_set_cmd_process (بيضيف AD لو الراوتر بيستخدمه)
-  Future<Map<String, dynamic>> set(String goformId, Map<String, String> fields, {bool withAd = true}) async {
-    final body = <String, String>{'isTest': 'false', 'goformId': goformId, ...fields};
+  Future<Map<String, dynamic>> set(String goformId, Map<String, String> fields, {bool withAd = true, bool goformFirst = false}) async {
+    // v1.1.1: goformFirst = نفس ترتيب صفحة الراوتر (goformId قبل isTest) — للفلتر بس
+    final body = goformFirst
+        ? <String, String>{'goformId': goformId, 'isTest': 'false', ...fields}
+        : <String, String>{'isTest': 'false', 'goformId': goformId, ...fields};
     if (withAd && innerVersion.isNotEmpty && scheme != null && !body.containsKey('AD')) {
       final rd = await getOne('RD');
       if (rd.isNotEmpty) body['AD'] = zteAd(scheme!, innerVersion, crVersion, rd);
@@ -7944,7 +7973,8 @@ class ZteRouter {
     final keys = [f.mode, f.blackMacs, f.blackNames];
     Map<String, dynamic> j = {};
     try {
-      j = await get(keys);
+      // v1.1.1: نفس قراية صفحة الراوتر (Pn): + RadioOff و user_ip_addr — للتشخيص في السجل بس
+      j = await get([...keys, 'RadioOff', 'user_ip_addr']);
     } catch (e) {
       AppLog.add('ACL', 'multi read ✗ $e');
     }
@@ -7966,7 +7996,7 @@ class ZteRouter {
       whiteNames: white[f.whiteNames] ?? '',
       blackValue: f.blackValue,
     );
-    AppLog.add('ACL', 'mode="${acl.modeRaw}" (${acl.kindAr}) black=${acl.black.length} white=${acl.white.length} fields=${f.describe()}');
+    AppLog.add('ACL', 'mode="${acl.modeRaw}" (${acl.kindAr}) black=${acl.black.length} white=${acl.white.length} RadioOff=${j['RadioOff'] ?? '-'} user_ip=${j['user_ip_addr'] ?? '-'} fields=${f.describe()}');
     return acl;
   }
 
@@ -7978,7 +8008,7 @@ class ZteRouter {
 
   Future<Map<String, dynamic>> _sendBlack(List<String> macs, List<String> names) async {
     final f = ZteAclLearn.fields;
-    return set(f.goform, zteBlackRequest(f, macs, names));
+    return set(f.goform, zteBlackRequest(f, macs, names), goformFirst: true);
   }
 
   /// حظر/فك أكتر من جهاز في أمر واحد (المواعيد). مش بيشغّل الفلتر لو الوضع «مسموح بس» أو مش معروف.
@@ -8055,7 +8085,9 @@ class ZteRouter {
           return ZteBlockResult(true, 'اتحظر ✓ — الجهاز في القايمة السودا وفصل من الراوتر (اتأكدت)');
         }
       }
-      return ZteBlockResult(true, 'الجهاز اتضاف للقايمة السودا والفلتر شغال، بس لسه ظاهر متوصل بعد 15 ثانية — بعض الراوترات مش بتفصل اللي متوصل غير لما يعيد الاتصال. لو لسه شغال، اقفل/افتح الواي فاي عنده أو ابعتلي السجل.');
+      final still = (await stations()).where((s) => normMac(s.mac) == m).map((s) => s.ip).join(',');
+      AppLog.add('ACL', 'لسه ظاهر بعد الحظر بـ 15 ثانية: $m ip=$still — الأمر اتبعت زي صفحة الراوتر بالظبط (Tn). لو لسه عنده نت بعد ما يقفل/يفتح الواي فاي: جرّب الحظر من صفحة الراوتر نفسها وقارن.');
+      return ZteBlockResult(true, 'الجهاز اتضاف للقايمة السودا والفلتر شغال، بس لسه ظاهر متوصل بعد 15 ثانية — بعض الراوترات مش بتفصل اللي متوصل غير لما يعيد الاتصال. اقفل/افتح الواي فاي عنده؛ لو لسه عنده نت جرّب تحظره من صفحة الراوتر نفسها (192.168.7.1) وابعتلي السجل.');
     }
     return listed
         ? ZteBlockResult(false, 'الراوتر رد «$res» بس الجهاز لسه في القايمة السودا — ابعتلي السجل')
