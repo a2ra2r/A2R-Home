@@ -840,6 +840,19 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         } catch (_) {}
         unawaited(DeviceWatch.update(watchPresentKeys(list)));
         unawaited(NewDevAlert.check(list));
+        if (ConnAlert.enabled) {
+          final apFresh = DateTime.now().millisecondsSinceEpoch - TotoStore.lastRead < 6 * 60000;
+          unawaited(ConnAlert.check(list, apFresh ? {for (final m in TotoStore.macs) ...DevAlias.expand([m]).map(normMac)} : null));
+        }
+        if (LinkAutoBlock.anyCandidate && router != null) {
+          for (final d in LinkUsage.allDevs()) {
+            if (d.kind == 'link') unawaited(LinkAutoBlock.check(d, router!, list));
+          }
+        }
+        if (NoLinkAlert.active) {
+          final apFresh = DateTime.now().millisecondsSinceEpoch - TotoStore.lastRead < 6 * 60000;
+          unawaited(NoLinkAlert.check(list, apKeys: apFresh ? TotoStore.macs.map(normMac).toSet() : null, gw: router?.host ?? ''));
+        }
         for (final s in list) {
           if (s.ip.isEmpty || s.ip == '0.0.0.0') continue; // v7: من غير عنوان = مش متصل فعلًا (كان بيعمل جهاز تاني بالـ MAC)
           final h = hosts.putIfAbsent(s.ip, () => LanHost(s.ip, source: 'router'));
@@ -1489,6 +1502,16 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     final allowed = !blocked && h.mac.isNotEmpty && !_sharedMac(h) && (acl?.activeAllowed.contains(normMac(h.mac)) ?? false);
     final ni = _nameInfo(h);
     final sharedMac = _sharedMac(h);
+    final lip = linkIpsNow();
+    final ltag = linkTagOf(
+      ip: h.ip,
+      mac: h.mac,
+      linkMacs: linkKnownMacs(),
+      linkIps: lip.link,
+      pcIps: lip.pc,
+      isStb: type == 'ريسيفر',
+      skip: route == 'gw' || route == 'apSelf' || route == 'me' || (sharedMac && route != 'apSelf') || h.mac.isEmpty,
+    );
     // \u2066…\u2069 = اتجاه شمال→يمين للعنوان والـ MAC (من غيره بيتقلب في العربي)
     final line1 = [
       '\u2066${h.ip}\u2069',
@@ -1523,6 +1546,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
           if (h.isNew) const Padding(padding: EdgeInsets.only(right: 6), child: Text('جديد', style: TextStyle(color: Colors.greenAccent, fontSize: 12))),
           if (blocked) const Padding(padding: EdgeInsets.only(right: 6), child: Text('محظور', style: TextStyle(color: Colors.redAccent, fontSize: 12))),
           if (allowed) const Padding(padding: EdgeInsets.only(right: 6), child: Text('مسموح', style: TextStyle(color: Colors.greenAccent, fontSize: 12))),
+          if (ltag != 'skip') Padding(padding: const EdgeInsets.only(right: 6), child: linkBadge(ltag)),
         ]),
         subtitle: Text('$line1\n$line2$line3', style: const TextStyle(fontSize: 12)),
         isThreeLine: true,
@@ -19751,6 +19775,302 @@ List<RouterStation> newDevFresh(List<RouterStation> list,
   return fresh;
 }
 
+/// اسم للعرض في إشعارات التوصيل/الفصل: اسمك → سجل الأجهزة → كاش الأسماء → الأكسس → الشركة
+String connAlertName(String mac) => blockedPickName([
+      Store.deviceNames[mac],
+      DeviceHistory.all[mac]?.name,
+      NameCache.of(mac)?.name,
+      TotoStore.clientNames[mac],
+      Oui.vendorOf(mac),
+    ], mac);
+
+/// إشعار دخول/خروج أي جهاز (الراوتر + الأكسس مع بعض، مفتاح واحد).
+/// الخروج بيتأكد بعد قرايتين ورا بعض، وبين إشعارين لنفس الجهاز ربع ساعة على الأقل — علشان ميبقاش فيه دوشة.
+class ConnAlert {
+  static bool get enabled => Store.p.getBool('connalert_on') ?? false;
+
+  static Future<void> setEnabled(bool v) async {
+    await Store.p.setBool('connalert_on', v);
+    if (!v) {
+      await Store.p.remove('connalert_st');
+      await Store.p.remove('connalert_init');
+    }
+    await NetWatch.rearm();
+  }
+
+  /// حالة كل جهاز: canon MAC → {on, miss, t: آخر إشعار، src: zte|toto، n: الاسم}
+  static Map<String, dynamic> get _st => _jsonMap('connalert_st');
+
+  /// list = قايمة الراوتر دلوقتي، apKeys = MACs اللي الأكسس شايفها دلوقتي (null = الأكسس مش متاح المرة دي → منحسبش غياب أجهزته)
+  static Future<void> check(List<RouterStation> list, Set<String>? apKeys) async {
+    if (!enabled) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final seen = <String, String>{}; // canon → src
+    for (final s in list) {
+      if (s.ip.isEmpty || s.ip == '0.0.0.0' || s.mac.isEmpty) continue;
+      for (final m in DevAlias.expand([s.mac])) {
+        final c = DevAlias.canon(m);
+        if (c.length == 17) seen[c] = 'zte';
+      }
+    }
+    if (apKeys != null) {
+      for (final m in apKeys) {
+        final c = DevAlias.canon(m);
+        if (c.length == 17) seen.putIfAbsent(c, () => 'toto');
+      }
+    }
+    final st = _st;
+    // أول مرة بعد التشغيل: نحفظ الموجود من غير أي إشعار
+    if (!Store.p.containsKey('connalert_init')) {
+      for (final e in seen.entries) {
+        st[e.key] = {'on': true, 'miss': 0, 't': 0, 'src': e.value, 'n': connAlertName(e.key)};
+      }
+      await Store.p.setBool('connalert_init', true);
+      await Store.p.setString('connalert_st', jsonEncode(st));
+      AppLog.add('CONN', 'اتشغّل — اتحفظ ${seen.length} جهاز موجود من غير إشعار');
+      return;
+    }
+    final joins = <String>[], leaves = <String>[];
+    for (final e in seen.entries) {
+      final c = e.key;
+      final cur = Map<String, dynamic>.from(st[c] as Map? ?? const {});
+      if (cur['on'] == true) {
+        cur['miss'] = 0;
+        cur['src'] = e.value;
+        st[c] = cur;
+        continue;
+      }
+      final n = connAlertName(c);
+      final lastT = cur['t'] as int? ?? 0;
+      final cool = lastT > 0 && now - lastT < 15 * 60000;
+      st[c] = {'on': true, 'miss': 0, 't': cool ? lastT : now, 'src': e.value, 'n': n};
+      if (!cool) joins.add('$n${e.value == 'toto' ? ' (عن طريق الأكسس)' : ''}');
+    }
+    for (final c in st.keys.toList()) {
+      final cur0 = st[c];
+      if (cur0 is! Map) continue;
+      final cur = Map<String, dynamic>.from(cur0);
+      if (cur['on'] != true) {
+        if (now - (cur['t'] as int? ?? 0) > 24 * 3600000) st.remove(c); // تنضيف
+        continue;
+      }
+      if (seen.containsKey(c)) continue;
+      // كان موجود ومش ظاهر: لو كان على الأكسس والأكسس مش متاح المرة دي → منعدّش غياب
+      if (apKeys == null && cur['src'] == 'toto') continue;
+      final miss = (cur['miss'] as int? ?? 0) + 1;
+      if (miss < 2) {
+        cur['miss'] = miss;
+        st[c] = cur; // نستنى قراية تانية قبل «خرج»
+        continue;
+      }
+      final lastT = cur['t'] as int? ?? 0;
+      final cool = lastT > 0 && now - lastT < 15 * 60000;
+      st[c] = {'on': false, 'miss': 0, 't': cool ? lastT : now, 'src': cur['src'], 'n': cur['n']};
+      if (!cool) leaves.add('${cur['n'] ?? connAlertName(c)}${cur['src'] == 'toto' ? ' (عن طريق الأكسس)' : ''}');
+    }
+    await Store.p.setString('connalert_st', jsonEncode(st));
+    if (joins.isNotEmpty) {
+      await Native.notify(joins.length == 1 ? 'دخل الشبكة: ${joins.first}' : 'دخلوا الشبكة (${joins.length})', joins.length == 1 ? hhmm(now) : joins.join('، '));
+      AppLog.add('CONN', 'دخل: ${joins.join('، ')}');
+    }
+    if (leaves.isNotEmpty) {
+      await Native.notify(leaves.length == 1 ? 'خرج من الشبكة: ${leaves.first}' : 'خرجوا من الشبكة (${leaves.length})', leaves.length == 1 ? hhmm(now) : leaves.join('، '));
+      AppLog.add('CONN', 'خرج: ${leaves.join('، ')}');
+    }
+  }
+}
+
+/// شارة صغيرة جنب اسم الجهاز: Link ✓ / A2R PC / رسيفر / من غير Link
+Widget linkBadge(String tag) {
+  final (t, c) = switch (tag) {
+    'link' => ('Link ✓', Colors.greenAccent),
+    'pc' => ('A2R PC', Colors.lightBlueAccent),
+    'stb' => ('رسيفر', kMuted),
+    _ => ('من غير Link', Colors.orangeAccent),
+  };
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+    decoration: BoxDecoration(border: Border.all(color: c.withValues(alpha: 0.7)), borderRadius: BorderRadius.circular(6)),
+    child: Text(t, style: TextStyle(color: c, fontSize: 10.5)),
+  );
+}
+
+/// MACs أجهزة A2R Link اللي اتعرفت (اتحفظت وقت ما Link كان بيرد، أو من القطع)
+Set<String> linkKnownMacs() {
+  final out = <String>{};
+  for (final d in LinkStore.devs) {
+    if (d.kind != 'link') continue;
+    for (final m in [Store.p.getString('link_ab_mac_${d.id}') ?? '', LinkCut.savedMac(d.id), ...LinkCut.savedMacs(d.id)]) {
+      final n = normMac(m);
+      if (n.length == 17) out.add(n);
+    }
+  }
+  return out;
+}
+
+/// الجهاز ده إيه بالنسبة لـ A2R Link؟ (pure — عليه اختبارات)
+/// link = عليه Link • pc = عليه A2R PC • stb = رسيفر • skip = الراوتر/الأكسس/الموبايل ده/MAC الأكسس المشترك • none = من غير Link
+String linkTagOf({
+  required String ip,
+  required String mac,
+  Set<String> linkMacs = const {},
+  Set<String> linkIps = const {}, // عناوين Link اللي رد عليها من قريب
+  Set<String> pcIps = const {},
+  bool isStb = false,
+  bool skip = false,
+}) {
+  if (skip) return 'skip';
+  final m = normMac(mac);
+  if (m.length == 17 && linkMacs.contains(m)) return 'link';
+  if (ip.isNotEmpty && linkIps.contains(ip)) return 'link';
+  if (ip.isNotEmpty && pcIps.contains(ip)) return 'pc';
+  if (isStb) return 'stb';
+  return 'none';
+}
+
+/// عناوين Link اللي رد عليها في آخر نص ساعة + عناوين A2R PC
+({Set<String> link, Set<String> pc}) linkIpsNow() {
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final link = <String>{}, pc = <String>{};
+  for (final d in LinkUsage.allDevs()) {
+    if (d.kind == 'pc') {
+      if (d.host.trim().isNotEmpty) pc.add(d.host.trim());
+    } else if (now - LinkStore.seen(d.id) < LinkAutoBlock.silentMs && d.host.trim().isNotEmpty) {
+      link.add(d.host.trim());
+    }
+  }
+  return (link: link, pc: pc);
+}
+
+/// تنبيه بس (من غير أي حظر): لما A2R Link يسكت على جهاز أكتر من نص ساعة وهو لسه متوصل بالواي فاي —
+/// الحظر بإيدك من صفحة الشبكة. (الاسم القديم للكلاس فاضل علشان باقي الكود.)
+class LinkAutoBlock {
+  static const silentMs = 30 * 60000;
+  static bool get enabled => Store.p.getBool('link_silent_alert_on') ?? true;
+  static Future<void> setEnabled(bool v) async {
+    await Store.p.setBool('link_silent_alert_on', v);
+    await NetWatch.rearm();
+  }
+
+  /// مفيش حظر تلقائي خالص — السجلات دي بتفضل فاضية (باقي الكود بيقراها بس)
+  static Map<String, dynamic> get recs => const {};
+
+  static bool get anyCandidate => enabled && LinkUsage.allDevs().any((d) => d.kind == 'link');
+
+  static Map<String, dynamic>? recOfMac(String mac) => null;
+
+  static Future<void> clearByMac(String mac) async {}
+
+  static Future<void> check(LinkDev d, ZteRouter r, List<RouterStation> zte, [TotoHeadless? toto]) async {
+    if (!enabled || d.kind != 'link') return;
+    final id = d.id;
+    final seenMs = LinkStore.seen(id);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (seenMs <= 0) return; // عمره ما اتربط
+    if (now - seenMs < silentMs) {
+      // Link لسه بيرد على العنوان ده → نحفظ الـ MAC اللي الراوتر شايفه على نفس العنوان (مش MAC الأكسس المشترك)
+      final hit = zte.where((s) => s.ip.trim() == d.host.trim() && s.mac.isNotEmpty).firstOrNull;
+      final hm = hit == null ? '' : normMac(hit.mac);
+      if (hm.length == 17 && !TotoStore.knownApMacs.contains(hm) && !DevAlias.me.contains(hm) && Store.p.getString('link_ab_mac_$id') != hm) {
+        await Store.p.setString('link_ab_mac_$id', hm);
+        AppLog.add('LINKWATCH', '${d.name}: اتحفظ الـ MAC بتاعه $hm');
+      }
+      return;
+    }
+    if (Store.p.getInt('link_silent_warned_$id') == seenMs) return; // نبّهنا خلاص على السكتة دي
+    final lastTry = Store.p.getInt('link_silent_try_$id') ?? 0;
+    if (now - lastTry < 10 * 60000) return;
+    await Store.p.setInt('link_silent_try_$id', now);
+    // الـ MAC: المحفوظ وقت ما Link كان بيرد — مش بالعنوان دلوقتي (العنوان ممكن يكون اتدّى لجهاز تاني)
+    var mac = normMac(Store.p.getString('link_ab_mac_$id') ?? '');
+    if (mac.length != 17) mac = normMac(LinkCut.savedMac(id));
+    if (mac.length != 17) mac = normMac(LinkCut.savedMacs(id).firstOrNull ?? '');
+    if (mac.length != 17) return; // منعرفش الجهاز بالظبط → مفيش تنبيه
+    if (DevAlias.me.contains(mac) || TotoStore.knownApMacs.contains(mac)) return;
+    final onZte = zte.any((s) => s.mac.isNotEmpty && normMac(s.mac) == mac);
+    final onToto = toto?.clients.any((c) => normMac(c.mac) == mac) ??
+        (now - TotoStore.lastRead < 6 * 60000 && TotoStore.macs.any((m) => normMac(m) == mac));
+    if (!onZte && !onToto) return; // مش على الواي فاي → خارج البيت، عادي
+    // يمكن Link شغال وده تأخير: نسحب منه، وبعدين على العنوان اللي الراوتر شايفه للـ MAC ده، وبعدين ندوّر عليه
+    try {
+      await LinkUsage.pull(d).timeout(const Duration(seconds: 8));
+      return;
+    } catch (_) {}
+    final newIp = zte.where((s) => s.mac.isNotEmpty && normMac(s.mac) == mac).map((s) => s.ip.trim()).where((x) => x.isNotEmpty && x != '0.0.0.0').firstOrNull ?? '';
+    final tries = <String>{if (newIp.isNotEmpty && newIp != d.host.trim()) newIp};
+    try {
+      for (final f in await LinkClient.discover().timeout(const Duration(seconds: 8))) {
+        if (f.id == id && f.host != d.host.trim()) tries.add(f.host);
+      }
+    } catch (_) {}
+    for (final h in tries) {
+      final d2 = LinkDev(id: d.id, host: h, name: d.name, token: d.token, kind: d.kind, port: d.port);
+      try {
+        await LinkUsage.pull(d2).timeout(const Duration(seconds: 8));
+        await LinkStore.upsert(d2);
+        AppLog.add('LINKWATCH', '${d.name}: عنوانه اتغيّر لـ $h وبيرد — اتحدّث');
+        return;
+      } catch (_) {}
+    }
+    await Store.p.setInt('link_silent_warned_$id', seenMs);
+    AppLog.add('LINKWATCH', '${d.name} ($mac): Link ساكت ${linkDur(now - seenMs)} وهو على الواي فاي — تنبيه بس');
+    await Native.notify('A2R Link مش شغال على: ${d.name}',
+        'ساكت من ${hhmm(seenMs)} والجهاز لسه على الواي فاي${onZte ? '' : ' (عن طريق الأكسس)'}. لو عايز تحظره: الشبكة ← الجهاز ← حظر.');
+  }
+}
+
+/// تنبيه لما جهاز من غير A2R Link يدخل الشبكة (مرة لكل جهاز كل 12 ساعة). الرسيفر والكمبيوتر اللي عليه A2R PC
+/// والراوتر والأكسس والموبايل ده مستثنيين. الحظر بإيدك.
+class NoLinkAlert {
+  static bool get enabled => Store.p.getBool('nolink_alert_on') ?? true;
+  static Future<void> setEnabled(bool v) async {
+    await Store.p.setBool('nolink_alert_on', v);
+    if (!v) await Store.p.remove('nolink_seen');
+    await NetWatch.rearm();
+  }
+
+  /// مش هنبّه غير لو فيه جهاز Link واحد على الأقل متربط (يعني انت بتستخدم Link)
+  static bool get active => enabled && LinkStore.devs.any((d) => d.kind == 'link');
+
+  static Future<void> check(List<RouterStation> list, {Set<String>? apKeys, String gw = ''}) async {
+    if (!active) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final seen = _jsonMap('nolink_seen');
+    final first = !Store.p.containsKey('nolink_seen');
+    final lm = linkKnownMacs();
+    final ips = linkIpsNow();
+    final shared = TotoStore.knownApMacs;
+    final me = DevAlias.me;
+    final hits = <String>[];
+    void consider(String ip, String mac0, bool viaAp) {
+      final mac = normMac(mac0);
+      if (mac.length != 17) return;
+      final skip = shared.contains(mac) || me.contains(mac) || (ip.isNotEmpty && (ip == gw || ip == TotoStore.ip));
+      final stb = ip.isNotEmpty && receiverLabelFor(ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp) != null;
+      final tag = linkTagOf(ip: ip, mac: mac, linkMacs: lm, linkIps: ips.link, pcIps: ips.pc, isStb: stb, skip: skip);
+      if (tag != 'none') return;
+      final last = (seen[mac] as num?)?.toInt() ?? 0;
+      if (now - last < 12 * 3600000) return;
+      seen[mac] = now;
+      if (!first) hits.add('${connAlertName(mac)}${viaAp ? ' (عن طريق الأكسس)' : ''}');
+    }
+
+    for (final s in list) {
+      if (s.ip.isEmpty || s.ip == '0.0.0.0') continue;
+      consider(s.ip.trim(), s.mac, false);
+    }
+    for (final m in apKeys ?? const <String>{}) {
+      consider('', m, true);
+    }
+    seen.removeWhere((k, v) => now - ((v as num?)?.toInt() ?? 0) > 3 * 24 * 3600000);
+    await Store.p.setString('nolink_seen', jsonEncode(seen));
+    if (hits.isEmpty) return;
+    AppLog.add('NOLINK', 'من غير Link: ${hits.join('، ')}');
+    await Native.notify(hits.length == 1 ? 'جهاز من غير A2R Link: ${hits.first}' : 'أجهزة من غير A2R Link (${hits.length})',
+        '${hits.length == 1 ? '' : '${hits.join('، ')}\n'}لو عايز تحظره: الشبكة ← الجهاز ← حظر.');
+  }
+}
+
 class NetWatch {
   static bool get enabled => Store.p.getBool('netwatch_on') ?? false;
   static Future<void> setEnabled(bool v) async {
@@ -19760,13 +20080,16 @@ class NetWatch {
 
   static Future<String> rearm() async {
     final tl = TimeLimit.counting;
-    if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled && !tl && !NextDns.on) {
+    final conn = ConnAlert.enabled;
+    final ab = LinkAutoBlock.anyCandidate || NoLinkAlert.active;
+    if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled && !tl && !NextDns.on && !conn && !ab) {
       await Native4.cancelAlarm(1003);
       return 'off';
     }
-    // حد الوقت: كل 5 دقايق علشان العدّ يبقى قريب (أندرويد ممكن يأخرها شوية)
-    await Native4.setAlarm(1003, DateTime.now().add(Duration(minutes: tl ? 5 : 15)), {'type': 'watch'}, exact: false);
-    return tl ? 'كل 5 دقايق' : 'كل ربع ساعة';
+    // حد الوقت/إشعارات التوصيل/الحظر التلقائي: كل 5 دقايق علشان تبقى قريبة (أندرويد ممكن يأخرها شوية)
+    final fast = tl || conn || ab;
+    await Native4.setAlarm(1003, DateTime.now().add(Duration(minutes: fast ? 5 : 15)), {'type': 'watch'}, exact: false);
+    return fast ? 'كل 5 دقايق' : 'كل ربع ساعة';
   }
 
   static Future<String> backgroundCheck() async {
@@ -19780,10 +20103,30 @@ class NetWatch {
         final l = await NextDns.keepLinked(routerOk: true, routerIp: r.host, why: 'خلفية');
         if (l != 'wait') AppLog.add('NDNS', 'خلفية: $l');
       }
-      if (DeviceWatch.all.isNotEmpty || NewDevAlert.enabled) {
+      if (DeviceWatch.all.isNotEmpty || NewDevAlert.enabled || ConnAlert.enabled || LinkAutoBlock.anyCandidate || NoLinkAlert.active) {
         final list = await r.stations();
         await DeviceWatch.update(watchPresentKeys(list));
         await NewDevAlert.check(list);
+        TotoHeadless? toto;
+        Set<String>? apKeys;
+        if ((ConnAlert.enabled || NoLinkAlert.active) && TotoStore.ip.isNotEmpty) {
+          final o = await TotoHeadless.open().catchError((e) => (t: null, err: '$e'));
+          toto = o.t;
+          if (o.err != null) AppLog.add('CONN', 'الأكسس: ${o.err}');
+          final ot = toto;
+          if (ot != null) apKeys = {for (final c in ot.clients) ...DevAlias.expand([c.mac]).map(normMac)};
+        }
+        try {
+          if (ConnAlert.enabled) await ConnAlert.check(list, apKeys);
+          if (LinkAutoBlock.anyCandidate) {
+            for (final d in LinkUsage.allDevs()) {
+              if (d.kind == 'link') await LinkAutoBlock.check(d, r, list, toto);
+            }
+          }
+          if (NoLinkAlert.active) await NoLinkAlert.check(list, apKeys: apKeys, gw: r.host);
+        } finally {
+          toto?.close();
+        }
       }
       if (TimeLimit.rules.any((e) => e.enabled)) {
         final m = await Schedule.syncRouter(router: r, background: true);
@@ -19850,6 +20193,42 @@ class _DeviceWatchPageState extends State<DeviceWatchPage> {
           subtitle: const Text('أي جهاز عمره ما ظهر في الراوتر قبل كده. أول مرة بيحفظ الأجهزة الحالية من غير إشعار. محتاج دخول الراوتر.', style: TextStyle(fontSize: 12, color: kMuted)),
           onChanged: (v) async {
             await NewDevAlert.setEnabled(v);
+            if (v) await Native.askNotifyPermission();
+            if (mounted) setState(() {});
+          },
+        ),
+        SwitchListTile(
+          value: ConnAlert.enabled,
+          title: const Text('نبّهني لما أي جهاز يوصّل أو يفصل'),
+          subtitle: const Text(
+              'إشعار مجمّع لما جهاز يدخل الشبكة أو يخرج منها (الراوتر + الأكسس مع بعض، واللي جاي من الأكسس بيتعلّم «عن طريق الأكسس»). الخروج بيتأكد بعد قرايتين ورا بعض، وبين إشعارين لنفس الجهاز ربع ساعة على الأقل.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) async {
+            await ConnAlert.setEnabled(v);
+            if (v) await Native.askNotifyPermission();
+            if (mounted) setState(() {});
+          },
+        ),
+        SwitchListTile(
+          value: LinkAutoBlock.enabled,
+          title: const Text('نبّهني لو A2R Link سكت على جهاز'),
+          subtitle: const Text(
+              'لو جهاز عليه A2R Link مبعتش 30 دقيقة وهو لسه متوصل بالواي فاي: يجيلك إشعار بس — مفيش حظر تلقائي. الجهاز بيتعرف بالـ MAC بتاعه، ولو عنوانه اتغيّر بيدوّر عليه الأول قبل ما ينبّه. الحظر بإيدك من صفحة الشبكة.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) async {
+            await LinkAutoBlock.setEnabled(v);
+            if (v) await Native.askNotifyPermission();
+            if (mounted) setState(() {});
+          },
+        ),
+        SwitchListTile(
+          value: NoLinkAlert.enabled,
+          title: const Text('نبّهني لما جهاز من غير A2R Link يدخل الشبكة'),
+          subtitle: const Text(
+              'إشعار مرة لكل جهاز كل 12 ساعة. الرسيفر والكمبيوتر اللي عليه A2R PC والراوتر والأكسس والموبايل ده مش بيتنبّه عليهم. الحظر بإيدك.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) async {
+            await NoLinkAlert.setEnabled(v);
             if (v) await Native.askNotifyPermission();
             if (mounted) setState(() {});
           },
@@ -21415,7 +21794,8 @@ List<TotoClient> clientsFromRows(List<HtmlRow> rows, String page) {
       final v = r.cells[i];
       if (c.ip.isEmpty && kIpRe.hasMatch(v)) {
         c.ip = kIpRe.firstMatch(v)![0]!;
-      } else if (v.isNotEmpty && v.length <= 40) {
+      } else if (v.isNotEmpty && v.length <= 40 && !RegExp(r'^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2})+$').hasMatch(v)) {
+        // أجزاء MAC لوحدها (00:36 أو 00:36:76...) مش اسم ولا معلومة تتعرض
         rest.add(v);
       }
     }
@@ -21437,6 +21817,56 @@ List<MapEntry<String, String>> statusPairs(String html) {
     }
   }
   return out;
+}
+
+/// قيمة «نضيفة» تتعرض في بطاقة حالة الجهاز: من غير بقايا جافاسكريبت/قوالب
+bool totoCleanVal(String s) =>
+    s.trim().isNotEmpty && s.length <= 60 && !RegExp(r"['+\\{}<>]|dw\(|\bvar\b|\bfunction\b|==|getIndex|getInfo|<%").hasMatch(s);
+
+/// أول نتيجة نضيفة من شوية regex على صفحات الجهاز
+String totoFirstMatch(Iterable<String> htmls, List<RegExp> pats) {
+  for (final h in htmls) {
+    for (final p in pats) {
+      final v = p.firstMatch(h)?[1]?.trim() ?? '';
+      if (totoCleanVal(v) && RegExp(r'[A-Za-z0-9]').hasMatch(v)) return v;
+    }
+  }
+  return '';
+}
+
+/// قيمة حقل من فورم صفحة اتقريت (نص/قيمة الاختيار المحدد لو select)
+String totoFormVal(Map<String, String> pages, String page, RegExp name) {
+  final h = pages[page] ?? '';
+  if (h.isEmpty) return '';
+  for (final f in parseForms(h, page)) {
+    final x = f.field((x) => name.hasMatch(x.name) && x.type != 'hidden');
+    if (x == null) continue;
+    if (x.type == 'select') {
+      final o = selectedOptionWithJs(x, h);
+      final t = (o?.text ?? '').trim();
+      if (totoCleanVal(t)) return t;
+      final v = (o?.value ?? '').trim();
+      if (totoCleanVal(v)) return v;
+      continue;
+    }
+    final v = x.value.trim();
+    if (totoCleanVal(v)) return v;
+  }
+  return '';
+}
+
+/// أول قيمة للحقل ده في أي صفحة اتقريت (preferPage الأول لو موجودة)
+String totoFormValAny(Map<String, String> pages, RegExp name, {String? preferPage}) {
+  if (preferPage != null) {
+    final v = totoFormVal(pages, preferPage, name);
+    if (v.isNotEmpty) return v;
+  }
+  for (final p in pages.keys) {
+    if (p == preferPage) continue;
+    final v = totoFormVal(pages, p, name);
+    if (v.isNotEmpty) return v;
+  }
+  return '';
 }
 
 /// لو الصفحة صفحة دخول: نوعها
@@ -21961,7 +22391,15 @@ class TotoDevice {
 String? totoPreflight(HtmlForm f, String pageHtml, Set<String> changing) {
   final b = totoBlockReason(f);
   if (b != null) return b;
-  final js = jsFilledFields(pageHtml, f.dataFields.map((x) => x.name).where((n) => !changing.contains(n)));
+  var js = jsFilledFields(pageHtml, f.dataFields.map((x) => x.name).where((n) => !changing.contains(n)));
+  if (js.isNotEmpty) {
+    // سيلكت الصفحة بتظبطه بالجافاسكريبت بنفس القيمة اللي هنبعتها = مفيش خطر (Realtek: wlanAcEnabled.selectedIndex=...)
+    js = js.where((n) {
+      final x = f.field((y) => y.name == n);
+      if (x == null || x.type != 'select') return true;
+      return (selectedOptionWithJs(x, pageHtml)?.value ?? '') != x.selectedValue;
+    }).toSet();
+  }
   if (js.isNotEmpty) return 'الصفحة بتملا قيم (${js.take(4).join('، ')}) بالجافاسكريبت — لو بعتّ هيتبعت قيم غلط';
   if (f.method != 'post') return 'الفورم مش POST';
   return null;
@@ -21996,15 +22434,29 @@ HtmlForm? findRebootForm(List<HtmlForm> forms) => forms.where((f) {
 }
 
 /// فورم إضافة MAC للحظر: فيه حقل mac + اختيار (معطّل/مسموح/ممنوع)
-({HtmlForm form, HtmlField mac, HtmlField? mode, HtmlOption? deny, HtmlField? comment, String? addBtn})? findMacAddForm(List<HtmlForm> forms) {
+({HtmlForm form, HtmlField mac, HtmlField? mode, HtmlOption? deny, HtmlField? comment, String? addBtn, bool macHex12})? findMacAddForm(List<HtmlForm> forms) {
   for (final f in forms) {
-    final mac = f.field((x) => RegExp(r'^mac(addr)?\d*$', caseSensitive: false).hasMatch(x.name) && x.type == 'text');
+    var mac = f.field((x) => RegExp(r'^mac(addr)?\d*$', caseSensitive: false).hasMatch(x.name) && x.type == 'text');
+    var hex12 = false;
+    if (mac == null) {
+      // N300RT V2: الـ MAC خانة مخفية (mac) بيتملّى بالجافاسكريبت من 6 خانات (mac_addr، جزءين هكس كل واحدة) —
+      // والجهاز بيقرا المخفية وقت الإرسال، فبنملّاها إحنا (12 رقم هكس من غير نقطتين)
+      final octets = f.fields.where((x) => x.type == 'text' && RegExp(r'^mac_?addr(\[\])?$', caseSensitive: false).hasMatch(x.name)).length;
+      final hid = f.field((x) => x.type == 'hidden' && x.name.toLowerCase() == 'mac');
+      if (hid != null && octets >= 6 && isTotoAclForm(f)) {
+        mac = hid;
+        hex12 = true;
+      }
+    }
     if (mac == null) continue;
-    final mode = f.field((x) => x.type == 'select' && x.options.any((o) => o.text.toLowerCase().contains('deny')));
-    final deny = mode?.options.where((o) => o.text.toLowerCase().contains('deny')).firstOrNull;
+    // الوضع: select فيه اختيار «Deny»، أو wlanAcEnabled بتاع Realtek (نصوص اختياراته بتترسم بالجافاسكريبت فبتفضل فاضية)
+    var mode = f.field((x) => x.type == 'select' && x.options.any((o) => o.text.toLowerCase().contains('deny')));
+    mode ??= f.field((x) => x.type == 'select' && RegExp(r'^(wlan_?)?ac_?enabled$', caseSensitive: false).hasMatch(x.name));
+    final deny = mode?.options.where((o) => o.text.toLowerCase().contains('deny')).firstOrNull ??
+        (mode != null ? (mode.options.where((o) => o.value == '2').firstOrNull ?? mode.options.lastOrNull) : null);
     final comment = f.field((x) => RegExp(r'comment|desc', caseSensitive: false).hasMatch(x.name) && x.type == 'text');
     final add = f.buttons.where((b) => RegExp(r'add', caseSensitive: false).hasMatch(b.name)).firstOrNull?.name;
-    return (form: f, mac: mac, mode: mode, deny: deny, comment: comment, addBtn: add);
+    return (form: f, mac: mac, mode: mode, deny: deny, comment: comment, addBtn: add, macHex12: hex12);
   }
   return null;
 }
@@ -22122,6 +22574,12 @@ TotoAcl? totoAclFrom(List<HtmlForm> forms, Map<String, String> pages) {
     modeText = o?.text ?? '';
     modeValue = o?.value ?? '';
   }
+  // Realtek (wlanAcEnabled): نصوص الاختيارات بتترسم بالجافاسكريبت → الوضع من القيمة 0/1/2
+  var kind = totoAclKind(modeText);
+  if (kind.isEmpty && r.mode != null && RegExp(r'ac_?enabled', caseSensitive: false).hasMatch(r.mode!.name)) {
+    kind = switch (modeValue) { '0' => 'off', '1' => 'allow', '2' => 'deny', _ => '' };
+    if (kind.isNotEmpty) modeText = {'off': 'Disabled', 'allow': 'Allow Listed', 'deny': 'Deny Listed'}[kind]!;
+  }
   // القايمة: صفوف فيها MAC في نفس صفحة الفورم بس (مش جدول العملاء)
   final entries = <TotoClient>[];
   final seen = <String>{};
@@ -22137,7 +22595,7 @@ TotoAcl? totoAclFrom(List<HtmlForm> forms, Map<String, String> pages) {
       entries.add(c);
     }
   }
-  return TotoAcl(totoAclKind(modeText), modeText, modeValue, entries, r.form, r.form.page);
+  return TotoAcl(kind, modeText, modeValue, entries, r.form, r.form.page);
 }
 
 /// قرار الحظر/الفك على الأكسس قبل ما يتبعت أي حاجة (pure — عليه اختبارات)
@@ -22187,13 +22645,21 @@ String? totoAclPreflight(HtmlForm f, String pageHtml, Set<String> changing) {
   // الحقول اللي ممكن تبقى في فورم التحكم بالـ MAC: الوضع، الـ MAC، التعليق، checkboxes الصفوف، wlan_idx، submit-url
   final allowed = names.where((n) =>
       changing.contains(n) ||
-      RegExp(r'^(mac(addr)?\d*|comment|desc.*|select\d*|wlan_?idx|submit-url|wlanacenabled|wlanacnum|wlan_?disabled|acnum|.*filtermac.*)$', caseSensitive: false).hasMatch(n)).toSet();
+      RegExp(r'^(mac(_?addr)?\d*|comment|desc.*|select\d*|wlan_?idx|submit-url|wlanacenabled|wlanacnum|wlan_?disabled|acnum|.*filtermac.*)$', caseSensitive: false).hasMatch(n)).toSet();
   final extra = names.difference(allowed);
   // أي حقل تاني لازم ميكونش في قايمة الحظر
   final probe = HtmlForm(f.page, f.action, f.method, f.name, f.fields.where((x) => extra.contains(x.name) || x.isButton).toList(), '');
   final b = totoBlockReason(probe);
   if (b != null) return b;
-  final js = jsFilledFields(pageHtml, f.dataFields.map((x) => x.name).where((n) => !changing.contains(n)));
+  var js = jsFilledFields(pageHtml, f.dataFields.map((x) => x.name).where((n) => !changing.contains(n)));
+  if (js.isNotEmpty) {
+    // سيلكت الصفحة بتظبطه بالجافاسكريبت بنفس القيمة اللي هنبعتها = مفيش خطر (Realtek: wlanAcEnabled.selectedIndex=...)
+    js = js.where((n) {
+      final x = f.field((y) => y.name == n);
+      if (x == null || x.type != 'select') return true;
+      return (selectedOptionWithJs(x, pageHtml)?.value ?? '') != x.selectedValue;
+    }).toSet();
+  }
   if (js.isNotEmpty) return 'الصفحة بتملا قيم (${js.take(4).join('، ')}) بالجافاسكريبت — لو بعتّ هيتبعت قيم غلط';
   if (f.method != 'post') return 'الفورم مش POST';
   return null;
@@ -22495,8 +22961,6 @@ class _TotoPageState extends State<TotoPage> {
         AppLog.add('TOTO', 'operation mode = $m');
       }
     }
-    final seen = <String>{};
-    info = [for (final e in inf) if (seen.add(e.key)) e];
     // v7: MAC الأكسس نفسه + صفحات جدول الأجهزة + الأسماء — علشان صفحة الشبكة تقراهم لوحدها بعد كده
     final self = totoSelfMacsFrom(inf);
     if (self.isNotEmpty) TotoStore.selfMacs = self;
@@ -22512,6 +22976,51 @@ class _TotoPageState extends State<TotoPage> {
     TotoStore.clientNames = {for (final c in clients) if (totoGoodName(c.name)) c.mac: c.name};
     TotoStore.lastRead = DateTime.now().millisecondsSinceEpoch;
     TotoStore.lastFail = 0;
+    // بطاقة «حالة الجهاز»: صفوف ثابتة بعناوين عربية من فورمات الجهاز (القيم المؤكدة بس) + إضافات نضيفة من جداول الحالة.
+    // صفحة status.htm في فيرمويرات كتير شوربة جافاسكريبت dw() — أي قيمة مش نضيفة بتتخبى بدل ما تتعرض غلط.
+    final fixed = <MapEntry<String, String>>[];
+    void row(String label, String v) {
+      if (v.trim().isNotEmpty) fixed.add(MapEntry(label, v.trim()));
+    }
+
+    final allHtml = d.pages.values.toList();
+    row('الموديل', totoFirstMatch(allHtml, [
+      RegExp(r'\b(N\d{3}RT|A\d{3,4}[A-Z]{0,3}|EX\d{3,4}|X\d{4}[A-Z]{0,3})([ _-]?V[\d.]+)?\b', caseSensitive: false),
+      RegExp(r'model(?:Name)?["\x27\s:=]+([A-Za-z0-9][A-Za-z0-9 ._-]{2,29})', caseSensitive: false),
+    ]));
+    row('الفيرموير', totoFirstMatch([
+      for (final e in d.pages.entries)
+        if (e.key.toLowerCase().contains('status') || e.key.toLowerCase().contains('home')) e.value
+    ], [
+      RegExp(r'(?:firmware|fw)[^A-Za-z0-9]{0,12}(V?[\d]+\.[\d][\w.\-]{0,20})', caseSensitive: false),
+      RegExp(r'\b(V\d+\.\d+\.\d+[\w.\-]*)\b'),
+    ]));
+    row('وضع التشغيل', TotoStore.opMode);
+    String? ssidPage;
+    for (final e in d.pages.entries) {
+      if (parseForms(e.value, e.key).any((f) => f.field((x) => RegExp(r'^ssid\d*$', caseSensitive: false).hasMatch(x.name) && x.type != 'hidden') != null)) {
+        ssidPage = e.key;
+        break;
+      }
+    }
+    row('اسم الواي فاي', ssidPage == null ? '' : totoFormVal(d.pages, ssidPage, RegExp(r'^ssid\d*$', caseSensitive: false)));
+    row('القناة', totoFormValAny(d.pages, RegExp(r'^chan(nel)?\d*$', caseSensitive: false), preferPage: ssidPage));
+    var enc = totoFormValAny(d.pages, RegExp(r'^(method|encrypt|securtype)$', caseSensitive: false));
+    enc = {'0': 'مفتوح (من غير باسورد)', '1': 'WEP', '2': 'WPA', '3': 'WPA', '4': 'WPA2', '6': 'WPA/WPA2'}[enc] ?? enc;
+    row('التشفير', enc);
+    row('عنوان الأكسس', ipC.text.trim());
+    row('المتصلين دلوقتي', '${clients.length}');
+    final seenK = <String>{};
+    final extras = <MapEntry<String, String>>[];
+    for (final e in inf) {
+      final k = e.key.trim();
+      final v = e.value.trim();
+      if (k.isEmpty || !seenK.add(k)) continue;
+      if (RegExp(r'operation\s*mode', caseSensitive: false).hasMatch(k)) continue; // معروض فوق
+      if (!totoCleanVal(k) || !totoCleanVal(v) || !RegExp(r'[A-Za-z]').hasMatch(k)) continue;
+      extras.add(MapEntry(k, v));
+    }
+    info = [...fixed, ...extras.take(10)];
     status = 'اتقرا ${d.pages.length} صفحة • ${clients.length} جهاز متصل بالأكسس دلوقتي • ${d.forms.length} فورم';
     AppLog.add('TOTO', '$status • جدول الواي فاي من: ${res.stationPages.isEmpty ? '(ملقتش)' : res.stationPages.join(',')} • مستبعد=${res.infra.length} • ${[for (final c in res.clients) '${c.mac}${c.name.isEmpty ? '' : '(${c.name})'}'].join(', ')}');
   }
@@ -22727,7 +23236,7 @@ class _TotoPageState extends State<TotoPage> {
               summary: '${block ? 'حظر' : 'فك حظر'} $who؟\n${plan.note}${block && acl.mode == 'allow' ? '\nالجهاز هيفصل من واي فاي الأكسس.' : ''}');
         } else {
           final r = findMacAddForm(dev!.forms)!;
-          final ch = <String, String>{r.mac.name: macForField(c.mac, r.mac)};
+          final ch = <String, String>{r.mac.name: r.macHex12 ? c.mac.replaceAll(':', '').toUpperCase() : macForField(c.mac, r.mac)};
           if (r.comment != null) {
             final cm = c.name.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
             ch[r.comment!.name] = cm.isEmpty ? 'A2R' : (cm.length > 16 ? cm.substring(0, 16) : cm);
@@ -22906,13 +23415,21 @@ class _TotoPageState extends State<TotoPage> {
   Widget _clientTile(TotoClient c, {bool blocked = false, TotoAcl? acl, bool offline = false}) {
     // 2026-12-01: الجهاز على الراوتر بأي MAC بتاعه (اتربطوا) — بس مش بـ MAC الأكسس
     final macs = DevAlias.expand([c.mac]);
-    final z = widget.hosts.where((h) => h.mac.isNotEmpty && macs.contains(normMac(h.mac)) && !TotoStore.knownApMacs.contains(normMac(h.mac))).firstOrNull;
+    final z = widget.hosts.where((h) => h.mac.isNotEmpty && macs.contains(normMac(h.mac)) && !TotoStore.knownApMacs.contains(normMac(h.mac))).firstOrNull ??
+        // MACs مش متطابقة (راندوم/اتغيّر): نفس العنوان = نفس الجهاز
+        widget.hosts.where((h) => c.ip.isNotEmpty && h.ip == c.ip && !TotoStore.knownApMacs.contains(normMac(h.mac))).firstOrNull;
     final inList = acl?.has(c.mac) ?? false;
     // fix19: الشارة حسب الوضع: «مسموح» في وضع Allow، «محظور» في وضع Deny بس
     if (acl != null) blocked = (acl.mode == 'deny' && inList) || (acl.mode == 'allow' && !inList && acl.entries.isNotEmpty);
     final allowed = acl?.mode == 'allow' && inList;
     final me = _isMe(c);
-    final base = z != null ? widget.labelOf(z) : (c.name.isNotEmpty ? c.name : (TotoStore.clientNames[c.mac] ?? '(اسم مش معروف)'));
+    final base = z != null
+        ? widget.labelOf(z)
+        : (c.name.isNotEmpty
+            ? c.name
+            : (TotoStore.clientNames[c.mac] ??
+                // رسيفر معروف على العنوان ده؟ (نفس كشف الرسيفر بتاع صفحة الشبكة)
+                (receiverLabelFor(c.ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp) ?? '(اسم مش معروف)')));
     final name = me ? meLabel(z == null ? base : (isBadHostName(z.name) ? c.name : z.name)) : base;
     return ListTile(
       leading: Icon(blocked ? Icons.block_rounded : (me ? Icons.person_pin : Icons.devices_other_rounded), color: offline ? kMuted : (blocked ? kBad : kGold)),
@@ -23009,7 +23526,7 @@ class _TotoPageState extends State<TotoPage> {
                   for (final e in info.take(30))
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Text('${e.key}: ${e.value}', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 13)),
+                      child: Text('${e.key}: ${e.value}', textDirection: TextDirection.rtl, style: const TextStyle(fontSize: 13)),
                     ),
                 ]),
               ),
@@ -24971,7 +25488,7 @@ class TotoHeadless {
     } else {
       final r = findMacAddForm(dev.forms)!;
       form = r.form;
-      ch = <String, String>{r.mac.name: macForField(mac, r.mac)};
+      ch = <String, String>{r.mac.name: r.macHex12 ? mac.replaceAll(':', '').toUpperCase() : macForField(mac, r.mac)};
       if (r.comment != null) {
         final cm = name.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
         ch[r.comment!.name] = cm.isEmpty ? 'A2R' : (cm.length > 16 ? cm.substring(0, 16) : cm);
@@ -26340,12 +26857,14 @@ class _BlockedListPageState extends State<BlockedListPage> {
   String _name(BlockedItem it) {
     final m = it.mac;
     final cut = _cutOf(m);
+    final ab = LinkAutoBlock.recOfMac(m);
     final rules = _rulesOf(m);
     final cache = NameCache.of(m);
     final hist = DeviceHistory.all[m];
     return blockedPickName([
       Store.deviceNames[m],
       cut?.dev.name,
+      ab?['n'] as String?,
       rules.isEmpty ? null : rules.first.name,
       cache?.name,
       hist?.name,
@@ -26356,6 +26875,7 @@ class _BlockedListPageState extends State<BlockedListPage> {
   }
 
   String _whyAr(BlockedItem it) {
+    if (LinkAutoBlock.recOfMac(it.mac) != null) return 'حظر تلقائي (A2R Link سكت عليه أكتر من 30 دقيقة)';
     final cut = _cutOf(it.mac);
     if (cut != null && cut.owned) return 'اتقطع علشان خلص الحد (استهلاك الأجهزة)';
     final rules = _rulesOf(it.mac).where((r) => r.enabled).toList();
@@ -26417,6 +26937,10 @@ class _BlockedListPageState extends State<BlockedListPage> {
           for (final x in linkCutOwned(LinkCut.rec(d.id))) {
             if (x['v'] == 'toto' && toto!.blocked('${x['m']}') == true) totoL.add((mac: '${x['m']}', name: d.name));
           }
+        }
+        for (final e in LinkAutoBlock.recs.entries) {
+          final v = e.value as Map;
+          if ((v['r'] as List? ?? const []).contains('toto') && toto!.blocked('${v['m']}') == true) totoL.add((mac: '${v['m']}', name: '${v['n']}'));
         }
         totoMsg = 'الأكسس شغال بنظام «المسموح بس» — هنا بيظهر بس اللي التطبيق شاله من قايمة المسموح. الباقي من صفحة الأكسس.';
       }
@@ -26519,6 +27043,10 @@ class _BlockedListPageState extends State<BlockedListPage> {
     } catch (e) {
       ok = false;
       res.add('خطأ: $e');
+    }
+    // فك يدوي: نمسح سجل الحظر التلقائي (لو كان هو اللي حظر) — ومش هيتقفل تاني لوحده لحد ما Link يرجع يتكلم
+    for (final x in it.all) {
+      await LinkAutoBlock.clearByMac(x.mac);
     }
     AppLog.add('ACL', 'فك من قايمة المحظورين ${it.mac} ($choice): ${res.join(' | ')}');
     if (!mounted) return;
