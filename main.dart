@@ -10,6 +10,7 @@ import 'dart:ui' show DartPluginRegistrant;
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show EagerGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -15474,6 +15475,20 @@ class _InputBatcher {
   void dispose() => _t?.cancel();
 }
 
+/// v1.0.57: أي لمسة تبدأ جوه المساحة دي بتاعتها هي — الصفحة اللي حواليها (ListView) متسكرولش
+class PadClaim extends StatelessWidget {
+  final Widget child;
+  const PadClaim({super.key, required this.child});
+  @override
+  Widget build(BuildContext context) => RawGestureDetector(
+        behavior: HitTestBehavior.opaque,
+        gestures: {
+          EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(EagerGestureRecognizer.new, (_) {}),
+        },
+        child: child,
+      );
+}
+
 class PcMousePad extends StatefulWidget {
   final PcClient pc;
   final void Function(Object) onErr;
@@ -15487,14 +15502,75 @@ class _PcMousePadState extends State<PcMousePad> {
   final txt = TextEditingController();
   double speed = Store.p.getDouble('pc_speed') ?? 1.6;
   bool dragging = false;
-  int _fingers = 0;
-  Offset _lp = Offset.zero;
+  // v1.0.57: نفس منطق اللمس بتاع «الشاشة» (عليه اختبارات) بدل GestureDetector
+  final PcGestures g = PcGestures(mode: PcGMode.mouse);
+  Timer? _lpT;
 
   @override
   void dispose() {
+    _lpT?.cancel();
     b.dispose();
     txt.dispose();
     super.dispose();
+  }
+
+  int get _now => DateTime.now().millisecondsSinceEpoch;
+
+  void _down(PointerDownEvent e) {
+    g.down(e.pointer, e.localPosition, _now);
+    _lpT?.cancel();
+    _lpT = Timer(const Duration(milliseconds: 460), () {
+      if (g.longPress(_now)) {
+        HapticFeedback.heavyImpact();
+        _handle();
+      }
+    });
+    _handle();
+  }
+
+  void _move(PointerMoveEvent e) {
+    g.move(e.pointer, e.localPosition, _now);
+    if (g.state != 'pending') _lpT?.cancel();
+    _handle();
+  }
+
+  void _up(PointerUpEvent e) {
+    g.up(e.pointer, e.localPosition, _now);
+    _lpT?.cancel();
+    _handle();
+  }
+
+  void _cancel(PointerCancelEvent e) {
+    g.cancel(e.pointer);
+    _lpT?.cancel();
+    _handle();
+  }
+
+  void _handle() {
+    final ev = g.take();
+    if (ev.isEmpty) return;
+    var redraw = false;
+    for (final e in ev) {
+      switch (e.k) {
+        case 'move' || 'drag':
+          final m = touchToMouse(e.p.dx, e.p.dy, speed);
+          b.move(m.dx.toDouble(), m.dy.toDouble());
+        case 'tap':
+          HapticFeedback.lightImpact();
+          b.cmd({'t': 'click', 'b': 'left'});
+        case 'down':
+          redraw = true;
+          dragging = true;
+          b.cmd({'t': 'down', 'b': 'left'});
+        case 'up':
+          redraw = true;
+          dragging = false;
+          b.cmd({'t': 'up', 'b': 'left'});
+        case 'scroll':
+          b.scroll(e.v / 6);
+      }
+    }
+    if (redraw && mounted) setState(() {});
   }
 
   void key(String k, [List<String> mods = const []]) {
@@ -15531,40 +15607,14 @@ class _PcMousePadState extends State<PcMousePad> {
         height: 300,
         child: Row(children: [
           Expanded(
-            child: Listener(
-              onPointerDown: (_) => _fingers++,
-              onPointerUp: (_) => _fingers = max(0, _fingers - 1),
-              onPointerCancel: (_) => _fingers = max(0, _fingers - 1),
-              child: GestureDetector(
-                onTap: () {
-                  HapticFeedback.lightImpact();
-                  b.cmd({'t': 'click', 'b': 'left'});
-                },
-                onDoubleTap: () => b.cmd({'t': 'click', 'b': 'left', 'n': 2}),
-                onLongPressStart: (_) {
-                  _lp = Offset.zero;
-                  HapticFeedback.heavyImpact();
-                  setState(() => dragging = true);
-                  b.cmd({'t': 'down', 'b': 'left'});
-                },
-                onLongPressMoveUpdate: (d) {
-                  final delta = d.offsetFromOrigin - _lp;
-                  _lp = d.offsetFromOrigin;
-                  final m = touchToMouse(delta.dx, delta.dy, speed);
-                  b.move(m.dx.toDouble(), m.dy.toDouble());
-                },
-                onLongPressEnd: (_) {
-                  setState(() => dragging = false);
-                  b.cmd({'t': 'up', 'b': 'left'});
-                },
-                onPanUpdate: (d) {
-                  if (_fingers >= 2) {
-                    b.scroll(d.delta.dy / 6);
-                    return;
-                  }
-                  final m = touchToMouse(d.delta.dx, d.delta.dy, speed);
-                  b.move(m.dx.toDouble(), m.dy.toDouble());
-                },
+            // v1.0.57: التاتش باد بياخد كل لمسة تبدأ جواه — الصفحة متتحركش معاه
+            child: PadClaim(
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: _down,
+                onPointerMove: _move,
+                onPointerUp: _up,
+                onPointerCancel: _cancel,
                 child: Container(
                   decoration: BoxDecoration(
                     gradient: const LinearGradient(colors: [Color(0xFF1E222A), Color(0xFF14171D)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
@@ -15579,17 +15629,20 @@ class _PcMousePadState extends State<PcMousePad> {
             ),
           ),
           const SizedBox(width: 8),
-          // شريط السكرول
-          GestureDetector(
-            onVerticalDragUpdate: (d) => b.scroll(d.delta.dy / 4),
-            child: Container(
-              width: 44,
-              decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(18), border: Border.all(color: kLine)),
-              child: const Column(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                Padding(padding: EdgeInsets.all(6), child: Icon(Icons.keyboard_arrow_up_rounded, color: kMuted)),
-                Icon(Icons.unfold_more_rounded, color: kGold),
-                Padding(padding: EdgeInsets.all(6), child: Icon(Icons.keyboard_arrow_down_rounded, color: kMuted)),
-              ]),
+          // شريط السكرول (برضه مبيحرّكش الصفحة)
+          PadClaim(
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerMove: (e) => b.scroll(e.delta.dy / 4),
+              child: Container(
+                width: 44,
+                decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(18), border: Border.all(color: kLine)),
+                child: const Column(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  Padding(padding: EdgeInsets.all(6), child: Icon(Icons.keyboard_arrow_up_rounded, color: kMuted)),
+                  Icon(Icons.unfold_more_rounded, color: kGold),
+                  Padding(padding: EdgeInsets.all(6), child: Icon(Icons.keyboard_arrow_down_rounded, color: kMuted)),
+                ]),
+              ),
             ),
           ),
         ]),
