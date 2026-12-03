@@ -37,6 +37,7 @@ Future<void> main() async {
   await Oui.load();
   FlutterError.onError = (d) => AppLog.add('ERR', '${d.exception}');
   runApp(const A2RHome());
+  PcInbox.init(); // v2.0: استقبال الملفات من A2R PC
 }
 
 const Color kGold = Color(0xFFE6B24A);
@@ -12473,6 +12474,23 @@ class Native4 {
   static Future<String?> setAlarm(int id, DateTime at, Map<String, dynamic> task, {bool exact = true}) =>
       _call<String>('setAlarm', {'id': id, 'at': at.millisecondsSinceEpoch, 'task': jsonEncode(task), 'exact': exact});
   static Future<void> cancelAlarm(int id) => _call('cancelAlarm', {'id': id});
+
+  // ---- v2.0: ملفات من الكمبيوتر
+  static Future<String> deviceModel() async {
+    final m = (await _call<String>('deviceModel') ?? '').trim();
+    return m.isEmpty ? 'A2R Home' : m;
+  }
+
+  /// بينسخ الملف لـ Download/A2R (أندرويد 10+: MediaStore — أقدم: الفولدر العام لو فيه صلاحية، وإلا فولدر التطبيق)
+  static Future<({String uri, String path, String mime})?> saveDownload(String src, String name) async {
+    final r = await _call<Map<dynamic, dynamic>>('saveDownload', {'src': src, 'name': name});
+    if (r == null || r['ok'] != true) return null;
+    return (uri: '${r['uri'] ?? ''}', path: '${r['path'] ?? ''}', mime: '${r['mime'] ?? '*/*'}');
+  }
+
+  static Future<void> notifyFile(String title, String body, String uri, String mime) => _call('notifyFile', {'title': title, 'body': body, 'uri': uri, 'mime': mime});
+  static Future<bool> openUri(String uri, String mime) async => await _call<bool>('openUri', {'uri': uri, 'mime': mime}) == true;
+  static Future<void> askStorage() => _call('askStorage');
   static Future<void> remoteNotif(bool on, {String title = 'ريموت الريسيفر'}) => _call('remoteNotif', {'on': on, 'title': title});
   static Future<List<String>> voice({String prompt = 'قول الأمر', String lang = 'ar-EG'}) async {
     final r = await _call<List<dynamic>>('voice', {'lang': lang, 'prompt': prompt});
@@ -12534,11 +12552,15 @@ class Bg {
         await NetWatch.rearm();
         await LinkUsage.rearm();
         await LinkCut.rearm();
+        await PcInbox.rearm();
         return 'rearm';
       case 'link':
         final r = await LinkUsage.backgroundPull();
         await LinkUsage.rearm();
         return r;
+      case 'pcin':
+        await PcInbox.rearm(); // الأول — علشان لو التنزيل خد وقت المنبه الجاي يفضل متظبط
+        return await PcInbox.backgroundPull();
       case 'linkcut':
         final r = await LinkCut.runPending(background: true);
         if (!LinkCut.anyPending) await LinkCut.rearm();
@@ -14366,11 +14388,15 @@ class PcClient {
   final HttpClient _h = HttpClient()..connectionTimeout = const Duration(seconds: 4);
   PcClient(this.host, {this.port = kPcHttpPort, this.token});
 
+  /// اسم الموبايل اللي بيظهر في شباك A2R PC (بيتحدث من غير ربط جديد)
+  static String deviceName = 'A2R Home';
+
   Uri _u(String p, [Map<String, String>? q]) => Uri(scheme: 'http', host: host, port: port, path: p, queryParameters: q);
 
   Future<HttpClientResponse> _req(String method, String p, {Map<String, String>? q, Object? json, Duration timeout = const Duration(seconds: 8)}) async {
     final r = await _h.openUrl(method, _u(p, q)).timeout(timeout);
     if (token != null) r.headers.set('X-A2R-Token', token!);
+    if (token != null) r.headers.set('X-A2R-Device', pcHeaderSafe(deviceName));
     if (json != null) {
       final b = utf8.encode(jsonEncode(json));
       r.headers.contentType = ContentType.json;
@@ -14390,7 +14416,7 @@ class PcClient {
   }
 
   Future<String> pair(String code) async {
-    final m = await _json('POST', '/pair', json: {'code': code.trim(), 'device': 'A2R Home'});
+    final m = await _json('POST', '/pair', json: {'code': code.trim(), 'device': deviceName});
     token = '${m['token']}';
     return '${m['name'] ?? host}';
   }
@@ -14483,6 +14509,58 @@ class PcClient {
     return out;
   }
 
+  // ---- v2.0: الصادر من الكمبيوتر
+  Future<List<PcOutItem>> outbox({int wait = 0}) async {
+    final res = await _req('GET', '/outbox', q: {'wait': '$wait'}, timeout: Duration(seconds: wait + 10));
+    final t = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 10));
+    if (res.statusCode == 401) throw const PcAuthError();
+    if (res.statusCode == 404) throw const PcOldVersion();
+    if (res.statusCode != 200) throw StateError(pcErrAr(_errCode(t)));
+    return parsePcOutbox(t);
+  }
+
+  /// بينزّل ملف من الصادر في [part] — ولو فيه جزء نازل قبل كده بيكمّل من بعده (Range)
+  Future<void> outboxFile(PcOutItem it, File part, void Function(int got) progress) async {
+    var from = await part.exists() ? await part.length() : 0;
+    if (from > it.size) {
+      await part.delete();
+      from = 0;
+    }
+    final rq = await _h.openUrl('GET', _u('/outbox/file', {'id': it.id})).timeout(const Duration(seconds: 8));
+    rq.headers.set('X-A2R-Token', token ?? '');
+    rq.headers.set('X-A2R-Device', pcHeaderSafe(deviceName));
+    if (from > 0) rq.headers.set('Range', 'bytes=$from-');
+    final res = await rq.close().timeout(const Duration(seconds: 15));
+    if (res.statusCode == 401) {
+      await res.drain<void>();
+      throw const PcAuthError();
+    }
+    if (res.statusCode == 410 || res.statusCode == 404) {
+      await res.drain<void>();
+      throw const PcGone();
+    }
+    final start = pcRangeStart(res.statusCode, res.headers.value('content-range'), from);
+    if (start == null) {
+      await res.drain<void>();
+      if (await part.exists()) await part.delete();
+      throw StateError('الكمبيوتر رد ${res.statusCode} — هجرب تاني');
+    }
+    final sink = part.openWrite(mode: start > 0 ? FileMode.append : FileMode.write);
+    var got = start;
+    try {
+      await for (final c in res.timeout(const Duration(seconds: 20))) {
+        sink.add(c);
+        got += c.length;
+        progress(got);
+      }
+    } finally {
+      await sink.close();
+    }
+    if (got != it.size) throw StateError('التنزيل اتقطع عند ${fmtBytes(got)} — هيكمل لوحده');
+  }
+
+  Future<void> outboxDone(String id, bool ok, {String err = ''}) => _json('POST', '/outbox/done', json: {'id': id, 'ok': ok, if (err.isNotEmpty) 'err': err});
+
   void close() => _h.close(force: true);
 
   /// يدوّر على الكمبيوتر في الشبكة (broadcast)
@@ -14565,6 +14643,7 @@ class PcAuthError implements Exception {
 
 String pcErrAr(String e) {
   if (e == 'bad_code') return 'الكود غلط';
+  if (e == 'pair_closed') return 'الكمبيوتر متربط قبل كده — افتح A2R PC عليه ← «الربط والأجهزة» ← دوس «اربط موبايل جديد» وبعدين اكتب الكود اللي هيظهر';
   if (e.startsWith('locked')) return 'محاولات غلط كتير — استنى دقيقة (الكود هيتغير)';
   if (e == 'not_lan') return 'لازم تكون على نفس الشبكة';
   if (e == 'outside_home') return 'الفولدر ده برة ملفات المستخدم';
@@ -14575,6 +14654,455 @@ String pcErrAr(String e) {
   if (e == 'blocked') return pcWarnAr('admin');
   if (e == 'shutdown_failed') return 'ويندوز رفض أمر الإطفاء — جرّب تاني';
   return e;
+}
+
+/// هيدر HTTP لازم يكون ASCII
+String pcHeaderSafe(String s) {
+  final t = s.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
+  return t.isEmpty ? 'A2R Home' : (t.length > 60 ? t.substring(0, 60) : t);
+}
+// ======== v2.0: اللي جاي من الكمبيوتر (A2R PC 2.0 → الموبايل) ========
+// الكمبيوتر بيحط الملف في «الصادر» بتاعه، والموبايل بيسأل (GET /outbox?wait=25 وهو مفتوح، أو كل ربع ساعة من الخلفية
+// على واي فاي البيت بس) وينزّله (GET /outbox/file + Range علشان يكمل لو اتقطع) ويحفظه في Download/A2R ويقول وصل.
+const int kPcInMaxBg = 25 * 1024 * 1024; // أكبر من كده من الخلفية = إشعار بس
+const int kPcInAlarm = 1012;
+
+class PcOutItem {
+  final String id, name;
+  final int size, mtime;
+  const PcOutItem(this.id, this.name, this.size, this.mtime);
+}
+
+/// رد /outbox → قايمة (بيتجاهل أي عنصر ناقص أو غريب)
+List<PcOutItem> parsePcOutbox(String body) {
+  try {
+    final m = jsonDecode(body);
+    if (m is! Map) return const [];
+    final out = <PcOutItem>[];
+    for (final e in (m['items'] as List? ?? const [])) {
+      if (e is! Map) continue;
+      final id = '${e['id'] ?? ''}';
+      if (!RegExp(r'^[A-Za-z0-9_-]{4,64}$').hasMatch(id)) continue;
+      final size = (e['size'] as num?)?.toInt() ?? -1;
+      if (size < 0) continue;
+      out.add(PcOutItem(id, pcSafeName('${e['name'] ?? 'file'}'), size, (e['mtime'] as num?)?.toInt() ?? 0));
+    }
+    return out;
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// اسم آمن للحفظ على الموبايل
+String pcSafeName(String n) {
+  var s = n.replaceAll('\\', '/').split('/').last.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
+  while (s.startsWith('.')) {
+    s = s.substring(1);
+  }
+  if (s.isEmpty) s = 'file';
+  return s.length > 150 ? s.substring(s.length - 150) : s;
+}
+
+/// الكمبيوتر رد بإيه على طلب التكملة؟ بيرجع مكان البداية الصح، أو null لو لازم نبدأ من الأول
+int? pcRangeStart(int status, String? contentRange, int from) {
+  if (status == 200) return 0;
+  if (status != 206) return null;
+  final m = RegExp(r'^bytes (\d+)-').firstMatch(contentRange ?? '');
+  if (m == null) return null;
+  return int.parse(m.group(1)!) == from ? from : null;
+}
+
+/// نفس شبكة البيت؟ (أول 3 أجزاء من العنوان)
+bool pcSameLan(String phoneIp, String pcHost) {
+  final a = phoneIp.split('.'), b = pcHost.split('.');
+  if (a.length != 4 || b.length != 4) return false;
+  return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+}
+
+class PcGone implements Exception {
+  const PcGone();
+}
+
+class PcOldVersion implements Exception {
+  const PcOldVersion();
+}
+
+class PcInEntry {
+  final String id, name, uri, path, mime, state, err;
+  final int size, at;
+  const PcInEntry({required this.id, required this.name, required this.size, required this.at, this.uri = '', this.path = '', this.mime = '', this.state = 'ok', this.err = ''});
+  Map<String, dynamic> toJson() => {'id': id, 'n': name, 's': size, 'at': at, 'u': uri, 'p': path, 'm': mime, 'st': state, 'e': err};
+  static PcInEntry? fromJson(Object? j) {
+    if (j is! Map) return null;
+    return PcInEntry(
+        id: '${j['id'] ?? ''}',
+        name: '${j['n'] ?? ''}',
+        size: (j['s'] as num?)?.toInt() ?? 0,
+        at: (j['at'] as num?)?.toInt() ?? 0,
+        uri: '${j['u'] ?? ''}',
+        path: '${j['p'] ?? ''}',
+        mime: '${j['m'] ?? ''}',
+        state: '${j['st'] ?? 'ok'}',
+        err: '${j['e'] ?? ''}');
+  }
+}
+
+/// السجل (آخر 30) — الأحدث الأول
+List<PcInEntry> pcInHistDecode(String? s) {
+  if (s == null || s.isEmpty) return [];
+  try {
+    return (jsonDecode(s) as List).map(PcInEntry.fromJson).whereType<PcInEntry>().toList();
+  } catch (_) {
+    return [];
+  }
+}
+
+String pcInHistAdd(String? old, PcInEntry e, {int keep = 30}) {
+  final l = pcInHistDecode(old)..removeWhere((x) => x.id == e.id);
+  l.insert(0, e);
+  return jsonEncode([for (final x in l.take(keep)) x.toJson()]);
+}
+
+class PcInbox with WidgetsBindingObserver {
+  PcInbox._();
+  static final PcInbox _i = PcInbox._();
+  static final ValueNotifier<String> status = ValueNotifier('');
+  static final ValueNotifier<double?> progress = ValueNotifier(null);
+  static final ValueNotifier<int> rev = ValueNotifier(0);
+  static bool _running = false, _fg = true, _inited = false;
+  static DateTime _rediscT = DateTime(2000), _scanT = DateTime(2000);
+
+  static void init() {
+    if (_inited) return;
+    _inited = true;
+    WidgetsBinding.instance.addObserver(_i);
+    unawaited(() async {
+      PcClient.deviceName = await Native4.deviceModel();
+      if (PcSaved.get() != null) await _askStorageOnce();
+      await rearm();
+      kick();
+    }());
+  }
+
+  static Future<void> _askStorageOnce() async {
+    if (Store.p.getBool('pcin_ask_st') == true) return;
+    await Store.p.setBool('pcin_ask_st', true);
+    await Native4.askStorage();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState s) {
+    _fg = s == AppLifecycleState.resumed;
+    if (_fg) kick();
+  }
+
+  /// بعد الربط/فتح التطبيق: ابدأ تسأل الكمبيوتر (لو مش شغال بالفعل)
+  static void kick() {
+    if (_running || !_fg || PcSaved.get() == null) return;
+    _running = true;
+    unawaited(_loop().whenComplete(() => _running = false));
+  }
+
+  static Future<void> afterPair() async {
+    await _askStorageOnce();
+    await rearm();
+    kick();
+  }
+
+  static List<PcInEntry> get history => pcInHistDecode(Store.p.getString('pcin_hist'));
+
+  static Future<void> clearHistory() async {
+    await Store.p.remove('pcin_hist');
+    rev.value++;
+  }
+
+  static Future<void> _sleep(int sec) async {
+    for (var i = 0; i < sec && _fg; i++) {
+      await Future.delayed(const Duration(seconds: 1));
+    }
+  }
+
+  static Future<void> _loop() async {
+    var fails = 0;
+    while (_fg) {
+      final s = PcSaved.get();
+      if (s == null) {
+        status.value = '';
+        return;
+      }
+      final c = PcClient(s.host, token: s.token);
+      try {
+        await Store.p.setInt('pcin_fg', DateTime.now().millisecondsSinceEpoch);
+        if (status.value.isEmpty || fails > 0) status.value = 'مستني ملفات من الكمبيوتر';
+        final items = await c.outbox(wait: 25);
+        fails = 0;
+        for (final it in items) {
+          if (!_fg) break;
+          await Store.p.setInt('pcin_fg', DateTime.now().millisecondsSinceEpoch);
+          await _fetch(c, it);
+        }
+        if (items.isNotEmpty) status.value = 'مستني ملفات من الكمبيوتر';
+      } on PcAuthError {
+        status.value = 'الكمبيوتر لغى الربط — اربط تاني';
+        await PcSaved.clear();
+        await rearm();
+        return;
+      } on PcOldVersion {
+        status.value = 'علشان تستقبل ملفات: حدّث A2R PC على الكمبيوتر لـ 2.0';
+        return;
+      } catch (e) {
+        fails++;
+        progress.value = null;
+        status.value = 'الكمبيوتر مش متاح دلوقتي (لازم يكون شغال وعلى واي فاي البيت)';
+        if (fails >= 3) await _rediscover(s);
+        await _sleep(fails < 3 ? 15 : 40);
+      } finally {
+        c.close();
+      }
+    }
+  }
+
+  /// الراوتر ممكن يغيّر عنوان الكمبيوتر — ندوّر عليه بالاسم (على الواي فاي بس)
+  static Future<void> _rediscover(({String host, String name, String token}) s) async {
+    if (DateTime.now().difference(_rediscT).inMinutes < 2) return;
+    _rediscT = DateTime.now();
+    try {
+      final n = await readPhoneNet();
+      if ((n.gateway ?? '').isEmpty || (n.ip ?? '').isEmpty) return; // مش على واي فاي
+      final scan = DateTime.now().difference(_scanT).inMinutes >= 10;
+      if (scan) _scanT = DateTime.now();
+      for (final p in await PcClient.discover(scan: scan)) {
+        if (!pcSameName(p.name, s.name) || p.host == s.host) continue;
+        final c = PcClient(p.host, port: p.port, token: s.token);
+        try {
+          await c.info();
+          await PcSaved.put(p.host, s.name, s.token);
+          AppLog.add('PC', 'inbox: rediscovered ${s.name} → ${p.host}');
+          return;
+        } catch (_) {
+        } finally {
+          c.close();
+        }
+      }
+    } catch (e) {
+      AppLog.add('PC', 'inbox rediscover $e');
+    }
+  }
+
+  static Set<String> _savedIds() => (Store.p.getStringList('pcin_saved') ?? const <String>[]).toSet();
+
+  static Future<void> _markSaved(String id) async {
+    final l = (Store.p.getStringList('pcin_saved') ?? <String>[])..remove(id);
+    l.insert(0, id);
+    await Store.p.setStringList('pcin_saved', l.take(80).toList());
+  }
+
+  static Future<void> _addHist(PcInEntry e) async {
+    await Store.p.setString('pcin_hist', pcInHistAdd(Store.p.getString('pcin_hist'), e));
+    rev.value++;
+  }
+
+  /// تنزيل ملف واحد → Download/A2R → «وصل» للكمبيوتر → إشعار
+  static Future<void> _fetch(PcClient c, PcOutItem it, {bool background = false}) async {
+    try {
+      await Store.p.reload(); // الخلفية ممكن تكون نزّلته
+    } catch (_) {}
+    if (_savedIds().contains(it.id)) {
+      await c.outboxDone(it.id, true); // اتحفظ قبل كده بس «وصل» ماتبعتتش
+      return;
+    }
+    final dir = Directory('${(await getTemporaryDirectory()).path}/pcin');
+    await dir.create(recursive: true);
+    final part = File('${dir.path}/${it.id}.part');
+    if (!background) {
+      status.value = 'بينزل ${it.name}';
+      progress.value = 0;
+    }
+    try {
+      await c.outboxFile(it, part, (g) {
+        if (!background) progress.value = g / max(1, it.size);
+      });
+    } on PcGone {
+      if (await part.exists()) await part.delete();
+      return;
+    } finally {
+      if (!background) progress.value = null;
+    }
+    final r = await Native4.saveDownload(part.path, it.name);
+    if (r == null) {
+      await c.outboxDone(it.id, false, err: 'الموبايل مقدرش يحفظ الملف (المساحة؟)');
+      await _addHist(PcInEntry(id: it.id, name: it.name, size: it.size, at: DateTime.now().millisecondsSinceEpoch, state: 'fail', err: 'مقدرتش أحفظه'));
+      if (await part.exists()) await part.delete();
+      return;
+    }
+    await _markSaved(it.id);
+    if (await part.exists()) await part.delete();
+    try {
+      await c.outboxDone(it.id, true);
+    } catch (e) {
+      AppLog.add('PC', 'inbox done $e'); // هيتبعت تاني المرة الجاية
+    }
+    await _addHist(PcInEntry(id: it.id, name: it.name, size: it.size, at: DateTime.now().millisecondsSinceEpoch, uri: r.uri, path: r.path, mime: r.mime));
+    await Native4.notifyFile('وصلك ملف من الكمبيوتر', '${it.name} • ${fmtBytes(it.size)}${r.uri.isEmpty ? '' : ' — دوس علشان تفتحه'}', r.uri, r.mime);
+    AppLog.add('PC', 'inbox ✓ ${it.name} (${it.size})');
+  }
+
+  /// من الخلفية كل ربع ساعة تقريبًا — واي فاي البيت بس
+  static Future<String> backgroundPull() async {
+    final s = PcSaved.get();
+    if (s == null) return 'مفيش كمبيوتر مربوط';
+    final fg = Store.p.getInt('pcin_fg') ?? 0;
+    if (DateTime.now().millisecondsSinceEpoch - fg < 90000) return 'التطبيق مفتوح وبيستقبل بنفسه';
+    final n = await readPhoneNet();
+    if ((n.gateway ?? '').isEmpty || !pcSameLan(n.ip ?? '', s.host)) return 'مش على واي فاي البيت';
+    PcClient.deviceName = await Native4.deviceModel();
+    final sw = Stopwatch()..start();
+    final c = PcClient(s.host, token: s.token);
+    var got = 0;
+    try {
+      final items = await c.outbox(wait: 0).timeout(const Duration(seconds: 8));
+      if (items.isEmpty) return 'مفيش جديد';
+      for (final it in items) {
+        if (it.size > kPcInMaxBg) {
+          final k = 'pcin_big_${it.id}';
+          if (Store.p.getBool(k) != true) {
+            await Store.p.setBool(k, true);
+            await Native.notify('فيه ملف مستنيك — افتح التطبيق', '${it.name} (${fmtBytes(it.size)}) — كبير، بيتنزل وA2R Home مفتوح');
+          }
+          continue;
+        }
+        final left = 30 - sw.elapsed.inSeconds;
+        if (left < 5) break; // الباقي المرة الجاية (وبيكمّل من مكان ما وقف)
+        await _fetch(c, it, background: true).timeout(Duration(seconds: left));
+        got++;
+      }
+      return 'نزل $got من ${items.length}';
+    } on PcAuthError {
+      await PcSaved.clear();
+      return 'الكمبيوتر لغى الربط';
+    } on PcOldVersion {
+      return 'A2R PC قديم';
+    } catch (e) {
+      return got > 0 ? 'نزل $got ($e)' : 'الكمبيوتر مش متاح: $e';
+    } finally {
+      c.close();
+    }
+  }
+
+  static Future<void> rearm() async {
+    if (PcSaved.get() == null) {
+      await Native4.cancelAlarm(kPcInAlarm);
+      return;
+    }
+    await Native4.setAlarm(kPcInAlarm, DateTime.now().add(const Duration(minutes: 15)), {'type': 'pcin'}, exact: false);
+  }
+
+  static Future<void> open(BuildContext context, PcInEntry e) async {
+    if (e.uri.isNotEmpty && await Native4.openUri(e.uri, e.mime)) return;
+    if (e.path.isNotEmpty && File(e.path).existsSync()) {
+      await SharePlus.instance.share(ShareParams(files: [XFile(e.path)]));
+      return;
+    }
+    if (context.mounted) toast(context, 'مقدرتش أفتحه — دوّر عليه في التنزيلات ← A2R');
+  }
+}
+
+/// الشريط الصغير في تبويب الكمبيوتر
+class PcInboxBar extends StatelessWidget {
+  const PcInboxBar({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: Listenable.merge([PcInbox.status, PcInbox.progress, PcInbox.rev]),
+      builder: (context, _) {
+        final h = PcInbox.history;
+        final p = PcInbox.progress.value;
+        final last = h.isEmpty ? null : h.first;
+        final sub = p != null
+            ? '${PcInbox.status.value} — ${(p * 100).toStringAsFixed(0)}%'
+            : last != null
+                ? 'آخر ملف: ${last.name} • ${fmtAgo(last.at)}'
+                : (PcInbox.status.value.isEmpty ? 'اسحب أي ملف على شباك A2R PC وهيوصل هنا' : PcInbox.status.value);
+        return Card(
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PcInboxPage())),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                Row(children: [
+                  const Icon(Icons.download_for_offline_rounded, color: kGold, size: 20),
+                  const SizedBox(width: 8),
+                  const Text('اللي جاي من الكمبيوتر', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted))),
+                  const Icon(Icons.chevron_left_rounded, color: kMuted, size: 18),
+                ]),
+                if (p != null) Padding(padding: const EdgeInsets.only(top: 6), child: LinearProgressIndicator(value: p, minHeight: 4)),
+              ]),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+String fmtAgo(int ms) {
+  final d = DateTime.fromMillisecondsSinceEpoch(ms);
+  final now = DateTime.now();
+  final hm = '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+  if (d.year == now.year && d.month == now.month && d.day == now.day) return hm;
+  return '${d.day}/${d.month} $hm';
+}
+
+class PcInboxPage extends StatelessWidget {
+  const PcInboxPage({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('اللي جاي من الكمبيوتر'), actions: [
+        IconButton(
+            tooltip: 'امسح السجل (الملفات نفسها بتفضل في التنزيلات)',
+            icon: const Icon(Icons.delete_sweep_rounded),
+            onPressed: () async {
+              if (await confirm(context, 'تمسح السجل؟ الملفات نفسها هتفضل في التنزيلات ← A2R')) await PcInbox.clearHistory();
+            }),
+      ]),
+      body: AnimatedBuilder(
+        animation: Listenable.merge([PcInbox.status, PcInbox.progress, PcInbox.rev]),
+        builder: (context, _) {
+          final h = PcInbox.history;
+          final p = PcInbox.progress.value;
+          return ListView(padding: const EdgeInsets.all(12), children: [
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.desktop_windows_rounded, color: kGold),
+                title: Text(PcInbox.status.value.isEmpty ? 'مستني ملفات من الكمبيوتر' : PcInbox.status.value, style: const TextStyle(fontSize: 14)),
+                subtitle: p != null
+                    ? Padding(padding: const EdgeInsets.only(top: 6), child: LinearProgressIndicator(value: p))
+                    : const Text('على الكمبيوتر: اسحب أي ملف على شباك A2R PC أو دوس «اختار ملف». بيتحفظ في التنزيلات ← A2R. '
+                        'وA2R Home مقفول: بيشيك كل ربع ساعة تقريبًا على واي فاي البيت (الملفات الكبيرة أكتر من 25 ميجا بتستنى لحد ما تفتح التطبيق).',
+                        style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
+              ),
+            ),
+            if (h.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('لسه مفيش ملفات وصلت', style: TextStyle(color: kMuted)))),
+            for (final e in h)
+              Card(
+                child: ListTile(
+                  leading: Icon(e.state == 'ok' ? Icons.insert_drive_file_rounded : Icons.error_outline_rounded, color: e.state == 'ok' ? kGold : kBad),
+                  title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text('${fmtBytes(e.size)} • ${fmtAgo(e.at)}${e.state == 'ok' ? '' : ' • ${e.err}'}', style: const TextStyle(fontSize: 12, color: kMuted)),
+                  trailing: e.state == 'ok' ? const Icon(Icons.open_in_new_rounded, size: 18) : null,
+                  onTap: e.state == 'ok' ? () => PcInbox.open(context, e) : null,
+                ),
+              ),
+          ]);
+        },
+      ),
+    );
+  }
 }
 
 class PcSaved {
@@ -14710,6 +15238,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
     try {
       final n = await c.pair(code);
       await PcSaved.put(host, n, c.token!);
+      unawaited(PcInbox.afterPair()); // v2.0: يبدأ يستقبل ملفات
       pc?.close();
       setState(() {
         pc = c;
@@ -14733,6 +15262,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
   Future<void> unpair() async {
     if (!await confirm(context, 'تلغي الربط مع $name؟')) return;
     await PcSaved.clear();
+    unawaited(PcInbox.rearm());
     pc?.close();
     setState(() {
       pc = null;
@@ -14784,6 +15314,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
           ),
         ),
       ),
+      const PcInboxBar(), // v2.0: اللي جاي من الكمبيوتر
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: SegmentedButton<int>(
@@ -14818,7 +15349,8 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
             const Text(
                 '1) نزّل A2R-PC.exe على الكمبيوتر (من صفحة Releases في GitHub) وشغّله.\n'
                 '2) لو ويندوز سأل عن الجدار الناري (Firewall) اختار "Private networks" ووافق.\n'
-                '3) الكمبيوتر والموبايل على نفس الراوتر — دوّر واكتب الكود اللي ظاهر في الشباك.',
+                '3) الكمبيوتر والموبايل على نفس الراوتر — دوّر واكتب الكود اللي ظاهر في الشباك.\n'
+                'الربط مرة واحدة بس: بعد كده الموبايل بيلاقي الكمبيوتر لوحده، وأي ملف تسحبه على شباك A2R PC بيوصل هنا في التنزيلات ← A2R.',
                 style: TextStyle(fontSize: 13, color: kMuted, height: 1.6)),
             const SizedBox(height: 10),
             Row(children: [
