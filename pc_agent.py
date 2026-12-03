@@ -7,8 +7,11 @@
 - بيقبل بس أجهزة من الشبكة الداخلية (192.168.x / 10.x / 172.16-31.x).
 - الملفات اللي جاية من الموبايل بتتحفظ في Downloads\\A2R.
 - v1.4: استهلاك النت لكل كارت شبكة في اليوم + المواقع (كاش DNS + تاريخ كروم/إيدج) لشاشة «استهلاك الأجهزة».
+- v2.0: شكل جديد (PySide6) + ابعت أي ملف للموبايل بالسحب والإفلات أو «اختار ملف» (الصادر — A2R Home بيسحبه
+  على واي فاي البيت) + الكود بيظهر مرة واحدة بس (بعد أول ربط بيستخبى، و«اربط موبايل جديد» بيفتحه) + التشغيل مع ويندوز
+  بيتفعّل لوحده أول مرة.
 
-مكتبات: stdlib + mss + Pillow (الاتنين بيتجمعوا جوه الـ exe).
+مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe).
 """
 import io
 import ipaddress
@@ -25,7 +28,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote
 
-VERSION = "1.4"
+VERSION = "2.0"
 HTTP_PORT = 47800
 UDP_PORT = 47801
 IS_WIN = sys.platform == "win32"
@@ -95,6 +98,7 @@ class Pairing:
         self.tokens = dict(tokens or {})  # token -> اسم الجهاز
         self.bad = 0
         self.locked_until = 0.0
+        self.open_until = 0.0  # v2.0: بعد أول ربط الكود بيتقفل إلا لو دوست «اربط موبايل جديد»
         self.lock = threading.Lock()
         self.new_code()
 
@@ -105,11 +109,42 @@ class Pairing:
     def locked(self):
         return self.now() < self.locked_until
 
+    def is_open(self):
+        """الربط مفتوح؟ لو مفيش ولا موبايل مربوط: آه دايمًا. غير كده: بس بعد «اربط موبايل جديد» (10 دقايق)."""
+        return not self.tokens or self.now() < self.open_until
+
+    def open_new(self, seconds=600):
+        with self.lock:
+            self.open_until = self.now() + seconds
+            self.bad = 0
+            self.new_code()
+
+    def close_new(self):
+        with self.lock:
+            self.open_until = 0.0
+
+    def rename(self, token, name):
+        """A2R Home بيبعت اسم الموبايل (مثلاً vivo V2529) — نحدّث الاسم اللي ظاهر في الشباك. بيرجع True لو اتغير."""
+        name = re.sub(r"[\x00-\x1f]", "", str(name or "")).strip()[:60]
+        if not name:
+            return False
+        with self.lock:
+            if token in self.tokens and self.tokens[token] != name:
+                self.tokens[token] = name
+                return True
+        return False
+
+    def forget(self, token):
+        with self.lock:
+            self.tokens.pop(token, None)
+
     def pair(self, code, device):
         """بيرجع (token, error)"""
         with self.lock:
             if self.locked():
                 return None, "locked:%d" % int(self.locked_until - self.now() + 1)
+            if self.tokens and self.now() >= self.open_until:
+                return None, "pair_closed"
             if not secrets.compare_digest(str(code).strip(), self.code):
                 self.bad += 1
                 if self.bad >= self.max_bad:
@@ -122,6 +157,7 @@ class Pairing:
             t = secrets.token_hex(24)
             self.tokens[t] = (device or "phone")[:60]
             self.new_code()  # كل ربط بكود جديد
+            self.open_until = 0.0  # v2.0: الكود بيستخبى بعد الربط
             return t, None
 
     def ok(self, token):
@@ -939,10 +975,312 @@ class State:
     shutdown_at = None  # وقت الإطفاء المتجدول (epoch)
     show_req = False
     opened = []  # للاختبارات
+    outbox = None  # v2.0: الصادر للموبايل
+    seen = {}  # token -> آخر مرة الموبايل كلّم الكمبيوتر (للنقطة الخضرا)
+    toasts = queue.Queue()  # (عنوان، نص) لرسايل جنب الساعة
 
 
 def log(msg):
     State.events.put(time.strftime("%H:%M:%S ") + msg)
+
+
+# ---------------------------------------------------------------- v2.0: ابعت للموبايل (صندوق صادر — الموبايل هو اللي بيسحب)
+# الموبايل مفيهوش سيرفر، فالكمبيوتر بيحط الملف في «الصادر» وA2R Home بيسأل (/outbox) وينزّله (/outbox/file)
+# ويقول وصل (/outbox/done). كله على شبكة البيت بس وبنفس توكن الربط.
+OUTBOX_FILE = os.path.join(APP_DIR, "outbox.json")
+OUTBOX_TMP = os.path.join(APP_DIR, "outbox_tmp")
+OUTBOX_KEEP = 60
+OPEN_STATES = ("queued", "sending")
+
+
+def fmt_size(n):
+    n = float(n or 0)
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return ("%d %s" % (n, u)) if u == "B" else ("%.1f %s" % (n, u))
+        n /= 1024.0
+    return "%d B" % n
+
+
+def parse_range(h, size):
+    """Range: bytes=N-  → N (أو 0). بيرجع None لو البداية بعد آخر الملف."""
+    m = re.match(r"^\s*bytes=(\d+)-\s*$", h or "")
+    if not m:
+        return 0
+    s = int(m.group(1))
+    return s if s <= size else None
+
+
+class Outbox:
+    def __init__(self, path=None, now=time.time):
+        self.path = path
+        self.now = now
+        self.items = []
+        self.cond = threading.Condition()
+        self.changed = 0  # بيزيد مع أي تغيير (للشباك)
+        self.load()
+
+    # ---- حفظ
+    def load(self):
+        if not self.path:
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            self.items = [x for x in d if isinstance(x, dict) and x.get("id")] if isinstance(d, list) else []
+            for x in self.items:
+                if x.get("state") in ("sending", "preparing"):
+                    x["state"] = "queued" if x.get("path") else "failed"
+        except Exception:
+            self.items = []
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.items, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def _touch(self):
+        self.changed += 1
+        self.cond.notify_all()
+        self.save()
+
+    # ---- إضافة
+    def add(self, path, target="*", name=None, tmp=False):
+        st = os.stat(path)
+        it = {"id": secrets.token_hex(8), "path": path, "name": name or os.path.basename(path), "size": st.st_size,
+              "mtime": int(st.st_mtime), "target": target or "*", "got": [], "state": "queued", "sent": 0,
+              "created": int(self.now()), "done_at": 0, "err": "", "tmp": bool(tmp)}
+        with self.cond:
+            self.items.insert(0, it)
+            self._trim()
+            self._touch()
+        return it
+
+    def add_placeholder(self, name, target="*"):
+        """فولدر بيتضغط — بيظهر «بيتجهز» لحد ما الـ zip يخلص"""
+        it = {"id": secrets.token_hex(8), "path": "", "name": name, "size": 0, "mtime": 0, "target": target or "*",
+              "got": [], "state": "preparing", "sent": 0, "created": int(self.now()), "done_at": 0, "err": "", "tmp": True}
+        with self.cond:
+            self.items.insert(0, it)
+            self._trim()
+            self._touch()
+        return it
+
+    def ready(self, iid, path):
+        with self.cond:
+            it = self._get(iid)
+            if not it:
+                return
+            if it["state"] == "cancelled":
+                _rm_quiet(path)
+                return
+            st = os.stat(path)
+            it.update(path=path, size=st.st_size, mtime=int(st.st_mtime), state="queued")
+            self._touch()
+
+    def fail(self, iid, err):
+        with self.cond:
+            it = self._get(iid)
+            if it and it["state"] not in ("done", "cancelled"):
+                it.update(state="failed", err=err)
+                self._cleanup(it)
+                self._touch()
+
+    def _trim(self):
+        keep, old = [], []
+        for x in self.items:
+            (keep if (x["state"] in OPEN_STATES + ("preparing",) or len(keep) < OUTBOX_KEEP) else old).append(x)
+        for x in old:
+            self._cleanup(x)
+        self.items = keep
+
+    def _cleanup(self, it):
+        if it.get("tmp") and it.get("path"):
+            _rm_quiet(it["path"])
+
+    def _get(self, iid):
+        for x in self.items:
+            if x["id"] == iid:
+                return x
+        return None
+
+    def get(self, iid):
+        with self.cond:
+            x = self._get(iid)
+            return dict(x) if x else None
+
+    def snapshot(self):
+        with self.cond:
+            return [dict(x) for x in self.items]
+
+    # ---- الموبايل
+    def _valid(self, it):
+        """الملف لسه موجود وزي ما كان؟ (لو اتغير بعد ما اتحط بنوقفه بدل ما نبعت نسخة غلط)"""
+        p = it.get("path") or ""
+        try:
+            st = os.stat(p)
+        except OSError:
+            it.update(state="failed", err="الملف اتمسح أو اتنقل من مكانه")
+            return False
+        if st.st_size != it["size"] or int(st.st_mtime) != it["mtime"]:
+            it.update(state="failed", err="الملف اتغير بعد ما اتحط — حطه تاني")
+            return False
+        return True
+
+    def pending_for(self, token):
+        out, bad = [], False
+        with self.cond:
+            for it in reversed(self.items):  # الأقدم الأول
+                if it["state"] not in OPEN_STATES or token in it["got"]:
+                    continue
+                if it["target"] not in ("*", token):
+                    continue
+                if not self._valid(it):
+                    bad = True
+                    continue
+                out.append({"id": it["id"], "name": it["name"], "size": it["size"], "mtime": it["mtime"]})
+            if bad:
+                self._touch()
+        return out
+
+    def wait_for(self, token, wait_s):
+        end = self.now() + max(0.0, min(float(wait_s), 30.0))
+        while True:
+            p = self.pending_for(token)
+            left = end - self.now()
+            if p or left <= 0:
+                return p
+            with self.cond:
+                self.cond.wait(min(left, 5.0))
+
+    def for_token(self, iid, token):
+        with self.cond:
+            it = self._get(iid)
+            if not it or it["state"] not in OPEN_STATES or it["target"] not in ("*", token) or token in it["got"]:
+                return None
+            if not self._valid(it):
+                self._touch()
+                return None
+            return dict(it)
+
+    def progress(self, iid, sent, sending=True):
+        with self.cond:
+            it = self._get(iid)
+            if not it or it["state"] not in OPEN_STATES:
+                return
+            it["sent"] = int(sent)
+            it["state"] = "sending" if sending else "queued"
+            self.changed += 1  # من غير حفظ كل شوية
+
+    def done(self, iid, token, ok=True, err="", tokens=()):
+        with self.cond:
+            it = self._get(iid)
+            if not it:
+                return False
+            if not ok:
+                if it["state"] in OPEN_STATES:
+                    it.update(state="failed", err=(err or "الموبايل مقدرش يحفظه")[:120])
+                    self._cleanup(it)
+                    self._touch()
+                return True
+            if token not in it["got"]:
+                it["got"].append(token)
+            all_tok = set(tokens) or {token}
+            if it["target"] == token or (it["target"] == "*" and all_tok <= set(it["got"])) or it["target"] not in all_tok | {"*"}:
+                it.update(state="done", sent=it["size"], done_at=int(self.now()))
+                self._cleanup(it)
+            else:
+                it["state"] = "queued"
+            self._touch()
+            return True
+
+    # ---- من الشباك
+    def cancel(self, iid):
+        with self.cond:
+            it = self._get(iid)
+            if it and it["state"] in OPEN_STATES + ("preparing",):
+                it["state"] = "cancelled"
+                self._cleanup(it)
+                self._touch()
+
+    def retry(self, iid):
+        with self.cond:
+            it = self._get(iid)
+            if it and it["state"] in ("failed", "cancelled") and it.get("path") and os.path.exists(it["path"]):
+                st = os.stat(it["path"])
+                it.update(state="queued", err="", sent=0, got=[], size=st.st_size, mtime=int(st.st_mtime))
+                self._touch()
+                return True
+            return False
+
+    def clear_finished(self):
+        with self.cond:
+            keep = []
+            for x in self.items:
+                if x["state"] in OPEN_STATES + ("preparing",):
+                    keep.append(x)
+                else:
+                    self._cleanup(x)
+            self.items = keep
+            self._touch()
+
+
+def _rm_quiet(p):
+    try:
+        if p and os.path.isfile(p):
+            os.remove(p)
+    except OSError:
+        pass
+
+
+def zip_folder(folder, dst_dir=None):
+    """فولدر → ملف zip واحد (في فولدر مؤقت بتاع البرنامج) علشان يتبعت مرة واحدة"""
+    import zipfile
+    dst_dir = dst_dir or OUTBOX_TMP
+    os.makedirs(dst_dir, exist_ok=True)
+    base = safe_name(os.path.basename(os.path.normpath(folder)) or "folder")
+    dst = unique_path(dst_dir, base + ".zip")
+    root = os.path.dirname(os.path.normpath(folder))
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        for d, _dirs, files in os.walk(folder):
+            for fn in files:
+                full = os.path.join(d, fn)
+                try:
+                    z.write(full, os.path.relpath(full, root))
+                except OSError:
+                    pass
+    return dst
+
+
+def queue_paths(outbox, paths, target="*", on_err=None):
+    """ملفات/فولدرات اتسحبت على الشباك أو اتختارت → الصادر. الفولدر بيتضغط في الخلفية."""
+    n = 0
+    for p in paths:
+        p = os.path.normpath(p)
+        if os.path.isfile(p):
+            outbox.add(p, target)
+            n += 1
+        elif os.path.isdir(p):
+            ph = outbox.add_placeholder(os.path.basename(p) + ".zip", target)
+            n += 1
+
+            def work(src=p, iid=ph["id"]):
+                try:
+                    outbox.ready(iid, zip_folder(src))
+                except Exception as e:
+                    outbox.fail(iid, "مقدرتش أضغط الفولدر: %s" % e)
+                    if on_err:
+                        on_err(str(e))
+
+            threading.Thread(target=work, daemon=True).start()
+    return n
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -977,10 +1315,18 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if self.path.startswith("/pair") or self.path.startswith("/hello"):
             return True
-        if not State.pairing.ok(self.headers.get("X-A2R-Token", "")):
+        tok = self.headers.get("X-A2R-Token", "")
+        if not State.pairing.ok(tok):
             self._json(401, {"error": "need_pair"})
             return False
+        State.seen[tok] = time.time()
+        dev = self.headers.get("X-A2R-Device", "")
+        if dev and State.pairing.rename(tok, dev):
+            save_tokens(State.pairing.tokens)
         return True
+
+    def _tok(self):
+        return self.headers.get("X-A2R-Token", "")
 
     def do_GET(self):
         if not self._guard():
@@ -1022,6 +1368,14 @@ class Handler(BaseHTTPRequestHandler):
                 if data is not None:
                     self.wfile.write(data)
                 return
+            if u.path == "/outbox":
+                # v2.0: A2R Home بيسأل «فيه حاجة ليا؟» — بيستنى لحد 25 ثانية لو مفيش (long-poll)
+                w = q.get("wait", "0")
+                wait = float(w) if re.match(r"^\d{1,2}(\.\d+)?$", w) else 0.0
+                items = State.outbox.wait_for(self._tok(), wait)
+                return self._json(200, {"items": items, "v": VERSION, "name": socket.gethostname()})
+            if u.path == "/outbox/file":
+                return self._outbox_file(q.get("id", ""))
             if u.path == "/files":
                 p = q.get("path") or RECV_DIR
                 os.makedirs(RECV_DIR, exist_ok=True)
@@ -1056,6 +1410,41 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _outbox_file(self, iid):
+        it = State.outbox.for_token(iid, self._tok())
+        if not it:
+            return self._json(410, {"error": "gone"})
+        size = it["size"]
+        start = parse_range(self.headers.get("Range"), size)
+        if start is None:
+            return self._json(416, {"error": "bad_range"})
+        self.send_response(206 if start else 200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size - start))
+        self.send_header("Accept-Ranges", "bytes")
+        if start:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, max(start, size - 1), size))
+        self.send_header("X-A2R-Size", str(size))
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(it["name"]))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        sent, last = start, 0.0
+        try:
+            with open(it["path"], "rb") as f:
+                f.seek(start)
+                while sent < size:
+                    b = f.read(min(256 * 1024, size - sent))
+                    if not b:
+                        break
+                    self.wfile.write(b)
+                    sent += len(b)
+                    if time.time() - last > 0.3:
+                        last = time.time()
+                        State.outbox.progress(iid, sent)
+        finally:
+            State.outbox.progress(iid, sent, sending=sent >= size)
+        return None
+
     def do_POST(self):
         if not self._guard():
             return
@@ -1065,6 +1454,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/pair":
                 d = json.loads(self._body(4096) or b"{}")
                 tok, err = State.pairing.pair(d.get("code", ""), d.get("device", ""))
+                if err == "pair_closed":
+                    log("موبايل بيحاول يتربط (%s) — لو ده موبايلك دوس «اربط موبايل جديد»" % self.client_address[0])
+                    State.toasts.put(("موبايل بيحاول يتربط", "لو ده موبايلك: افتح الشباك ← الربط والأجهزة ← «اربط موبايل جديد»"))
+                    return self._json(403, {"error": err})
                 if err:
                     log("كود غلط من " + self.client_address[0])
                     return self._json(403, {"error": err})
@@ -1141,6 +1534,19 @@ class Handler(BaseHTTPRequestHandler):
                 log("فتح لينك: " + url[:80])
                 open_url(url)
                 return self._json(200, {"ok": True})
+            if u.path == "/outbox/done":
+                d = json.loads(self._body(4096) or b"{}")
+                iid = str(d.get("id", ""))
+                it = State.outbox.get(iid)
+                if not it or not State.outbox.done(iid, self._tok(), d.get("ok") is not False, str(d.get("err") or ""),
+                                                    tokens=list(State.pairing.tokens)):
+                    return self._json(404, {"error": "not_found"})
+                if d.get("ok") is not False:
+                    log("وصل للموبايل ✓ " + it["name"])
+                    State.toasts.put(("وصل للموبايل ✓", it["name"]))
+                else:
+                    log("الموبايل مقدرش يحفظ %s: %s" % (it["name"], d.get("err") or ""))
+                return self._json(200, {"ok": True})
             if u.path == "/upload":
                 n = int(self.headers.get("Content-Length") or 0)
                 if n <= 0 or n > MAX_UPLOAD:
@@ -1161,6 +1567,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "incomplete"})
                 os.replace(part, dst)
                 log("وصل من الموبايل: " + os.path.basename(dst))
+                State.toasts.put(("وصل من الموبايل", os.path.basename(dst)))
                 return self._json(200, {"ok": True, "path": dst})
             self._json(404, {"error": "no_route"})
         except ValueError as e:
@@ -1593,15 +2000,808 @@ def startup_set(on):
                 pass
 
 
-def tray_image():
-    from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((2, 2, 62, 62), 14, fill=(20, 23, 29, 255))
-    d.rectangle((14, 18, 50, 40), outline=(233, 185, 73, 255), width=4)
-    d.rectangle((28, 42, 36, 48), fill=(233, 185, 73, 255))
-    d.rectangle((20, 48, 44, 52), fill=(233, 185, 73, 255))
-    return img
+# ---------------------------------------------------------------- v2.0: الإعدادات + الأيقونة
+SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(d):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, SETTINGS_FILE)
+    except Exception:
+        pass
+
+
+def first_run_autostart(settings, getter=None, setter=None):
+    """أول تشغيل لـ 2.0: التشغيل مع ويندوز بيتفعّل لوحده (مرة واحدة بس — لو قفلته بإيدك بعد كده بيفضل مقفول).
+    ولو كان متفعّل والـ exe اتنقل/اتغير اسمه: نحدّث المسار."""
+    getter = getter or startup_get
+    setter = setter or startup_set
+    changed = False
+    if not settings.get("autostart_init"):
+        settings["autostart_init"] = True
+        changed = True
+        try:
+            setter(True)
+        except Exception:
+            pass
+    elif getter():
+        try:
+            setter(True)  # نفس القيمة بالمسار الحالي
+        except Exception:
+            pass
+    return changed
+
+
+def resource_path(name):
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, name)
+
+
+def ext_badge(name):
+    e = os.path.splitext(name)[1][1:].upper()
+    return (e or "FILE")[:4]
+
+
+def item_status(it, now=None):
+    """النص اللي تحت اسم الملف في الشباك"""
+    st = it.get("state")
+    if st == "preparing":
+        return "بيتجهز (بيتضغط)…", "muted"
+    if st == "queued":
+        if it.get("sent"):
+            return "اتقطع — هيكمل لوحده %d%%" % int(100 * it["sent"] / max(1, it["size"])), "muted"
+        return "مستني الموبايل", "muted"
+    if st == "sending":
+        if it["size"] and it.get("sent", 0) >= it["size"]:
+            return "بيتحفظ على الموبايل…", "gold"
+        return "بيتنزل %d%%" % int(100 * it.get("sent", 0) / max(1, it["size"])), "gold"
+    if st == "done":
+        return "وصل ✓ " + time.strftime("%H:%M", time.localtime(it.get("done_at") or time.time())), "ok"
+    if st == "cancelled":
+        return "اتلغى", "muted"
+    return "فشل: " + (it.get("err") or "؟"), "bad"
+
+
+def online_phones(tokens, seen, now, window=75):
+    """الموبايلات اللي كلّمت الكمبيوتر في آخر دقيقة وربع (A2R Home بيسأل كل 25 ثانية وهو مفتوح)"""
+    return [tokens[t] for t, ts in seen.items() if t in tokens and now - ts <= window]
+
+
+GOLD = "#E8B23E"
+QSS = """
+* { font-family: 'Segoe UI', 'Noto Sans Arabic', 'Noto Sans'; color: #F2F2F2; }
+QWidget#root { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #1A1D26, stop:0.65 #161922, stop:1 #2A2418); }
+QLabel#title { font-size: 22px; font-weight: 800; }
+QLabel#sub { color: #A8AEBB; font-size: 12px; }
+QLabel#muted { color: #A8AEBB; }
+QLabel#h2 { color: #C9CED8; font-size: 14px; font-weight: 700; }
+QLabel#code { color: #E8B23E; font-size: 40px; font-weight: 800; letter-spacing: 6px; font-family: 'Consolas', 'DejaVu Sans Mono'; }
+QFrame#pill { background: #1E222C; border: 1px solid #333846; border-radius: 19px; }
+QFrame#tabs { background: #1E222C; border: 1px solid #2C313C; border-radius: 16px; }
+QPushButton#tab { background: transparent; border: 1px solid transparent; border-radius: 12px; padding: 9px; font-size: 15px; color: #B9BFCB; }
+QPushButton#tab:checked { background: rgba(232,178,62,0.16); border: 1px solid rgba(232,178,62,0.75); color: #F0C35A; font-weight: 800; }
+QPushButton#tab:hover:!checked { background: rgba(255,255,255,0.04); }
+QPushButton#gold { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #F4C556, stop:1 #E0A632); color: #1A1405; border: none;
+  border-radius: 14px; padding: 11px 26px; font-size: 16px; font-weight: 800; }
+QPushButton#gold:hover { background: #F6CD67; }
+QPushButton#ghost { background: #1E222C; border: 1px solid #3A4050; border-radius: 12px; padding: 8px 16px; font-size: 13px; }
+QPushButton#ghost:hover { border-color: #E8B23E; }
+QPushButton#link { background: transparent; border: none; color: #F0C35A; font-weight: 700; font-size: 13px; }
+QPushButton#danger { background: transparent; border: 1px solid #7A3B34; color: #FF8A7A; border-radius: 12px; padding: 8px 16px; }
+QPushButton#x { background: transparent; border: none; color: #8A90A0; font-size: 14px; padding: 2px 6px; }
+QPushButton#x:hover { color: #FF8A7A; }
+QComboBox { background: #1A1D26; border: 1px solid #3A4050; border-radius: 14px; padding: 9px 14px; font-size: 14px; min-width: 190px; }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox QAbstractItemView { background: #1E222C; border: 1px solid #3A4050; selection-background-color: rgba(232,178,62,0.25); }
+QFrame#tile { background: #1E222C; border: 1px solid #2E3340; border-radius: 16px; }
+QFrame#card { background: #1E222C; border: 1px solid #2E3340; border-radius: 16px; }
+QLabel#badge { background: #3A3222; color: #F0C35A; border-radius: 10px; font-weight: 800; font-size: 12px; padding: 0 4px; }
+QProgressBar { background: #2C313C; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }
+QProgressBar::chunk { background: #E8B23E; border-radius: 3px; }
+QCheckBox { font-size: 14px; spacing: 10px; }
+QCheckBox::indicator { width: 40px; height: 22px; border-radius: 11px; background: #3A4050; }
+QCheckBox::indicator:checked { background: #E8B23E; }
+QScrollArea { background: transparent; border: none; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QToolTip { background: #1E222C; color: #F2F2F2; border: 1px solid #3A4050; }
+"""
+
+
+def make_icon_pixmap(QtGui, QtCore, size=256):
+    """لو app.ico مش موجود: نفس الأيقونة رقم 3 مرسومة (شاشة A2R + موبايل + سهم)"""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    s = size / 256.0
+    g = QtGui.QLinearGradient(0, 0, 0, size)
+    g.setColorAt(0, QtGui.QColor("#262B38"))
+    g.setColorAt(1, QtGui.QColor("#12141B"))
+    p.setBrush(g)
+    p.setPen(QtCore.Qt.NoPen)
+    p.drawRoundedRect(QtCore.QRectF(4 * s, 4 * s, 248 * s, 248 * s), 56 * s, 56 * s)
+    gold = QtGui.QColor(GOLD)
+    p.setBrush(gold)
+    p.drawRoundedRect(QtCore.QRectF(30 * s, 62 * s, 132 * s, 92 * s), 12 * s, 12 * s)
+    p.setBrush(QtGui.QColor("#161922"))
+    p.drawRoundedRect(QtCore.QRectF(42 * s, 74 * s, 108 * s, 68 * s), 6 * s, 6 * s)
+    p.setBrush(gold)
+    p.drawRect(QtCore.QRectF(84 * s, 154 * s, 24 * s, 18 * s))
+    p.drawRoundedRect(QtCore.QRectF(62 * s, 170 * s, 68 * s, 10 * s), 5 * s, 5 * s)
+    p.drawRoundedRect(QtCore.QRectF(176 * s, 108 * s, 52 * s, 92 * s), 12 * s, 12 * s)
+    p.setBrush(QtGui.QColor("#161922"))
+    p.drawRoundedRect(QtCore.QRectF(184 * s, 118 * s, 36 * s, 64 * s), 4 * s, 4 * s)
+    pen = QtGui.QPen(gold, 9 * s, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(QtCore.Qt.NoBrush)
+    path = QtGui.QPainterPath(QtCore.QPointF(168 * s, 60 * s))
+    path.quadTo(QtCore.QPointF(206 * s, 58 * s), QtCore.QPointF(204 * s, 96 * s))
+    p.drawPath(path)
+    p.drawLine(QtCore.QPointF(204 * s, 98 * s), QtCore.QPointF(192 * s, 86 * s))
+    p.drawLine(QtCore.QPointF(204 * s, 98 * s), QtCore.QPointF(216 * s, 86 * s))
+    f = QtGui.QFont("Segoe UI", max(6, int(30 * s)))
+    f.setBold(True)
+    f.setPixelSize(max(8, int(36 * s)))
+    p.setFont(f)
+    p.setPen(gold)
+    p.drawText(QtCore.QRectF(42 * s, 74 * s, 108 * s, 68 * s), QtCore.Qt.AlignCenter, "A2R")
+    p.end()
+    return pm
+
+
+def app_icon(QtGui, QtCore):
+    for n in ("app.ico", "icon.png"):
+        p = resource_path(n)
+        if os.path.exists(p):
+            ic = QtGui.QIcon(p)
+            if not ic.isNull():
+                return ic
+    return QtGui.QIcon(make_icon_pixmap(QtGui, QtCore))
+
+
+def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
+    """الشباك الجديد (شكل 2): حالة الاتصال فوق + 3 تابات + دايرة السحب + آخر الملفات كمربعات"""
+    Qt = QtCore.Qt
+    icon = app_icon(QtGui, QtCore)
+    settings = load_settings()
+
+    class DropCircle(QtWidgets.QWidget):
+        dropped = QtCore.Signal(list)
+        clicked = QtCore.Signal()
+
+        def __init__(self):
+            super().__init__()
+            self.setAcceptDrops(True)
+            self.hot = False
+            self.setMinimumSize(230, 230)
+            self.setCursor(Qt.PointingHandCursor)
+            self.setToolTip("اسحب ملف أو فولدر هنا — أو دوس علشان تختار")
+
+        def dragEnterEvent(self, e):
+            if e.mimeData().hasUrls():
+                e.acceptProposedAction()
+                self.hot = True
+                self.update()
+
+        def dragMoveEvent(self, e):
+            if e.mimeData().hasUrls():
+                e.acceptProposedAction()
+
+        def dragLeaveEvent(self, e):
+            self.hot = False
+            self.update()
+
+        def dropEvent(self, e):
+            self.hot = False
+            self.update()
+            paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                e.acceptProposedAction()
+                self.dropped.emit(paths)
+
+        def mouseReleaseEvent(self, e):
+            if e.button() == Qt.LeftButton:
+                self.clicked.emit()
+
+        def paintEvent(self, e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            d = min(self.width(), self.height()) - 8
+            cx, cy = self.width() / 2.0, self.height() / 2.0
+            gold = QtGui.QColor(GOLD)
+            glow = QtGui.QRadialGradient(cx, cy, d / 2)
+            glow.setColorAt(0.55, QtGui.QColor(0, 0, 0, 0))
+            glow.setColorAt(1.0, QtGui.QColor(232, 178, 62, 60 if self.hot else 18))
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QtCore.QPointF(cx, cy), d / 2, d / 2)
+            pen = QtGui.QPen(gold, 3 if self.hot else 2.4)
+            if not self.hot:
+                pen.setDashPattern([4, 3])
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QtCore.QPointF(cx, cy), d / 2 - 2, d / 2 - 2)
+            r2 = d * 0.355
+            p.setPen(QtGui.QPen(QtGui.QColor("#343A48"), 1.2))
+            p.setBrush(QtGui.QColor("#232834" if self.hot else "#1C2029"))
+            p.drawEllipse(QtCore.QPointF(cx, cy), r2, r2)
+            # أيقونة موبايل + سهم لتحت
+            w, h = 24, 40
+            ph = QtCore.QRectF(cx - w / 2, cy - r2 * 0.70, w, h)
+            p.setPen(QtGui.QPen(gold, 3.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(ph, 5, 5)
+            p.drawLine(QtCore.QPointF(cx, ph.top() + 8), QtCore.QPointF(cx, ph.bottom() - 12))
+            p.drawLine(QtCore.QPointF(cx, ph.bottom() - 11), QtCore.QPointF(cx - 6, ph.bottom() - 17))
+            p.drawLine(QtCore.QPointF(cx, ph.bottom() - 11), QtCore.QPointF(cx + 6, ph.bottom() - 17))
+            f = QtGui.QFont(self.font())
+            f.setPixelSize(17)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QtGui.QColor("#F4F4F4"))
+            txt = "سيبه هنا ✓" if self.hot else "اسحب أي ملف هنا\nيتبعت للموبايل"
+            p.drawText(QtCore.QRectF(cx - r2, ph.bottom() + 8, 2 * r2, cy + r2 - ph.bottom()), Qt.AlignHCenter | Qt.AlignTop, txt)
+            p.end()
+
+    class Tile(QtWidgets.QFrame):
+        def __init__(self, win):
+            super().__init__()
+            self.win = win
+            self.iid = None
+            self.setObjectName("tile")
+            self.setMinimumHeight(74)
+            lay = QtWidgets.QHBoxLayout(self)
+            lay.setContentsMargins(12, 10, 10, 10)
+            lay.setSpacing(10)
+            self.badge = QtWidgets.QLabel()
+            self.badge.setObjectName("badge")
+            self.badge.setFixedSize(46, 46)
+            self.badge.setAlignment(Qt.AlignCenter)
+            lay.addWidget(self.badge)
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(4)
+            self.name = QtWidgets.QLabel()
+            self.name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+            self.name.setStyleSheet("font-weight:700; font-size:13px;")
+            self.bar = QtWidgets.QProgressBar()
+            self.bar.setTextVisible(False)
+            self.bar.setRange(0, 1000)
+            self.st = QtWidgets.QLabel()
+            self.st.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+            self.st.setStyleSheet("font-size:12px;")
+            col.addWidget(self.name)
+            col.addWidget(self.bar)
+            col.addWidget(self.st)
+            lay.addLayout(col, 1)
+            self.x = QtWidgets.QPushButton("✕")
+            self.x.setObjectName("x")
+            self.x.setCursor(Qt.PointingHandCursor)
+            self.x.clicked.connect(self._x)
+            lay.addWidget(self.x, 0, Qt.AlignTop)
+
+        def _elide(self):
+            fm = QtGui.QFontMetrics(self.name.font())
+            w = max(60, self.name.width() - 4)
+            self.name.setText(fm.elidedText(getattr(self, "full", ""), Qt.ElideMiddle, w))
+
+        def resizeEvent(self, e):
+            super().resizeEvent(e)
+            self._elide()
+
+        def _x(self):
+            it = State.outbox.get(self.iid) if self.iid else None
+            if not it:
+                return
+            if it["state"] in ("failed", "cancelled"):
+                if State.outbox.retry(self.iid):
+                    return
+            State.outbox.cancel(self.iid)
+
+        def show_item(self, it):
+            self.iid = it["id"]
+            self.badge.setText(ext_badge(it["name"]))
+            nm = it["name"]
+            self.full = nm
+            self._elide()
+            self.name.setToolTip("%s\n%s" % (nm, fmt_size(it["size"])))
+            txt, kind = item_status(it)
+            col = {"ok": "#5BD38E", "bad": "#FF8A7A", "gold": "#F0C35A"}.get(kind, "#A8AEBB")
+            self.st.setText(txt)
+            self.st.setStyleSheet("font-size:12px; color:%s;" % col)
+            self.st.setToolTip(txt)
+            show_bar = it["state"] in ("sending", "queued") and it.get("sent", 0) > 0
+            self.bar.setVisible(show_bar)
+            if show_bar:
+                self.bar.setValue(int(1000 * it["sent"] / max(1, it["size"])))
+            if it["state"] in ("failed", "cancelled") and it.get("path"):
+                self.x.setText("↻")
+                self.x.setToolTip("ابعته تاني")
+            elif it["state"] in ("queued", "sending", "preparing"):
+                self.x.setText("✕")
+                self.x.setToolTip("الغي")
+            else:
+                self.x.setText("")
+                self.x.setToolTip("")
+            self.x.setEnabled(bool(self.x.text()))
+
+    class Win(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setObjectName("root")
+            self.setWindowTitle("A2R PC")
+            self.setWindowIcon(icon)
+            self.setLayoutDirection(Qt.RightToLeft)
+            self.resize(720, 600)
+            self.setMinimumSize(640, 560)
+            self.setAcceptDrops(True)
+            self.told = False
+            self.quitting = False
+            self._last_changed = -1
+            self._last_tokens = None
+            root = QtWidgets.QVBoxLayout(self)
+            root.setContentsMargins(22, 18, 22, 18)
+            root.setSpacing(14)
+
+            # ---- فوق: الاسم واللوجو + حالة الاتصال
+            top = QtWidgets.QHBoxLayout()
+            logo = QtWidgets.QLabel()
+            logo.setPixmap(icon.pixmap(56, 56))
+            top.addWidget(logo)
+            tcol = QtWidgets.QVBoxLayout()
+            tcol.setSpacing(0)
+            t = QtWidgets.QLabel("A2R PC")
+            t.setObjectName("title")
+            s = QtWidgets.QLabel("جزء من A2R Home • v" + VERSION)
+            s.setObjectName("sub")
+            tcol.addWidget(t)
+            tcol.addWidget(s)
+            top.addLayout(tcol)
+            top.addStretch(1)
+            self.pill = QtWidgets.QFrame()
+            self.pill.setObjectName("pill")
+            pl = QtWidgets.QHBoxLayout(self.pill)
+            pl.setContentsMargins(16, 6, 16, 6)
+            self.pill.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Maximum)
+            self.dot = QtWidgets.QLabel("●")
+            self.pill_t = QtWidgets.QLabel("")
+            self.pill_t.setStyleSheet("font-size:14px;")
+            pl.addWidget(self.dot)
+            pl.addWidget(self.pill_t)
+            top.addWidget(self.pill)
+            root.addLayout(top)
+
+            # ---- التابات
+            tabs = QtWidgets.QFrame()
+            tabs.setObjectName("tabs")
+            tl = QtWidgets.QHBoxLayout(tabs)
+            tl.setContentsMargins(8, 8, 8, 8)
+            tl.setSpacing(6)
+            self.stack = QtWidgets.QStackedWidget()
+            self.group = QtWidgets.QButtonGroup(self)
+            for i, name in enumerate(("ابعت للموبايل", "الربط والأجهزة", "الإعدادات")):
+                b = QtWidgets.QPushButton(name)
+                b.setObjectName("tab")
+                b.setCheckable(True)
+                b.setCursor(Qt.PointingHandCursor)
+                self.group.addButton(b, i)
+                tl.addWidget(b)
+            self.group.button(0).setChecked(True)
+            self.group.idClicked.connect(self.stack.setCurrentIndex)
+            root.addWidget(tabs)
+            root.addWidget(self.stack, 1)
+            self.stack.addWidget(self._send_tab())
+            self.stack.addWidget(self._pair_tab())
+            self.stack.addWidget(self._settings_tab())
+            self.refresh(force=True)
+
+        # ================= تاب 1: ابعت للموبايل
+        def _send_tab(self):
+            w = QtWidgets.QWidget()
+            v = QtWidgets.QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(12)
+            self.circle = DropCircle()
+            self.circle.dropped.connect(self.add_paths)
+            self.circle.clicked.connect(self.pick)
+            v.addWidget(self.circle, 1)
+            row = QtWidgets.QHBoxLayout()
+            row.addStretch(1)
+            pick = QtWidgets.QPushButton("اختار ملف")
+            pick.setObjectName("gold")
+            pick.setCursor(Qt.PointingHandCursor)
+            pick.clicked.connect(self.pick)
+            row.addWidget(pick)
+            row.addSpacing(10)
+            self.target = QtWidgets.QComboBox()
+            row.addWidget(self.target)
+            row.addStretch(1)
+            v.addLayout(row)
+            hdr = QtWidgets.QHBoxLayout()
+            h = QtWidgets.QLabel("آخر الملفات")
+            h.setObjectName("h2")
+            hdr.addWidget(h)
+            hdr.addStretch(1)
+            clr = QtWidgets.QPushButton("امسح اللي خلص")
+            clr.setObjectName("link")
+            clr.setStyleSheet("color:#A8AEBB; font-weight:400;")
+            clr.setCursor(Qt.PointingHandCursor)
+            clr.clicked.connect(lambda: State.outbox.clear_finished())
+            hdr.addWidget(clr)
+            op = QtWidgets.QPushButton("افتح فولدر اللي جاي من الموبايل")
+            op.setObjectName("link")
+            op.setCursor(Qt.PointingHandCursor)
+            op.clicked.connect(open_recv)
+            hdr.addWidget(op)
+            v.addLayout(hdr)
+            self.empty = QtWidgets.QLabel("لسه مفيش ملفات — اسحب ملف على الدايرة أو دوس «اختار ملف»")
+            self.empty.setObjectName("muted")
+            self.empty.setAlignment(Qt.AlignCenter)
+            v.addWidget(self.empty)
+            self.tiles_box = QtWidgets.QWidget()
+            self.grid = QtWidgets.QGridLayout(self.tiles_box)
+            self.grid.setContentsMargins(0, 0, 0, 0)
+            self.grid.setSpacing(10)
+            self.tiles = []
+            for i in range(3):  # آخر 3 (زي الشكل)
+                tile = Tile(self)
+                self.tiles.append(tile)
+                self.grid.addWidget(tile, 0, i)
+                self.grid.setColumnStretch(i, 1)
+            v.addWidget(self.tiles_box)
+            return w
+
+        def pick(self):
+            files, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "اختار الملفات اللي هتتبعت للموبايل", HOME)
+            if files:
+                self.add_paths(files)
+
+        def add_paths(self, paths):
+            if not State.pairing.tokens:
+                QtWidgets.QMessageBox.information(self, "A2R PC", "لسه مفيش موبايل مربوط — اربط الموبايل الأول من تاب «الربط والأجهزة».")
+                self.group.button(1).click()
+                return
+            n = queue_paths(State.outbox, paths, self.target.currentData() or "*", on_err=lambda e: log("فولدر: " + e))
+            if n:
+                log("اتحط %d للموبايل — هيوصل أول ما A2R Home يكون على واي فاي البيت" % n)
+            self.refresh(force=True)
+
+        def dragEnterEvent(self, e):  # السحب على أي حتة في الشباك
+            if e.mimeData().hasUrls():
+                e.acceptProposedAction()
+
+        def dropEvent(self, e):
+            paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                self.add_paths(paths)
+
+        # ================= تاب 2: الربط والأجهزة
+        def _pair_tab(self):
+            w = QtWidgets.QWidget()
+            v = QtWidgets.QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(12)
+            self.code_card = QtWidgets.QFrame()
+            self.code_card.setObjectName("card")
+            cl = QtWidgets.QVBoxLayout(self.code_card)
+            cl.setContentsMargins(18, 14, 18, 14)
+            a = QtWidgets.QLabel("كود الربط — اكتبه في A2R Home (تاب الكمبيوتر ← دوّر)")
+            a.setObjectName("muted")
+            a.setAlignment(Qt.AlignCenter)
+            self.code_l = QtWidgets.QLabel("------")
+            self.code_l.setObjectName("code")
+            self.code_l.setAlignment(Qt.AlignCenter)
+            self.code_info = QtWidgets.QLabel("")
+            self.code_info.setObjectName("muted")
+            self.code_info.setAlignment(Qt.AlignCenter)
+            cl.addWidget(a)
+            cl.addWidget(self.code_l)
+            cl.addWidget(self.code_info)
+            v.addWidget(self.code_card)
+            row = QtWidgets.QHBoxLayout()
+            h = QtWidgets.QLabel("الموبايلات المربوطة")
+            h.setObjectName("h2")
+            row.addWidget(h)
+            row.addStretch(1)
+            self.new_b = QtWidgets.QPushButton("اربط موبايل جديد")
+            self.new_b.setObjectName("ghost")
+            self.new_b.setCursor(Qt.PointingHandCursor)
+            self.new_b.clicked.connect(self.toggle_new)
+            row.addWidget(self.new_b)
+            v.addLayout(row)
+            self.phones = QtWidgets.QVBoxLayout()
+            self.phones.setSpacing(8)
+            v.addLayout(self.phones)
+            self.ip_l = QtWidgets.QLabel("")
+            self.ip_l.setObjectName("muted")
+            v.addWidget(self.ip_l)
+            note = QtWidgets.QLabel("الربط بيتعمل مرة واحدة بس — بعد كده الموبايل بيلاقي الكمبيوتر لوحده أول ما يبقوا على واي فاي البيت، "
+                                    "حتى بعد ريستارت أو تحديث البرنامج.")
+            note.setObjectName("muted")
+            note.setWordWrap(True)
+            v.addWidget(note)
+            v.addStretch(1)
+            return w
+
+        def toggle_new(self):
+            p = State.pairing
+            if p.tokens and p.now() < p.open_until:
+                p.close_new()
+            else:
+                p.open_new()
+            self.refresh(force=True)
+
+        def _rebuild_phones(self):
+            while self.phones.count():
+                it = self.phones.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            toks = dict(State.pairing.tokens)
+            now = time.time()
+            if not toks:
+                lab = QtWidgets.QLabel("لسه مفيش موبايل مربوط.")
+                lab.setObjectName("muted")
+                self.phones.addWidget(lab)
+                return
+            for t, name in toks.items():
+                f = QtWidgets.QFrame()
+                f.setObjectName("card")
+                hl = QtWidgets.QHBoxLayout(f)
+                hl.setContentsMargins(14, 8, 10, 8)
+                ts = State.seen.get(t)
+                on = ts is not None and now - ts <= 75
+                d = QtWidgets.QLabel("●")
+                d.setStyleSheet("color:%s; font-size:16px;" % ("#4CD08A" if on else "#6B7180"))
+                hl.addWidget(d)
+                n = QtWidgets.QLabel(name)
+                n.setStyleSheet("font-size:14px; font-weight:700;")
+                hl.addWidget(n)
+                st = QtWidgets.QLabel("متصل دلوقتي" if on else ("آخر مرة " + time.strftime("%d/%m %H:%M", time.localtime(ts)) if ts else "مش متصل دلوقتي"))
+                st.setObjectName("muted")
+                hl.addWidget(st)
+                hl.addStretch(1)
+                b = QtWidgets.QPushButton("الغي ربطه")
+                b.setObjectName("danger")
+                b.setCursor(Qt.PointingHandCursor)
+                b.clicked.connect(lambda _=False, tok=t, nm=name: self.forget(tok, nm))
+                hl.addWidget(b)
+                self.phones.addWidget(f)
+
+        def forget(self, tok, name):
+            if QtWidgets.QMessageBox.question(self, "A2R PC", "تلغي ربط «%s»؟ هيحتاج يتربط تاني بكود جديد." % name) == QtWidgets.QMessageBox.Yes:
+                State.pairing.forget(tok)
+                save_tokens(State.pairing.tokens)
+                log("اتلغى ربط " + name)
+                self.refresh(force=True)
+
+        # ================= تاب 3: الإعدادات
+        def _settings_tab(self):
+            w = QtWidgets.QWidget()
+            v = QtWidgets.QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(12)
+            card = QtWidgets.QFrame()
+            card.setObjectName("card")
+            cl = QtWidgets.QVBoxLayout(card)
+            cl.setContentsMargins(18, 14, 18, 14)
+            cl.setSpacing(12)
+            self.auto = QtWidgets.QCheckBox("يشتغل لوحده مع ويندوز (مستخبي جنب الساعة)")
+            self.auto.setChecked(startup_get())
+            self.auto.toggled.connect(self.set_auto)
+            cl.addWidget(self.auto)
+            fr = QtWidgets.QHBoxLayout()
+            self.fw_l = QtWidgets.QLabel("")
+            self.fw_l.setWordWrap(True)
+            fr.addWidget(self.fw_l, 1)
+            self.fw_b = QtWidgets.QPushButton("اسمح في الجدار الناري")
+            self.fw_b.setObjectName("ghost")
+            self.fw_b.clicked.connect(self.fw_do)
+            fr.addWidget(self.fw_b)
+            cl.addLayout(fr)
+            rr = QtWidgets.QHBoxLayout()
+            rl = QtWidgets.QLabel("فولدر اللي جاي من الموبايل:  " + RECV_DIR)
+            rl.setObjectName("muted")
+            rl.setWordWrap(True)
+            rr.addWidget(rl, 1)
+            ob = QtWidgets.QPushButton("افتح")
+            ob.setObjectName("ghost")
+            ob.clicked.connect(open_recv)
+            rr.addWidget(ob)
+            cl.addLayout(rr)
+            v.addWidget(card)
+            self.log_l = QtWidgets.QLabel("")
+            self.log_l.setObjectName("muted")
+            self.log_l.setWordWrap(True)
+            v.addWidget(self.log_l)
+            v.addStretch(1)
+            q = QtWidgets.QPushButton("اقفل البرنامج خالص")
+            q.setObjectName("danger")
+            q.clicked.connect(self.ask_quit)
+            v.addWidget(q, 0, Qt.AlignLeft)
+            n = QtWidgets.QLabel("قفل الشباك (X) بيخبيه بس — البرنامج يفضل شغال جنب الساعة والموبايل يقدر يوصله.")
+            n.setObjectName("muted")
+            n.setWordWrap(True)
+            v.addWidget(n)
+            self.fw_refresh()
+            return w
+
+        def set_auto(self, on):
+            try:
+                startup_set(on)
+                log("هيشتغل لوحده مع ويندوز ✓" if on else "مش هيشتغل مع ويندوز")
+            except Exception as e:
+                log("مقدرتش أغيّر التشغيل مع ويندوز: %s" % e)
+                self.auto.blockSignals(True)
+                self.auto.setChecked(startup_get())
+                self.auto.blockSignals(False)
+
+        def fw_refresh(self):
+            if not IS_WIN:
+                self.fw_l.setText("الجدار الناري: (ويندوز بس)")
+                self.fw_b.setEnabled(False)
+                return
+            ok = firewall_ok()
+            if ok:
+                self.fw_l.setText("الجدار الناري: مسموح للموبايل يوصل ✓")
+                self.fw_l.setStyleSheet("color:#5BD38E;")
+                self.fw_b.setText("ظبّطه تاني")
+            else:
+                self.fw_l.setText("لو الموبايل مش لاقي الكمبيوتر: غالبًا الجدار الناري مانعه — دوس الزرار ووافق (للبرنامج ده بس ومن شبكة البيت بس).")
+                self.fw_l.setStyleSheet("color:#A8AEBB;")
+                self.fw_b.setText("اسمح في الجدار الناري")
+
+        def fw_do(self):
+            if firewall_allow():
+                log("اتطلبت صلاحية الجدار الناري — وافق على رسالة ويندوز")
+                QtCore.QTimer.singleShot(4000, self.fw_refresh)
+                QtCore.QTimer.singleShot(12000, self.fw_refresh)
+            else:
+                log("الجدار الناري: اتلغت أو ويندوز رفض")
+
+        def ask_quit(self):
+            if QtWidgets.QMessageBox.question(self, "A2R PC", "تقفل البرنامج؟ الموبايل مش هيقدر يوصل للكمبيوتر لحد ما تفتحه تاني.") == QtWidgets.QMessageBox.Yes:
+                self.really_quit()
+
+        def really_quit(self):
+            self.quitting = True
+            tray.hide()
+            QtWidgets.QApplication.quit()
+
+        def closeEvent(self, e):
+            if self.quitting:
+                e.accept()
+                return
+            e.ignore()
+            self.hide()
+            if not self.told:
+                self.told = True
+                tray.showMessage("A2R PC", "البرنامج لسه شغال جنب الساعة. علشان تقفله خالص: كليك يمين على الأيقونة.", icon, 4000)
+
+        def show_front(self):
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+        # ================= تحديث كل شوية
+        def refresh(self, force=False):
+            p = State.pairing
+            now = time.time()
+            on = online_phones(p.tokens, State.seen, now)
+            if on:
+                self.dot.setStyleSheet("color:#4CD08A; font-size:14px;")
+                self.pill_t.setText("متصل بـ " + "، ".join(on[:2]))
+            elif p.tokens:
+                self.dot.setStyleSheet("color:#E8B23E; font-size:14px;")
+                self.pill_t.setText("مستني الموبايل على واي فاي البيت")
+            else:
+                self.dot.setStyleSheet("color:#6B7180; font-size:14px;")
+                self.pill_t.setText("مفيش موبايل مربوط")
+            # الكود: بيظهر بس لو مفيش ولا موبايل، أو دوست «اربط موبايل جديد»
+            opened = p.is_open()
+            self.code_card.setVisible(opened)
+            if opened:
+                if p.locked():
+                    self.code_l.setText("------")
+                    self.code_info.setText("محاولات غلط كتير — استنى %d ثانية" % int(p.locked_until - now + 1))
+                else:
+                    self.code_l.setText(p.code[:3] + " " + p.code[3:])
+                    self.code_info.setText(("الكود بيقفل لوحده بعد %d دقيقة أو أول ما موبايل يتربط" % max(1, int((p.open_until - now) / 60) + 1))
+                                           if p.tokens else "بعد أول ربط الكود ده مش هيظهر تاني")
+            self.new_b.setText("اقفل الكود" if (p.tokens and opened) else "اربط موبايل جديد")
+            self.new_b.setVisible(bool(p.tokens))
+            self.ip_l.setText("عنوان الكمبيوتر: " + ("  •  ".join(local_ips()) or "مش متصل بشبكة"))
+            sig = (tuple(sorted(p.tokens.items())), tuple(sorted((t, int(now - s) <= 75) for t, s in State.seen.items())))
+            if force or sig != self._last_tokens:
+                self._last_tokens = sig
+                self._rebuild_phones()
+                cur = self.target.currentData()
+                self.target.blockSignals(True)
+                self.target.clear()
+                self.target.addItem("ابعت لـ: كل الموبايلات" if len(p.tokens) > 1 else "ابعت للموبايل", "*")
+                if len(p.tokens) > 1:
+                    for t, n in p.tokens.items():
+                        self.target.addItem("ابعت لـ: " + n, t)
+                i = self.target.findData(cur)
+                self.target.setCurrentIndex(i if i >= 0 else 0)
+                self.target.blockSignals(False)
+            if force or State.outbox.changed != self._last_changed:
+                self._last_changed = State.outbox.changed
+                items = State.outbox.snapshot()[:3]
+                self.empty.setVisible(not items)
+                for i, tile in enumerate(self.tiles):
+                    if i < len(items):
+                        tile.show_item(items[i])
+                        tile.setVisible(True)
+                    else:
+                        tile.setVisible(False)
+
+    app = QtWidgets.QApplication.instance()
+    app.setStyleSheet(QSS)
+    app.setWindowIcon(icon)
+    app.setQuitOnLastWindowClosed(False)
+    tray = QtWidgets.QSystemTrayIcon(icon)
+    win = Win()
+    tray.setToolTip("A2R PC — شغال")
+    menu = QtWidgets.QMenu()
+    menu.addAction("افتح الشباك", win.show_front)
+    menu.addAction("ابعت ملف للموبايل…", lambda: (win.show_front(), win.pick()))
+    menu.addSeparator()
+    menu.addAction("اقفل البرنامج خالص", win.really_quit)
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda r: win.show_front() if r in (QtWidgets.QSystemTrayIcon.Trigger, QtWidgets.QSystemTrayIcon.DoubleClick) else None)
+    if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+        tray.show()
+    if first_run_autostart(settings):
+        save_settings(settings)
+        win.auto.blockSignals(True)
+        win.auto.setChecked(startup_get() or not IS_WIN)
+        win.auto.blockSignals(False)
+
+    def tick():
+        try:
+            while True:
+                m = State.events.get_nowait()
+                win.log_l.setText(m)
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                title, body = State.toasts.get_nowait()
+                if tray.isVisible():
+                    tray.showMessage(title, body, icon, 4000)
+        except queue.Empty:
+            pass
+        if State.show_req:
+            State.show_req = False
+            win.show_front()
+        win.refresh()
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(tick)
+    timer.start(700)
+    win._timer = timer
+    win._tray = tray
+    if not (start_hidden and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable()):
+        win.show()
+    return win
+
+
+def open_recv():
+    os.makedirs(RECV_DIR, exist_ok=True)
+    if IS_WIN:
+        os.startfile(RECV_DIR)
 
 
 def single_instance():
@@ -1614,10 +2814,27 @@ def single_instance():
         return False
 
 
-def main():
-    import tkinter as tk
-    from tkinter import messagebox
+def start_services():
+    State.pairing = Pairing(load_tokens())
+    State.outbox = Outbox(OUTBOX_FILE)
+    srv = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=udp_loop, daemon=True).start()
+    threading.Thread(target=Usage.loop, daemon=True, name="a2r-usage").start()
+    return srv
 
+
+def main():
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    if IS_WIN:
+        try:  # الأيقونة الصح في شريط المهام (مش أيقونة بايثون)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("A2R.PC")
+        except Exception:
+            pass
+    app = QtWidgets.QApplication(sys.argv)
+    app.setLayoutDirection(QtCore.Qt.RightToLeft)
     if not single_instance():
         # شغال بالفعل (يمكن مستخبي جنب الساعة) — نقوله يظهر الشباك
         try:
@@ -1627,176 +2844,13 @@ def main():
         except Exception:
             pass
         if "--tray" not in sys.argv:
-            r = tk.Tk()
-            r.withdraw()
-            messagebox.showinfo("A2R PC", "البرنامج شغال بالفعل — شباكه هيظهر (أو دوّر على أيقونته جنب الساعة).\n"
-                                          "لو مظهرش: البورت 47800 مستخدم من برنامج تاني.")
+            QtWidgets.QMessageBox.information(None, "A2R PC", "البرنامج شغال بالفعل — شباكه هيظهر (أو دوّر على أيقونته جنب الساعة).\n"
+                                                              "لو مظهرش: البورت 47800 مستخدم من برنامج تاني.")
         return
-    State.pairing = Pairing(load_tokens())
-    srv = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
-    srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    threading.Thread(target=udp_loop, daemon=True).start()
-    threading.Thread(target=Usage.loop, daemon=True, name="a2r-usage").start()
-
-    root = tk.Tk()
-    root.title("A2R PC")
-    root.geometry("380x470")
-    root.configure(bg="#14171D")
-    gold, fg, muted, bad = "#E9B949", "#F2F2F2", "#9AA0A6", "#E5735A"
-    tk.Label(root, text="A2R PC  v" + VERSION, fg=gold, bg="#14171D", font=("Segoe UI", 18, "bold")).pack(pady=(14, 2))
-    ip_l = tk.Label(root, text="", fg=fg, bg="#14171D", font=("Segoe UI", 11))
-    ip_l.pack()
-    tk.Label(root, text="كود الربط", fg=muted, bg="#14171D", font=("Segoe UI", 10)).pack(pady=(12, 0))
-    code_l = tk.Label(root, text="", fg=gold, bg="#14171D", font=("Consolas", 30, "bold"))
-    code_l.pack()
-    info_l = tk.Label(root, text="", fg=muted, bg="#14171D", font=("Segoe UI", 9))
-    info_l.pack()
-    log_l = tk.Label(root, text="مستني الموبايل…", fg=fg, bg="#14171D", font=("Segoe UI", 9), wraplength=350, justify="center")
-    log_l.pack(pady=6)
-
-    def forget():
-        if messagebox.askyesno("A2R PC", "تلغي ربط كل الموبايلات؟ هيحتاجوا الكود تاني."):
-            State.pairing.forget_all()
-            save_tokens({})
-            log("اتلغى ربط كل الأجهزة")
-
-    def open_recv():
-        os.makedirs(RECV_DIR, exist_ok=True)
-        if IS_WIN:
-            os.startfile(RECV_DIR)
-
-    bar = tk.Frame(root, bg="#14171D")
-    bar.pack(pady=4)
-    tk.Button(bar, text="فولدر الملفات", command=open_recv).pack(side="left", padx=4)
-    tk.Button(bar, text="إلغاء ربط الكل", command=forget).pack(side="left", padx=4)
-
-    # ---- الجدار الناري
-    fw_box = tk.Frame(root, bg="#1C2028")
-    fw_box.pack(fill="x", padx=12, pady=(8, 2))
-    fw_l = tk.Label(fw_box, text="", fg=muted, bg="#1C2028", font=("Segoe UI", 9), wraplength=340, justify="center")
-    fw_l.pack(pady=(6, 2))
-
-    def fw_refresh():
-        ok = firewall_ok()
-        if ok:
-            fw_l.config(text="الجدار الناري: مسموح للموبايل يوصل ✓", fg="#7BC67E")
-            fw_b.config(text="ظبّطه تاني")
-        else:
-            fw_l.config(text="لو الموبايل مش لاقي الكمبيوتر: غالبًا الجدار الناري (Firewall) مانعه.\n"
-                             "دوس الزرار ووافق على رسالة ويندوز — بيسمح للبرنامج ده بس ومن شبكة البيت بس.", fg=muted)
-            fw_b.config(text="اسمح في الجدار الناري")
-
-    def fw_do():
-        if firewall_allow():
-            log("اتطلبت صلاحية الجدار الناري — وافق على رسالة ويندوز")
-            root.after(4000, fw_refresh)
-            root.after(12000, fw_refresh)
-        else:
-            log("الجدار الناري: اتلغت أو ويندوز رفض")
-
-    fw_b = tk.Button(fw_box, text="اسمح في الجدار الناري", command=fw_do)
-    fw_b.pack(pady=(0, 6))
-    if IS_WIN:
-        fw_refresh()
-    else:
-        fw_box.pack_forget()
-
-    # ---- التشغيل مع ويندوز
-    start_v = tk.BooleanVar(value=startup_get())
-
-    def start_toggle():
-        try:
-            startup_set(start_v.get())
-            log("هيشتغل لوحده مع ويندوز ✓" if start_v.get() else "مش هيشتغل مع ويندوز")
-        except Exception as e:
-            start_v.set(startup_get())
-            log("مقدرتش أغيّر التشغيل مع ويندوز: %s" % e)
-
-    tk.Checkbutton(root, text="يشتغل لوحده مع ويندوز (مستخبي جنب الساعة)", variable=start_v, command=start_toggle,
-                   fg=fg, bg="#14171D", selectcolor="#14171D", activebackground="#14171D", activeforeground=fg,
-                   font=("Segoe UI", 9)).pack(pady=(6, 0))
-
-    # ---- أيقونة جنب الساعة: قفل الشباك = يستخبى، والبرنامج يفضل شغال
-    tray = {"icon": None}
-
-    def really_quit():
-        try:
-            if tray["icon"] is not None:
-                tray["icon"].stop()
-        except Exception:
-            pass
-        root.destroy()
-
-    def show_window():
-        root.deiconify()
-        root.lift()
-        try:
-            root.focus_force()
-        except Exception:
-            pass
-
-    try:
-        import pystray
-
-        icon = pystray.Icon("A2R PC", tray_image(), "A2R PC — شغال", menu=pystray.Menu(
-            pystray.MenuItem("افتح الشباك", lambda: root.after(0, show_window), default=True),
-            pystray.MenuItem("اقفل البرنامج خالص", lambda: root.after(0, really_quit)),
-        ))
-        threading.Thread(target=icon.run, daemon=True).start()
-        tray["icon"] = icon
-    except Exception:
-        tray["icon"] = None
-
-    told = {"v": False}
-
-    def on_close():
-        if tray["icon"] is not None:
-            root.withdraw()
-            if not told["v"]:
-                told["v"] = True
-                try:
-                    tray["icon"].notify("البرنامج لسه شغال جنب الساعة — الموبايل يقدر يتحكم. علشان تقفله خالص: كليك يمين على الأيقونة.", "A2R PC")
-                except Exception:
-                    pass
-        else:
-            # من غير أيقونة: نصغّر بس، والقفل الحقيقي من الزرار
-            root.iconify()
-
-    root.protocol("WM_DELETE_WINDOW", on_close)
-    tk.Button(root, text="اقفل البرنامج خالص", command=lambda: messagebox.askyesno(
-        "A2R PC", "تقفل البرنامج؟ الموبايل مش هيقدر يتحكم لحد ما تفتحه تاني.") and really_quit(),
-              fg=bad).pack(pady=(8, 4))
-    tk.Label(root, text="قفل الشباك (X) بيخبيه بس — البرنامج يفضل شغال", fg=muted, bg="#14171D",
-             font=("Segoe UI", 8)).pack()
-
-    if "--tray" in sys.argv:
-        if tray["icon"] is not None:
-            root.withdraw()
-        else:
-            root.iconify()
-
-    def tick():
-        ip_l.config(text="  •  ".join(local_ips()) or "مش متصل بشبكة")
-        p = State.pairing
-        if p.locked():
-            code_l.config(text="------")
-            info_l.config(text="محاولات غلط كتير — استنى %d ثانية" % int(p.locked_until - time.time() + 1))
-        else:
-            code_l.config(text=p.code)
-            info_l.config(text="أجهزة مربوطة: %d" % len(p.tokens))
-        try:
-            while True:
-                log_l.config(text=State.events.get_nowait())
-        except queue.Empty:
-            pass
-        if State.show_req:
-            State.show_req = False
-            show_window()
-        root.after(700, tick)
-
-    tick()
-    root.mainloop()
+    srv = start_services()
+    win = build_ui(QtWidgets, QtGui, QtCore, start_hidden="--tray" in sys.argv)
+    app.exec()
+    del win
     srv.shutdown()
 
 
