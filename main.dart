@@ -3543,6 +3543,9 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   bool touchpad = Store.p.getBool('stb_touchpad') ?? false;
   String voiceLang = 'ar-EG'; // v10: رجوع للصوت العربي بس (زي قبل v7)
   Timer? _playTimer;
+  // v-ch5: قايمة القنوات تفتح على القناة الشغالة
+  final ScrollController _chSc = ScrollController();
+  final GlobalKey _chRow0 = GlobalKey(), _chRowPlay = GlobalKey();
 
   @override
   bool get wantKeepAlive => true;
@@ -3903,6 +3906,46 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       msg = 'مقدرتش أحمّل القنوات: $e';
     }
     if (mounted) setState(() => busy = false);
+    if (mounted && view == 1 && channels.isNotEmpty) unawaited(_jumpPlaying(fresh: true));
+  }
+
+  /// v-ch5: افتح قايمة القنوات على القناة الشغالة (بس لما القايمة تفتح أو تتحدّث — مش وإنت بتقلّب).
+  /// المصدر: حقل Playing/WillBePlayed في القايمة لو لسه متحمّلة (fresh)، وإلا طلب 3 (القناة الشغالة)،
+  /// وآخر حاجة آخر قناة التطبيق نفسه فتحها
+  Future<void> _jumpPlaying({bool fresh = false}) async {
+    if (channels.isEmpty) return;
+    String? pid, src;
+    if (fresh) {
+      pid = chListPlaying(channels);
+      src = 'Playing في القايمة';
+    }
+    if (pid == null && connected) {
+      try {
+        pid = await gm?.playingId();
+        src = 'طلب 3';
+      } catch (_) {}
+    }
+    if (pid == null && !fresh) {
+      pid = chListPlaying(channels);
+      src = 'Playing في القايمة';
+    }
+    if (pid == null || pid.isEmpty) {
+      pid = playingId ?? StbPrefs.recent.firstOrNull?.id;
+      src = 'آخر قناة فتحها التطبيق';
+    }
+    if (!mounted || pid == null || view != 1) return;
+    final ch = channels.where((c) => c.id == pid).firstOrNull;
+    AppLog.add('STB', 'القناة الشغالة: ${ch?.name ?? pid} (من $src)');
+    final noFilter = q.trim().isEmpty && satF == null && !favOnly && group == null && !hdOnly && !ftaOnly;
+    setState(() {
+      playingId = pid;
+      if (ch != null && noFilter) radio = ch.radio;
+    });
+    final i = _shown().indexWhere((c) => c.id == pid);
+    if (i < 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) chJumpToRow(_chSc, i == 0 ? _chRowPlay : _chRow0, _chRowPlay, i, guess: 58, extra: 6);
+    });
   }
 
   Future<void> key(int k) async {
@@ -4091,7 +4134,11 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             onSelectionChanged: (s) {
               HapticFeedback.selectionClick();
               setState(() => view = s.first);
-              if (view != 0 && channels.isEmpty && connected) loadChannels();
+              if (view != 0 && channels.isEmpty && connected) {
+                loadChannels();
+              } else if (view == 1) {
+                _jumpPlaying();
+              }
             },
           ),
         ),
@@ -4183,7 +4230,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
               if (v == 'sort') sortChannels();
               if (v == 'chfile') Navigator.push(context, MaterialPageRoute(builder: (_) => const ChFilePage()));
               if (v == 'organize' && gm != null) {
-                Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, onChanged: loadChannels)));
+                Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, playingId: playingId, onChanged: loadChannels)));
               }
               if (v == 'export') {
                 if (channels.isEmpty) {
@@ -4211,7 +4258,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
               if (on) const PopupMenuItem(value: 'info', child: ListTile(leading: Icon(Icons.info_outline_rounded), title: Text('معلومات الريسيفر'))),
               if (on) const PopupMenuItem(value: 'export', child: ListTile(leading: Icon(Icons.save_alt_rounded), title: Text('احفظ ملف القنوات'))),
               if (on) const PopupMenuDivider(),
-              if (on) const PopupMenuItem(value: 'organize', child: ListTile(leading: Icon(Icons.swap_vert_rounded), title: Text('ترتيب القنوات بالسحب (تجريبي)'))),
+              if (on) const PopupMenuItem(value: 'organize', child: ListTile(leading: Icon(Icons.swap_vert_rounded), title: Text('ترتيب وتعديل القنوات — قمر قمر (تجريبي)'))),
               const PopupMenuItem(value: 'chfile', child: ListTile(leading: Icon(Icons.usb_rounded), title: Text('تعديل ملف القنوات (فلاشة)'))),
               if (on) const PopupMenuItem(value: 'sort', child: ListTile(leading: Icon(Icons.sort_rounded), title: Text('رتّب القنوات (تجريبي)'))),
               if (on) const PopupMenuItem(value: 'security', child: ListTile(leading: Icon(Icons.admin_panel_settings_rounded), title: Text('الأمان والرقابة والمسح (تجريبي)'))),
@@ -4303,9 +4350,9 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
         ),
       );
 
-  Widget _channels() {
+  List<StbChannel> _shown() {
     final f = favs;
-    final shown = channels
+    return channels
         .where((c) =>
             c.radio == radio &&
             (!favOnly || f.contains(c.id) || c.fav) &&
@@ -4315,6 +4362,11 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             (satF == null || gmSatOf(c.id) == satF!.index) &&
             (q.isEmpty || c.name.toLowerCase().contains(q.toLowerCase()) || '${c.index + 1}' == q.trim()))
         .toList();
+  }
+
+  Widget _channels() {
+    final f = favs;
+    final shown = _shown();
     return Column(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
@@ -4350,6 +4402,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
                               channels: channels,
                               radio: radio,
                               onChanged: loadChannels,
+                              playingId: playingId,
                               select: true,
                               // v-ch2: لو في بحث أو فلتر شغال (قمر، HD، مفتوحة…)، القنوات الظاهرة بتبقى متحددة على طول
                               preselect: (q.trim().isEmpty && satF == null && !favOnly && group == null && !hdOnly && !ftaOnly) ? const {} : {for (final c in shown) c.id},
@@ -4413,6 +4466,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             : shown.isEmpty
                 ? const EmptyState(icon: Icons.search_off_rounded, title: 'مفيش قنوات بالفلتر ده')
                 : ListView.builder(
+                    controller: _chSc,
                     padding: const EdgeInsets.only(bottom: 12),
                     itemCount: shown.length,
                     itemBuilder: (c, i) {
@@ -4420,11 +4474,12 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
                       final on = ch.id == playingId;
                       final isFav = f.contains(ch.id) || ch.fav;
                       return Container(
+                        key: on ? _chRowPlay : (i == 0 ? _chRow0 : null),
                         margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
                         decoration: BoxDecoration(
                           color: on ? kGold.withValues(alpha: 0.12) : kSurface,
                           borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: on ? kGold.withValues(alpha: 0.6) : kLine),
+                          border: Border.all(color: on ? kGold : kLine, width: on ? 1.5 : 1),
                         ),
                         child: ListTile(
                           dense: true,
@@ -4611,7 +4666,11 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     try {
       final (types, cur) = await gm!.sortTypes();
       if (types.isEmpty) {
-        if (mounted) toast(context, 'الريسيفر مرجّعش أنواع ترتيب');
+        AppLog.add('STB', 'sort types: الريسيفر رجّع من غير SortTypeList — بنفتح ترتيب التطبيق');
+        if (!mounted) return;
+        if (channels.isEmpty) return toast(context, 'الريسيفر ده مبيرجّعش أنواع ترتيب. حدّث القنوات الأول وبعدين رتّب بالتطبيق');
+        toast(context, 'الريسيفر ده مبيرجّعش أنواع ترتيب — فتحتلك ترتيب التطبيق (أبجدي / تصنيفات / قمر قمر)');
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, playingId: playingId, onChanged: loadChannels)));
         return;
       }
       if (!mounted) return;
@@ -5564,6 +5623,246 @@ String chMovesEta(int moves) {
   return 'حوالي $m دقيقة (تقدير)';
 }
 
+// ---------- v-ch5: كل قمر لوحده + تطبيق الملف على الريسيفر (حسابات بس — من غير ريسيفر) ----------
+/// ترتيب جوه قمر واحد: القنوات اللي في [ids] بتتبدل بين أماكنها بس، وأي قناة تانية مكانها ثابت.
+/// لو [f] رجّعت قنوات مختلفة (زيادة/ناقصة) الخطة بترجع زي ما هي.
+List<StbChannel> chPermuteWithin(List<StbChannel> plan, Set<String> ids, List<StbChannel> Function(List<StbChannel>) f) {
+  final picked = [for (final c in plan) if (ids.contains(c.id)) c];
+  final out = f([...picked]);
+  if (out.length != picked.length || out.map((c) => c.id).toSet().length != picked.length || !out.every((c) => ids.contains(c.id))) return [...plan];
+  var k = 0;
+  return [for (final c in plan) ids.contains(c.id) ? out[k++] : c];
+}
+
+/// صف في صفحة الأقمار: القمر (null = من غير قمر)، مكانه في قايمة الأقمار (-1 لو مش فيها)، عدد قنواته هنا + في النوع التاني
+class ChSatRow {
+  final StbSat? sat;
+  final int pos, n, other;
+  const ChSatRow(this.sat, this.pos, this.n, this.other);
+}
+
+/// صفوف صفحة الأقمار بلفّة واحدة على القنوات: كل أقمار الريسيفر/الملف بترتيبها، وبعدهم أي رقم قمر مش معروف، و«من غير قمر» في الآخر
+List<ChSatRow> chSatRows(List<StbChannel> all, bool radio, List<StbSat> sats) {
+  final n = <int, int>{}, o = <int, int>{};
+  var noSat = 0, noSatO = 0;
+  for (final c in all) {
+    final s = gmSatOf(c.id);
+    final mine = c.radio == radio;
+    if (s == null) {
+      mine ? noSat++ : noSatO++;
+    } else {
+      final m = mine ? n : o;
+      m[s] = (m[s] ?? 0) + 1;
+    }
+  }
+  final known = {for (final s in sats) s.index};
+  final extra = {...n.keys, ...o.keys}.where((k) => !known.contains(k)).toList()..sort();
+  return [
+    for (var i = 0; i < sats.length; i++) ChSatRow(sats[i], i, n[sats[i].index] ?? 0, o[sats[i].index] ?? 0),
+    for (final k in extra) ChSatRow(StbSat(k, 'قمر ${k + 1}', 0, 0), -1, n[k] ?? 0, o[k] ?? 0),
+    if (noSat + noSatO > 0) ChSatRow(null, -1, noSat, noSatO),
+  ];
+}
+
+/// القايمة [got] بترتيب الأرقام [ids] (اللي مش موجود بيتشال، واللي مش في [ids] في الآخر بترتيبه)
+List<StbChannel> chOrderByIds(List<StbChannel> got, List<String> ids) {
+  final by = {for (final c in got) c.id: c};
+  final seen = <String>{};
+  final out = <StbChannel>[];
+  for (final id in ids) {
+    final c = by[id];
+    if (c != null && seen.add(id)) out.add(c);
+  }
+  return [...out, for (final c in got) if (!seen.contains(c.id)) c];
+}
+
+/// قناة من ملف القنوات: [id] و[name] زي ما كانوا في الملف الأصلي (قبل التعديل) — دول اللي بنطابق بيهم الريسيفر
+class ChApplyCh {
+  final int uid;
+  final String id, name;
+  final bool radio, lock;
+  const ChApplyCh(this.uid, this.id, this.name, this.radio, {this.lock = false});
+}
+
+class ChApplyPlan {
+  final List<StbChannel> del; // هتتمسح من الريسيفر (اتمسحت في الملف)
+  final List<(StbChannel, String)> ren; // اسمها اتغير في الملف
+  final List<StbChannel> lockOn, lockOff; // القفل اتغير في الملف
+  final List<String> wantTv, wantRadio; // الترتيب المطلوب (أرقام الريسيفر)
+  final List<String> missing; // في الملف ومش لاقيها على الريسيفر
+  final int matched, byName, extra, origCount;
+  const ChApplyPlan(this.del, this.ren, this.lockOn, this.lockOff, this.wantTv, this.wantRadio, this.missing, this.matched, this.byName, this.extra, this.origCount);
+  bool get empty => del.isEmpty && ren.isEmpty && lockOn.isEmpty && lockOff.isEmpty;
+}
+
+String _chApplyKey(String n) => chKey(n).toLowerCase();
+
+/// يقارن الملف (الأصلي + بعد التعديل) بقنوات الريسيفر:
+/// المطابقة برقم القناة اللي كان في الملف الأصلي + نفس الاسم الأصلي، وبعدين بالاسم الأصلي لو مش متكرر.
+/// القنوات اللي على الريسيفر ومش في الملف خالص بتفضل زي ما هي (في آخر الترتيب) — عمرها ما بتتمسح.
+ChApplyPlan chApplyFilePlan({required List<ChApplyCh> orig, required List<ChApplyCh> now, required List<StbChannel> rx}) {
+  String base(String id) => id.contains('~') ? id.substring(0, id.indexOf('~')) : id;
+  // نفس الرقم ممكن يتكرر (قناة متكررة على نفس الترددة) → قايمة لكل رقم، وبناخد أول واحدة لسه متاخدتش بنفس الاسم
+  final rxBy = <String, List<StbChannel>>{};
+  for (final c in rx) {
+    (rxBy['${c.radio ? 1 : 0}|${base(c.id)}'] ??= []).add(c);
+  }
+  final used = <StbChannel>{};
+  final m = <int, StbChannel>{}; // uid → قناة الريسيفر
+  var byName = 0;
+  for (final p in orig) {
+    for (final c in rxBy['${p.radio ? 1 : 0}|${base(p.id)}'] ?? const <StbChannel>[]) {
+      if (!used.contains(c) && _chApplyKey(c.name) == _chApplyKey(p.name)) {
+        m[p.uid] = c;
+        used.add(c);
+        break;
+      }
+    }
+  }
+  // بالاسم: لازم الاسم ميتكررش لا في الملف ولا على الريسيفر (من اللي لسه متطابقوش)
+  final fCnt = <String, int>{}, rCnt = <String, int>{};
+  final rByName = <String, StbChannel>{};
+  for (final p in orig) {
+    if (m.containsKey(p.uid)) continue;
+    final x = '${p.radio ? 1 : 0}|${_chApplyKey(p.name)}';
+    fCnt[x] = (fCnt[x] ?? 0) + 1;
+  }
+  for (final c in rx) {
+    if (used.contains(c)) continue;
+    final x = '${c.radio ? 1 : 0}|${_chApplyKey(c.name)}';
+    rCnt[x] = (rCnt[x] ?? 0) + 1;
+    rByName[x] = c;
+  }
+  for (final p in orig) {
+    if (m.containsKey(p.uid) || _chApplyKey(p.name).isEmpty) continue;
+    final x = '${p.radio ? 1 : 0}|${_chApplyKey(p.name)}';
+    if (fCnt[x] == 1 && rCnt[x] == 1) {
+      m[p.uid] = rByName[x]!;
+      used.add(rByName[x]!);
+      byName++;
+    }
+  }
+  final nowUids = {for (final p in now) p.uid};
+  final del = [for (final p in orig) if (!nowUids.contains(p.uid) && m[p.uid] != null) m[p.uid]!];
+  final delSet = del.toSet();
+  final ren = <(StbChannel, String)>[], lockOn = <StbChannel>[], lockOff = <StbChannel>[], missing = <String>[];
+  final wTv = <String>[], wRa = <String>[];
+  for (final p in now) {
+    final c = m[p.uid];
+    if (c == null) {
+      missing.add(p.name);
+      continue;
+    }
+    if (p.name.trim().isNotEmpty && p.name.trim() != c.name.trim()) ren.add((c, p.name));
+    if (p.lock != c.locked) (p.lock ? lockOn : lockOff).add(c);
+    (p.radio ? wRa : wTv).add(c.id);
+  }
+  var extra = 0;
+  for (final c in rx) {
+    if (used.contains(c) || delSet.contains(c)) continue;
+    extra++;
+    (c.radio ? wRa : wTv).add(c.id);
+  }
+  return ChApplyPlan(del, ren, lockOn, lockOff, wTv, wRa, missing, m.length, byName, extra, orig.length);
+}
+
+/// v-ch5: «قفل تعديل القنوات» على الريسيفر (طلب 20 → EditChannelLock). null = مش معروف (ملف، مش متصل، أو مردّش).
+/// بنعرّف بس — مش بنفترض إنه بيمنع التعديل (ريسيفر أحمد H8 رجّع 1 والتعديل كان شغال قبل كده)
+Future<bool?> gmEditLockOn(GmClient gm) async {
+  if (gm is FileGm || !gm.connected) return null;
+  try {
+    final st = await gm.controlState();
+    final v = '${st['EditChannelLock'] ?? ''}'.trim();
+    AppLog.add('STB', 'قفل تعديل القنوات (طلب 20): ${v.isEmpty ? 'مش موجود في الرد' : v}');
+    if (v.isEmpty) return null;
+    return v != '0' && v.toLowerCase() != 'false';
+  } catch (e) {
+    AppLog.add('STB', 'قفل تعديل القنوات: مقدرتش أقرا الحالة $e');
+    return null;
+  }
+}
+
+/// v-ch5: شريط «قفل تعديل القنوات شغال» + زرار يفتح صفحة الأمان (القفل/الفتح هناك بالباسورد)
+Widget chEditLockBanner(BuildContext context, GmClient gm, {Future<void> Function()? after}) => Container(
+      margin: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+      decoration: BoxDecoration(color: kGold.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(12), border: Border.all(color: kGold.withValues(alpha: 0.6))),
+      child: Row(children: [
+        const Icon(Icons.lock_rounded, size: 18, color: kGold),
+        const SizedBox(width: 8),
+        const Expanded(
+            child: Text('قفل تعديل القنوات شغال على الريسيفر. ممكن ميأثرش، بس لو التعديل مااتطبقش يبقى ده غالباً السبب.', style: TextStyle(fontSize: 11.5))),
+        TextButton(
+          onPressed: () async {
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => ReceiverSecurityPage(gm: gm)));
+            if (after != null) await after();
+          },
+          child: const Text('افتحه'),
+        ),
+      ]),
+    );
+
+/// v-ch5: اسم ملف التسجيل: <اسم القناة>_<يوم.شهر>_<ساعة دقيقة>.ts (من غير حروف ممنوعة في أسامي الملفات)
+String chRecName(String channel, DateTime t) {
+  var n = channel.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), ' ').trim().replaceAll(RegExp(r'\s+'), '_');
+  if (n.isEmpty) n = 'قناة';
+  if (n.runes.length > 60) n = String.fromCharCodes(n.runes.take(60));
+  String two(int x) => x.toString().padLeft(2, '0');
+  return '${n}_${t.day}.${t.month}_${two(t.hour)}${two(t.minute)}.ts';
+}
+
+/// v-ch5: المساحة الفاضية بالميجا (من أمر df بتاع الموبايل نفسه). null = معرفناش
+Future<int?> chFreeMb(String path) async {
+  try {
+    final r = await Process.run('df', ['-k', path]).timeout(const Duration(seconds: 3));
+    final lines = '${r.stdout}'.trim().split('\n');
+    if (lines.length < 2) return null;
+    final c = lines.last.trim().split(RegExp(r'\s+'));
+    if (c.length < 4) return null;
+    final kb = int.tryParse(c[3]);
+    return kb == null ? null : kb ~/ 1024;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// v-ch5: القناة الشغالة من قايمة القنوات نفسها (حقل Playing = 1، أو WillBePlayed = 1) — شفناهم في سجل H8 mini XR
+String? chListPlaying(List<StbChannel> l) {
+  bool on(StbChannel c, String k) => '${c.raw[k] ?? ''}'.trim() == '1';
+  for (final c in l) {
+    if (on(c, 'Playing')) return c.id;
+  }
+  for (final c in l) {
+    if (on(c, 'WillBePlayed')) return c.id;
+  }
+  return null;
+}
+
+/// v-ch5: يروح لصف رقم [i] في قايمة طويلة (آلاف القنوات) من غير ما يبني كل الصفوف:
+/// بيقيس صف ظاهر، يقفز للمكان التقريبي، وبعدين يظبطه على الصف نفسه
+void chJumpToRow(ScrollController sc, GlobalKey measure, GlobalKey target, int i, {double guess = 60, double extra = 0}) {
+  if (!sc.hasClients || i < 0) return;
+  final s = measure.currentContext?.size?.height;
+  final h = ((s ?? guess) + extra).clamp(30.0, 200.0);
+  final p = sc.position;
+  final to = max(0.0, i * h - p.viewportDimension * 0.35);
+  p.jumpTo(min(to, max(p.maxScrollExtent, to)));
+  var tries = 0;
+  void fix(_) {
+    final c = target.currentContext;
+    if (c != null) {
+      Scrollable.ensureVisible(c, alignment: 0.35, duration: const Duration(milliseconds: 200));
+    } else if (tries++ < 3 && sc.hasClients) {
+      // لسه مبنيش (التقدير بعيد شوية) → نقرّب تاني
+      final h2 = measure.currentContext?.size?.height;
+      if (h2 != null) sc.position.jumpTo(max(0.0, min(i * (h2 + extra) - sc.position.viewportDimension * 0.35, sc.position.maxScrollExtent)));
+      WidgetsBinding.instance.addPostFrameCallback(fix);
+    }
+  }
+
+  WidgetsBinding.instance.addPostFrameCallback(fix);
+}
+
 // ----- التخزين على الموبايل (مفيش نت) -----
 class ChEditStore {
   static Map<String, String> userDict() {
@@ -5712,7 +6011,24 @@ class ChannelOrganizerPage extends StatefulWidget {
   /// v-ch: يفتح على وضع الاختيار، ولو [preselect] فيها قنوات بتبقى متعلّم عليها
   final bool select;
   final Set<String> preselect;
-  const ChannelOrganizerPage({super.key, required this.gm, required this.channels, required this.radio, required this.onChanged, this.select = false, this.preselect = const {}});
+  /// v-ch5: صفحة الأقمار الأول (لو في أكتر من قمر)، والقناة الشغالة دلوقتي على الريسيفر (بتتعلّم وبنروح لها)
+  final bool hub;
+  final String? playingId;
+  /// v-ch5: «طبّق الملف على الريسيفر»: الترتيب المطلوب بأرقام الريسيفر، ولو [autoApply] بيسأل «تطبيق» على طول
+  final List<String>? wantIds;
+  final bool autoApply;
+  const ChannelOrganizerPage(
+      {super.key,
+      required this.gm,
+      required this.channels,
+      required this.radio,
+      required this.onChanged,
+      this.select = false,
+      this.preselect = const {},
+      this.hub = true,
+      this.playingId,
+      this.wantIds,
+      this.autoApply = false});
   @override
   State<ChannelOrganizerPage> createState() => _ChannelOrganizerPageState();
 }
@@ -5732,16 +6048,115 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   Future<void> _setDown(String v) => Store.p.setString('stb_move_down_${widget.gm.info?.serial ?? widget.gm.host}', v);
   List<(StbChannel, StbChannel)> _moves(List<StbChannel> o, List<StbChannel> p) => chBestMoves(o, p, allowDown: _downState != 'bad');
 
+  // ---------- v-ch5: كل قمر لوحده ----------
+  /// null = صفحة الأقمار، -1 = كل القنوات، -2 = من غير قمر، غير كده = رقم القمر
+  int? view;
+  String viewName = '';
+  List<StbSat> sats = [];
+  final ScrollController _sc = ScrollController(), _hubSc = ScrollController();
+  final GlobalKey _row0 = GlobalKey(), _rowPlay = GlobalKey(), _hub0 = GlobalKey(), _hubPlay = GlobalKey();
+  bool get _sub => view != null && view != -1;
+  bool _inView(StbChannel c) => !_sub || (view == -2 ? gmSatOf(c.id) == null : gmSatOf(c.id) == view);
+  List<StbChannel> get _view => _sub ? [for (final c in plan) if (_inView(c)) c] : plan;
+  Set<String> get _viewIds => {for (final c in _view) c.id};
+  /// أي تغيير في الترتيب بيعدّي من هنا: في صفحة قمر بيتغير ترتيب قنوات القمر ده بس في أماكنها
+  List<StbChannel> _within(List<StbChannel> Function(List<StbChannel>) f) => _sub ? chPermuteWithin(plan, _viewIds, f) : f([...plan]);
+  ChFDoc? get _doc => widget.gm is FileGm ? (widget.gm as FileGm).doc : null;
+
   @override
   void initState() {
     super.initState();
     orig = widget.channels.where((c) => c.radio == widget.radio).toList();
-    plan = [...orig];
+    plan = widget.wantIds == null ? [...orig] : chOrderByIds(orig, widget.wantIds!);
     selMode = widget.select;
     sel.addAll(widget.preselect.where((id) => orig.any((c) => c.id == id)));
+    // صفحة الأقمار بس لو القنوات على أكتر من قمر (وإلا القايمة على طول زي الأول)
+    final satIds = {for (final c in orig) gmSatOf(c.id)};
+    view = widget.hub && !widget.select && widget.wantIds == null && satIds.where((x) => x != null).length > 1 ? null : -1;
+    unawaited(_loadSats());
+    unawaited(_checkEditLock());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (view == null) {
+        _jumpHub();
+      } else {
+        _jumpPlaying();
+      }
+      if (widget.autoApply && movesCount > 0) _apply();
+    });
   }
 
-  int get movesCount => _moves(orig, plan).length;
+  @override
+  void dispose() {
+    _sc.dispose();
+    _hubSc.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSats() async {
+    try {
+      final l = await widget.gm.satellites();
+      if (mounted) setState(() => sats = l);
+    } catch (e) {
+      AppLog.add('STB', 'صفحة الأقمار: سات ✗ $e');
+    }
+  }
+
+  late final String? _playing = widget.playingId ?? chListPlaying(widget.channels);
+
+  void _jumpPlaying() {
+    final id = _playing;
+    if (id == null || view == null) return;
+    final i = _view.indexWhere((c) => c.id == id);
+    if (i < 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) chJumpToRow(_sc, i == 0 ? _rowPlay : _row0, _rowPlay, i, guess: 58, extra: 6);
+    });
+  }
+
+  void _jumpHub() {
+    final id = _playing;
+    if (id == null) return;
+    final s = gmSatOf(id);
+    final rows = chSatRows(widget.channels, widget.radio, sats);
+    final i = rows.indexWhere((r) => r.sat == null ? s == null : r.sat!.index == s);
+    if (i < 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) chJumpToRow(_hubSc, i == 0 ? _hubPlay : _hub0, _hubPlay, i, guess: 64);
+    });
+  }
+
+  void _openView(int v, String name) {
+    setState(() {
+      view = v;
+      viewName = name;
+      sel.clear();
+      selMode = false;
+    });
+    if (_sc.hasClients) _sc.jumpTo(0);
+    _jumpPlaying();
+  }
+
+  void _backToHub() {
+    setState(() {
+      view = null;
+      sel.clear();
+      selMode = false;
+    });
+    _jumpHub();
+  }
+
+  // عدد الحركات بيتحسب مرة واحدة لكل خطة (مش مع كل رسمة) — مهم مع 4,800 قناة
+  Object? _mcKey;
+  int _mc = 0;
+  int get movesCount {
+    final k = Object.hash(identityHashCode(orig), identityHashCode(plan), plan.length, _downState);
+    if (k != _mcKey) {
+      _mcKey = k;
+      _mc = _moves(orig, plan).length;
+    }
+    return _mc;
+  }
 
   // ---------- v-ch: الاختيار + نقل/مسح المتحدد ----------
   void _toggle(StbChannel c) => setState(() => sel.contains(c.id) ? sel.remove(c.id) : sel.add(c.id));
@@ -5749,7 +6164,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   Future<void> _moveSelected() async {
     if (sel.isEmpty) return;
     final ctrl = TextEditingController();
-    final first = plan.indexWhere((c) => sel.contains(c.id));
+    final vw = _view;
+    final first = vw.indexWhere((c) => sel.contains(c.id));
     final v = await showDialog<int>(
       context: context,
       builder: (d) => AlertDialog(
@@ -5759,7 +6175,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
           const SizedBox(height: 10),
           Directionality(
             textDirection: TextDirection.ltr,
-            child: TextField(controller: ctrl, autofocus: true, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: 'من رقم (1 إلى ${plan.length - sel.length + 1})', border: const OutlineInputBorder(), isDense: true)),
+            child: TextField(controller: ctrl, autofocus: true, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: '${_sub ? 'جوه القمر ' : ''}من رقم (1 إلى ${vw.length - sel.length + 1})', border: const OutlineInputBorder(), isDense: true)),
           ),
         ]),
         actions: [
@@ -5769,12 +6185,12 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       ),
     );
     if (v == null || !mounted) return;
-    final maxN = plan.length - sel.length + 1;
+    final maxN = vw.length - sel.length + 1;
     if (v < 1 || v > maxN) {
       toast(context, 'اكتب رقم من 1 لـ $maxN');
       return;
     }
-    setState(() => plan = chBlockMove(plan, sel, v));
+    setState(() => plan = _within((l) => chBlockMove(l, sel, v)));
     await _apply();
   }
 
@@ -5842,7 +6258,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
           child: Row(children: [
             Expanded(child: TextField(controller: a, autofocus: true, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'من', border: OutlineInputBorder(), isDense: true))),
             const SizedBox(width: 10),
-            Expanded(child: TextField(controller: b, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: 'لحد (${plan.length})', border: const OutlineInputBorder(), isDense: true))),
+            Expanded(child: TextField(controller: b, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: 'لحد (${_view.length})', border: const OutlineInputBorder(), isDense: true))),
           ]),
         ),
         actions: [
@@ -5860,7 +6276,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   }
 
   Future<void> _quickSelect() async {
-    final scr = plan.where((c) => c.scrambled).length, noName = plan.where(chNoName).length, locked = plan.where((c) => c.locked).length;
+    final vw = _view;
+    final scr = vw.where((c) => c.scrambled).length, noName = vw.where(chNoName).length, locked = vw.where((c) => c.locked).length;
     final r = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: kSurface,
@@ -5873,7 +6290,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
             ListTile(leading: const Icon(Icons.label_off_outlined, color: kGold), title: Text('كل القنوات اللي من غير اسم ($noName)'), enabled: noName > 0, onTap: () => Navigator.pop(c, 'noname')),
             ListTile(leading: const Icon(Icons.format_list_numbered_rounded, color: kGold), title: const Text('من رقم لرقم'), onTap: () => Navigator.pop(c, 'range')),
             ListTile(leading: const Icon(Icons.search_rounded, color: kGold), title: const Text('اللي في اسمها كلمة…'), subtitle: const Text('زي نتيجة البحث', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'word')),
-            ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: const Text('كل قنوات قمر'), onTap: () => Navigator.pop(c, 'sat')),
+            if (!_sub) ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: const Text('كل قنوات قمر'), onTap: () => Navigator.pop(c, 'sat')),
             ListTile(leading: const Icon(Icons.key_rounded, color: kGold), title: Text('كل القنوات المقفولة ($locked)'), enabled: locked > 0, onTap: () => Navigator.pop(c, 'locked')),
             ListTile(leading: const Icon(Icons.flip_rounded, color: kGold), title: const Text('اعكس الاختيار'), onTap: () => Navigator.pop(c, 'inv')),
             const SizedBox(height: 8),
@@ -5885,24 +6302,24 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     Set<String> ids = {};
     switch (r) {
       case 'scr':
-        ids = {for (final c in plan) if (c.scrambled) c.id};
+        ids = {for (final c in vw) if (c.scrambled) c.id};
       case 'noname':
-        ids = {for (final c in plan) if (chNoName(c)) c.id};
+        ids = {for (final c in vw) if (chNoName(c)) c.id};
       case 'locked':
-        ids = {for (final c in plan) if (c.locked) c.id};
+        ids = {for (final c in vw) if (c.locked) c.id};
       case 'range':
         final x = await _askRange();
         if (x == null || !mounted) return;
-        ids = chRangeIds(plan, x.$1, x.$2);
+        ids = chRangeIds(vw, x.$1, x.$2);
       case 'word':
         final w = await askText(context, 'اختار القنوات اللي في اسمها', hint: 'مثلاً: MBC');
         if (w == null || w.trim().isEmpty || !mounted) return;
         final q = w.trim().toLowerCase();
-        ids = {for (final c in plan) if (c.name.toLowerCase().contains(q)) c.id};
+        ids = {for (final c in vw) if (c.name.toLowerCase().contains(q)) c.id};
       case 'sat':
         return _sat();
       case 'inv':
-        final all = {for (final c in plan) c.id};
+        final all = {for (final c in vw) c.id};
         setState(() {
           final now = {...sel};
           sel
@@ -5919,7 +6336,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   /// v-ch2: انقل المتحدد لأول القايمة (نفس طريق «نقل» لرقم 1)
   Future<void> _moveTop() async {
     if (sel.isEmpty) return;
-    setState(() => plan = chBlockMove(plan, sel, 1));
+    setState(() => plan = _within((l) => chBlockMove(l, sel, 1)));
     if (movesCount == 0) {
       toast(context, 'هما أصلاً في أول القايمة');
       return;
@@ -6088,7 +6505,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       final done = targets.where((c) => got.any((g) => g.id == c.id && g.locked == lock)).length;
       final flipped = targets.where((c) => got.any((g) => g.id == c.id && g.locked == c.locked)).length;
       AppLog.add('STB', 'قفل: ${lock ? 'قفل' : 'فتح'} ${targets.length}، اتأكد $done، متغيرش $flipped');
-      msg(done == targets.length ? (lock ? 'اتقفلوا ✓ ($done قناة)' : 'القفل اتشال ✓ ($done قناة)') : 'اتأكد $done من ${targets.length} بس — ابعتلي السجل');
+      msg(done == targets.length ? (lock ? 'اتقفلوا ✓ ($done قناة)' : 'القفل اتشال ✓ ($done قناة)') : 'اتأكد $done من ${targets.length} بس — ابعتلي السجل.$_lockHint');
     } catch (e) {
       AppLog.add('STB', 'قفل ✗ $e');
       msg('خطأ: $e');
@@ -6102,9 +6519,10 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   // ---------- v-ch2: القنوات المكررة ----------
   Future<void> _duplicates() async {
     var ignoreQ = false;
-    var groups = chDuplicateGroups(plan);
+    final vw = _view;
+    var groups = chDuplicateGroups(vw);
     final pick = <String>{for (final g in groups) for (final c in g.skip(1)) c.id};
-    final pos = {for (var i = 0; i < plan.length; i++) plan[i].id: i + 1};
+    final pos = {for (var i = 0; i < vw.length; i++) vw[i].id: i + 1};
     final r = await showDialog<String>(
       context: context,
       builder: (d) => StatefulBuilder(
@@ -6121,7 +6539,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                 value: ignoreQ,
                 onChanged: (v) => ss(() {
                   ignoreQ = v;
-                  groups = chDuplicateGroups(plan, ignoreQuality: v);
+                  groups = chDuplicateGroups(vw, ignoreQuality: v);
                   pick
                     ..clear()
                     ..addAll({for (final g in groups) for (final c in g.skip(1)) c.id});
@@ -6170,10 +6588,21 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   List<StbChannel> get _selList => [for (final c in plan) if (sel.contains(c.id)) c];
 
   /// النطاق: المتحدد لو فيه، وإلا كل القنوات
-  List<StbChannel> get _scopeList => selMode && sel.isNotEmpty ? _selList : [...plan];
-  String get _scopeLabel => selMode && sel.isNotEmpty ? 'المتحدد (${sel.length})' : 'كل القنوات (${plan.length})';
+  List<StbChannel> get _scopeList => selMode && sel.isNotEmpty ? _selList : [..._view];
+  String get _scopeLabel => selMode && sel.isNotEmpty ? 'المتحدد (${sel.length})' : _sub ? '$viewName (${_view.length})' : 'كل القنوات (${plan.length})';
 
   Future<void> _toolsSheet() async {
+    Widget head(String t, IconData i) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+          child: Row(children: [Icon(i, size: 16, color: kGold), const SizedBox(width: 6), Text(t, style: const TextStyle(fontWeight: FontWeight.w800, color: kGold, fontSize: 13))]),
+        );
+    Widget item(BuildContext c, IconData i, String t, String sub, String v) => ListTile(
+          dense: true,
+          leading: Icon(i, color: kGold),
+          title: Text(t),
+          subtitle: sub.isEmpty ? null : Text(sub, style: const TextStyle(fontSize: 11)),
+          onTap: () => Navigator.pop(c, v),
+        );
     final r = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: kSurface,
@@ -6183,17 +6612,25 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
         child: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             const SectionTitle('أدوات تحرير القنوات', icon: Icons.auto_fix_high_rounded),
-            Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('بتشتغل على: $_scopeLabel. كله بيتعرض عليك الأول قبل ما يتبعت للريسيفر.', style: const TextStyle(fontSize: 11, color: kMuted))),
-            ListTile(leading: const Icon(Icons.cleaning_services_rounded, color: kGold), title: const Text('تنظيف'), subtitle: const Text('قنوات التجربة، الكبار، من غير اسم، المشفرة', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'clean')),
-            ListTile(leading: const Icon(Icons.translate_rounded, color: kGold), title: const Text('تعريب تلقائي'), subtitle: const Text('al jazeera ← الجزيرة (من القاموس بتاعك)', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'ar')),
-            ListTile(leading: const Icon(Icons.format_paint_rounded, color: kGold), title: const Text('تنسيق الأسامي'), subtitle: const Text('مسافات ورموز زيادة، التطويل، تساوي الأطوال', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'fmt')),
-            ListTile(leading: const Icon(Icons.category_rounded, color: kGold), title: const Text('ترتيب بالتصنيفات'), subtitle: const Text('قرآن، أخبار، أطفال، رياضة… بالترتيب اللي تحبه', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'cat')),
-            ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: const Text('ترتيب حسب القمر'), subtitle: const Text('بترتيب الأقمار اللي على الريسيفر', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'sat')),
-            ListTile(leading: const Icon(Icons.auto_awesome_rounded, color: kGold), title: const Text('الوصفة الشهرية'), subtitle: const Text('بعد كل بحث جديد: دوسة واحدة تعمل كله', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'recipe')),
-            const Divider(),
-            ListTile(leading: const Icon(Icons.menu_book_rounded, color: kGold), title: const Text('قاموس التعريب'), onTap: () => Navigator.pop(c, 'dict')),
-            ListTile(leading: const Icon(Icons.list_alt_rounded, color: kGold), title: const Text('التصنيفات وكلماتها'), onTap: () => Navigator.pop(c, 'cats')),
-            if (!_file) ListTile(leading: const Icon(Icons.usb_rounded, color: kGold), title: const Text('تعديل ملف القنوات (فلاشة)'), subtitle: const Text('.sdx / .chl — على الموبايل من غير الريسيفر', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'chfile')),
+            Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 2), child: Text('بتشتغل على: $_scopeLabel. كله بيتعرض عليك الأول قبل ما يتبعت${_file ? ' (الملف بيتعدل على طول)' : ' للريسيفر'}.', style: const TextStyle(fontSize: 11, color: kMuted))),
+            item(c, Icons.auto_awesome_rounded, 'الوصفة الشهرية', 'بعد كل بحث جديد: دوسة واحدة تعمل كله', 'recipe'),
+            head('ترتيب القنوات', Icons.swap_vert_rounded),
+            item(c, Icons.sort_by_alpha_rounded, 'أبجدي', 'A إلى Z أو أ إلى ي', 'alpha'),
+            item(c, Icons.category_rounded, 'ترتيب بالتصنيفات', 'قرآن، أخبار، أطفال، رياضة… بالترتيب اللي تحبه', 'cat'),
+            if (!_sub) item(c, Icons.satellite_alt_rounded, 'ترتيب حسب القمر', 'كل قمر قنواته ورا بعض بترتيب الأقمار', 'sat'),
+            if (!_sub) item(c, Icons.upload_file_rounded, 'استرجع الترتيب من نسخة احتياطي', 'ملف .json اتحفظ قبل كده', 'restore'),
+            item(c, Icons.list_alt_rounded, 'التصنيفات وكلماتها', '', 'cats'),
+            head('الأسامي', Icons.drive_file_rename_outline_rounded),
+            item(c, Icons.translate_rounded, 'تعريب تلقائي', 'al jazeera ← الجزيرة (من القاموس بتاعك)', 'ar'),
+            item(c, Icons.format_paint_rounded, 'تنسيق الأسامي', 'مسافات ورموز زيادة، التطويل، تساوي الأطوال', 'fmt'),
+            item(c, Icons.menu_book_rounded, 'قاموس التعريب', '', 'dict'),
+            head('التنظيف والمسح', Icons.cleaning_services_rounded),
+            item(c, Icons.cleaning_services_rounded, 'تنظيف', 'قنوات التجربة، الكبار، من غير اسم، المشفرة', 'clean'),
+            item(c, Icons.content_copy_rounded, 'القنوات المكررة', 'نفس الاسم أكتر من مرة', 'dup'),
+            head('الملف والنسخ', Icons.folder_rounded),
+            if (!_file) item(c, Icons.save_alt_rounded, 'احفظ نسخة احتياطي من القايمة', 'ملف على الموبايل', 'save'),
+            if (!_file) item(c, Icons.usb_rounded, 'تعديل ملف القنوات (فلاشة)', '.sdx / .chl — على الموبايل من غير الريسيفر', 'chfile'),
+            if (_file) const Padding(padding: EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('الحفظ والتحميل على الريسيفر من صفحة الملف (ارجع لورا).', style: TextStyle(fontSize: 11, color: kMuted))),
             const SizedBox(height: 8),
           ]),
         ),
@@ -6216,6 +6653,15 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
         return _sortSat();
       case 'recipe':
         return _recipe();
+      case 'alpha':
+        return _sortSheet();
+      case 'restore':
+        return _restoreFromFile();
+      case 'dup':
+        return _duplicates();
+      case 'save':
+        await chExportShare(orig, widget.gm.info);
+        return;
       case 'dict':
         await Navigator.push(context, MaterialPageRoute(builder: (_) => const ChDictPage()));
       case 'cats':
@@ -6229,7 +6675,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     final base = _scopeList;
     final kinds = <String>{'test', 'noname'};
     var pick = chCleanIds(base, kinds);
-    final pos = {for (var i = 0; i < plan.length; i++) plan[i].id: i + 1};
+    final pv = _view;
+    final pos = {for (var i = 0; i < pv.length; i++) pv[i].id: i + 1};
     final r = await showDialog<String>(
       context: context,
       builder: (d) => StatefulBuilder(builder: (d, ss) {
@@ -6352,7 +6799,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       final got = await _refreshKeepPlan();
       final done = renames.take(sent).where((r) => got.any((g) => g.id == r.$1.id && g.name == r.$2)).length;
       AppLog.add('STB', 'أدوات/أسامي: اتبعت $sent من ${renames.length}، اتأكد $done');
-      msg(cancel ? 'وقفت بإيدك — اتغير $done اسم' : done == sent ? 'اتغيروا ✓ ($done اسم)' : 'اتبعت $sent، واللي اتأكد منه من الريسيفر $done بس — ابعتلي السجل');
+      msg(cancel ? 'وقفت بإيدك — اتغير $done اسم' : done == sent ? 'اتغيروا ✓ ($done اسم)' : 'اتبعت $sent، واللي اتأكد منه من الريسيفر $done بس — ابعتلي السجل.$_lockHint');
     } catch (e) {
       AppLog.add('STB', 'أدوات/أسامي ✗ $e');
       msg('خطأ وقفني بعد $sent اسم: $e');
@@ -6439,6 +6886,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
 
   /// النطاق للترتيب: (اتلغى؟، القنوات — null = كل القايمة)
   Future<(bool, Set<String>?, String)> _pickSortScope() async {
+    if (_sub) return (true, sel.isNotEmpty ? {...sel} : _viewIds, sel.isNotEmpty ? 'المتحدد' : viewName);
     final r = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: kSurface,
@@ -6526,7 +6974,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   // ---------- حركات صغيرة ----------
   Future<void> _moveBottom() async {
     if (sel.isEmpty) return;
-    setState(() => plan = chMoveBottom(plan, sel));
+    setState(() => plan = _within((l) => chMoveBottom(l, sel)));
     if (movesCount == 0) {
       toast(context, 'هما أصلاً في آخر القايمة');
       return;
@@ -6536,7 +6984,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
 
   void _step(bool up) {
     if (sel.isEmpty) return;
-    setState(() => plan = up ? chStepUp(plan, sel) : chStepDown(plan, sel));
+    setState(() => plan = _within((l) => up ? chStepUp(l, sel) : chStepDown(l, sel)));
     toast(context, 'اتحركوا في الخطة — دوس «تطبيق» لما تخلص');
   }
 
@@ -6587,7 +7035,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     final renames = [for (final c in keep) if (names[c.id] != c.name && names[c.id]!.trim().isNotEmpty) (c, names[c.id]!)];
     final cats = ChEditStore.cats();
     final afterDel = [for (final c in plan) if (!del.contains(c.id)) c];
-    final sortScope = selMode && sel.isNotEmpty ? scopeIds.difference(del) : null;
+    final sortScope = (selMode && sel.isNotEmpty) || _sub ? scopeIds.difference(del) : null;
     final sorted = doCat ? chReorderScope(afterDel, sortScope, (l) => chSortByCats(l, cats, names: names)) : afterDel;
     final mv = doCat ? chBestMoves(afterDel, sorted, allowDown: _downState != 'bad').length : 0;
     if (del.isEmpty && renames.isEmpty && mv == 0) {
@@ -6704,15 +7152,15 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
         decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(12), border: Border.all(color: kGold.withValues(alpha: 0.5))),
         child: Column(children: [
           Row(children: [
-            Expanded(child: Text('متحدد: ${sel.length} من ${plan.length}', style: const TextStyle(fontWeight: FontWeight.w800, color: kGold))),
-            TextButton(onPressed: busy ? null : () => setState(() => sel.addAll(plan.map((c) => c.id))), child: const Text('الكل')),
+            Expanded(child: Text('متحدد: ${sel.length} من ${_view.length}', style: const TextStyle(fontWeight: FontWeight.w800, color: kGold))),
+            TextButton(onPressed: busy ? null : () => setState(() => sel.addAll(_view.map((c) => c.id))), child: const Text('الكل')),
             TextButton(onPressed: busy || sel.isEmpty ? null : () => setState(sel.clear), child: const Text('ولا حاجة')),
             IconButton(tooltip: 'اختيار سريع', onPressed: busy ? null : _quickSelect, icon: const Icon(Icons.checklist_rounded, color: kGold)),
           ]),
           Row(children: [
             Expanded(child: FilledButton.icon(onPressed: busy || sel.isEmpty ? null : _moveSelected, icon: const Icon(Icons.drive_file_move_rounded), label: const Text('نقل'))),
             const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _moveTop, icon: const Icon(Icons.vertical_align_top_rounded, size: 18), label: const FittedBox(child: Text('لأول القايمة')))),
+            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _moveTop, icon: const Icon(Icons.vertical_align_top_rounded, size: 18), label: FittedBox(child: Text(_sub ? 'لأول القمر' : 'لأول القايمة')))),
             const SizedBox(width: 6),
             Expanded(
               child: OutlinedButton.icon(
@@ -6729,11 +7177,11 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
             const SizedBox(width: 6),
             Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _lockSelected, icon: const Icon(Icons.lock_outline_rounded, size: 18), label: const FittedBox(child: Text('قفل/فتح')))),
             const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || plan.isEmpty ? null : _duplicates, icon: const Icon(Icons.content_copy_rounded, size: 18), label: const FittedBox(child: Text('المكرر')))),
+            Expanded(child: OutlinedButton.icon(onPressed: busy || _view.isEmpty ? null : _duplicates, icon: const Icon(Icons.content_copy_rounded, size: 18), label: const FittedBox(child: Text('المكرر')))),
           ]),
           const SizedBox(height: 4),
           Row(children: [
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _moveBottom, icon: const Icon(Icons.vertical_align_bottom_rounded, size: 18), label: const FittedBox(child: Text('لآخر القايمة')))),
+            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _moveBottom, icon: const Icon(Icons.vertical_align_bottom_rounded, size: 18), label: FittedBox(child: Text(_sub ? 'لآخر القمر' : 'لآخر القايمة')))),
             const SizedBox(width: 6),
             Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : () => _step(true), icon: const Icon(Icons.arrow_upward_rounded, size: 18), label: const FittedBox(child: Text('خطوة لفوق')))),
             const SizedBox(width: 6),
@@ -6750,26 +7198,30 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
         ]),
       );
 
+  /// [from]/[to] = أماكن في القايمة الظاهرة (القمر لوحده أو كل القنوات)
   void _moveTo(int from, int to) {
-    setState(() {
-      final c = plan.removeAt(from);
-      plan.insert(to.clamp(0, plan.length), c);
-    });
+    setState(() => plan = _within((l) {
+          if (from < 0 || from >= l.length) return l;
+          final c = l.removeAt(from);
+          l.insert(to.clamp(0, l.length), c);
+          return l;
+        }));
   }
 
   Future<void> _askNumber(int i) async {
-    final c = plan[i];
+    final vw = _view;
+    final c = vw[i];
     final ctrl = TextEditingController();
     final v = await showDialog<int>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text('انقل «${c.name}»'),
         content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('دلوقتي في المكان ${i + 1}', style: const TextStyle(color: kMuted, fontSize: 12)),
+          Text(_sub ? 'دلوقتي رقم ${i + 1} في القمر ده (رقم ${plan.indexOf(c) + 1} في القايمة كلها)' : 'دلوقتي في المكان ${i + 1}', style: const TextStyle(color: kMuted, fontSize: 12)),
           const SizedBox(height: 10),
           Directionality(
             textDirection: TextDirection.ltr,
-            child: TextField(controller: ctrl, autofocus: true, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: 'المكان الجديد (1 إلى ${plan.length})', border: const OutlineInputBorder(), isDense: true)),
+            child: TextField(controller: ctrl, autofocus: true, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: '${_sub ? 'المكان الجديد جوه القمر' : 'المكان الجديد'} (1 إلى ${vw.length})', border: const OutlineInputBorder(), isDense: true)),
           ),
         ]),
         actions: [
@@ -6779,8 +7231,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       ),
     );
     if (v == null || !mounted) return;
-    if (v < 1 || v > plan.length) {
-      toast(context, 'اكتب رقم من 1 لـ ${plan.length}');
+    if (v < 1 || v > vw.length) {
+      toast(context, 'اكتب رقم من 1 لـ ${vw.length}');
       return;
     }
     _moveTo(i, v - 1);
@@ -6793,10 +7245,17 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       showDragHandle: true,
       builder: (c) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const SectionTitle('رتّب أبجدي', icon: Icons.sort_by_alpha_rounded),
+          SectionTitle(_sub ? 'رتّب $viewName أبجدي' : 'رتّب أبجدي', icon: Icons.sort_by_alpha_rounded),
           ListTile(leading: const Icon(Icons.sort_by_alpha_rounded, color: kGold), title: const Text('A إلى Z (إنجليزي الأول، بعدين العربي)'), subtitle: const Text('بالتطبيق: حركات قناة قناة، فيه شريط تقدم', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'en')),
           ListTile(leading: const Icon(Icons.sort_by_alpha_rounded, color: kGold), title: const Text('أ إلى ي (العربي الأول، بعدين الإنجليزي)'), onTap: () => Navigator.pop(c, 'ar')),
-          ListTile(leading: const Icon(Icons.memory_rounded, color: kGold), title: const Text('ترتيب الريسيفر نفسه'), subtitle: const Text('الأنواع اللي الريسيفر بيرجّعها', style: TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, 'rx')),
+          if (!_sub && !_file)
+            ListTile(
+              enabled: _rxSortTypes?.isNotEmpty ?? true,
+              leading: const Icon(Icons.memory_rounded, color: kGold),
+              title: const Text('ترتيب الريسيفر نفسه'),
+              subtitle: Text(_rxSortTypes != null && _rxSortTypes!.isEmpty ? 'الريسيفر ده مبيرجّعش أنواع ترتيب — استخدم ترتيب التطبيق (أبجدي / التصنيفات / حسب القمر)' : 'الأنواع اللي الريسيفر بيرجّعها', style: const TextStyle(fontSize: 11)),
+              onTap: () => Navigator.pop(c, 'rx'),
+            ),
           const SizedBox(height: 8),
         ]),
       ),
@@ -6805,16 +7264,56 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (r == 'rx') {
       await _receiverSort();
     } else {
-      setState(() => plan = chSorted(plan, arabicFirst: r == 'ar'));
+      setState(() => plan = _within((l) => chSorted(l, arabicFirst: r == 'ar')));
       toast(context, 'الخطة اتغيرت. راجعها ودوس «تطبيق»');
+    }
+  }
+
+  /// v-ch5: أنواع ترتيب الريسيفر (طلب 18). null = لسه مسألناش. فاضية = الريسيفر مبيرجّعش SortTypeList (زي H8 mini XR)
+  static List<String>? _rxSortTypes;
+
+  /// v-ch5: لما الريسيفر مبيرجّعش أنواع ترتيب — بدل ما نقف، بنعرض ترتيب التطبيق نفسه
+  Future<void> _appSortsInstead() async {
+    final r = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: kSurface,
+      showDragHandle: true,
+      builder: (c) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SectionTitle('رتّب بالتطبيق', icon: Icons.sort_rounded),
+          const Padding(padding: EdgeInsets.fromLTRB(16, 0, 16, 8), child: Text('الريسيفر ده مرجّعش أنواع ترتيب (طلب 18 رجع من غير SortTypeList)، فمش هنخمّن أوامر. التطبيق يقدر يرتب بنفسه وبعدين يطبّق الحركات:', style: TextStyle(fontSize: 12, color: kMuted))),
+          ListTile(leading: const Icon(Icons.sort_by_alpha_rounded, color: kGold), title: const Text('أ إلى ي (العربي الأول)'), onTap: () => Navigator.pop(c, 'ar')),
+          ListTile(leading: const Icon(Icons.sort_by_alpha_rounded, color: kGold), title: const Text('A إلى Z (الإنجليزي الأول)'), onTap: () => Navigator.pop(c, 'en')),
+          ListTile(leading: const Icon(Icons.category_rounded, color: kGold), title: const Text('ترتيب بالتصنيفات'), onTap: () => Navigator.pop(c, 'cat')),
+          if (!_sub) ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: const Text('ترتيب حسب القمر'), onTap: () => Navigator.pop(c, 'sat')),
+          if (_hubOk) ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: const Text('رتّب قمر قمر (صفحة الأقمار)'), onTap: () => Navigator.pop(c, 'hub')),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+    if (r == null || !mounted) return;
+    switch (r) {
+      case 'ar':
+      case 'en':
+        setState(() => plan = _within((l) => chSorted(l, arabicFirst: r == 'ar')));
+        toast(context, 'الخطة اتغيرت. راجعها ودوس «تطبيق»');
+      case 'cat':
+        return _sortCats();
+      case 'sat':
+        return _sortSat();
+      case 'hub':
+        _backToHub();
     }
   }
 
   Future<void> _receiverSort() async {
     try {
+      if (_rxSortTypes != null && _rxSortTypes!.isEmpty) return await _appSortsInstead();
       final (types, cur) = await widget.gm.sortTypes();
+      _rxSortTypes = types;
       if (types.isEmpty) {
-        if (mounted) toast(context, 'الريسيفر مرجّعش أنواع ترتيب');
+        AppLog.add('STB', 'sort types: الريسيفر رجّع من غير SortTypeList — بنعرض ترتيب التطبيق بدلها');
+        if (mounted) await _appSortsInstead();
         return;
       }
       if (!mounted) return;
@@ -6917,7 +7416,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
         AppLog.add('STB', 'ترتيب: أول حركة مطابقتش. المتوقع ${_ids(sim).take(15).join(',')} | اللي حصل ${_ids(got).take(15).join(',')}');
         orig = got;
         plan = [...got];
-        msg('وقفت: أول حركة ما اتطبقتش زي المتوقع (الريسيفر ينقل بطريقة تانية أو مردّش). مفيش حركات تانية اتبعتت. ابعتلي السجل. القايمة اتحدّثت من الريسيفر.');
+        msg('وقفت: أول حركة ما اتطبقتش زي المتوقع (الريسيفر ينقل بطريقة تانية أو مردّش). مفيش حركات تانية اتبعتت. ابعتلي السجل. القايمة اتحدّثت من الريسيفر.$_lockHint');
         await widget.onChanged();
         setState(() => busy = false);
         return;
@@ -6956,108 +7455,336 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (mounted) toast(context, m);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final origPos = {for (var i = 0; i < orig.length; i++) orig[i].id: i};
-    final mc = movesCount;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('${widget.radio ? 'ترتيب الراديو' : 'ترتيب القنوات'} • ${StbBook.byIp(widget.gm.host)?.name ?? widget.gm.host}'),
-        actions: [
-          TextButton.icon(onPressed: busy || plan.isEmpty ? null : _sat, icon: const Icon(Icons.satellite_alt_rounded, size: 18), label: const Text('سات')),
-          IconButton(
-            tooltip: selMode ? 'اقفل الاختيار' : 'اختار كذا قناة',
-            icon: Icon(selMode ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded, color: selMode ? kGold : null),
-            onPressed: busy || plan.isEmpty
-                ? null
-                : () => setState(() {
-                      selMode = !selMode;
-                      if (!selMode) sel.clear();
-                    }),
+  // ---------- v-ch5: صفحة الأقمار (أول ما تفتح) ----------
+  bool _editLock = false;
+  Future<void> _checkEditLock() async {
+    final v = await gmEditLockOn(widget.gm);
+    if (mounted) setState(() => _editLock = v == true);
+  }
+  String get _lockHint => _editLock ? ' ممكن السبب: «قفل تعديل القنوات» شغال على الريسيفر (افتحه من الأمان والرقابة).' : '';
+
+  late final bool _hubOk = view == null;
+  late List<StbChannel> _others = widget.channels.where((c) => c.radio != widget.radio).toList();
+
+  /// على الملف: لو في ترتيب في الخطة لسه متطبقش بنطبّقه الأول (فوري) — لأن ترتيب الأقمار بيغيّر أرقام القنوات
+  Future<bool> _flushFilePlan() async {
+    if (movesCount == 0) return true;
+    await _apply(again: true);
+    return movesCount == 0;
+  }
+
+  Future<void> _reloadFile() async {
+    final all = await widget.gm.channels();
+    if (!mounted) return;
+    setState(() {
+      orig = all.where((c) => c.radio == widget.radio).toList();
+      plan = [...orig];
+      _others = all.where((c) => c.radio != widget.radio).toList();
+      sel.clear();
+    });
+    await _loadSats();
+  }
+
+  String? _structErr() {
+    final d = _doc;
+    if (d == null) return 'تغيير اسم القمر وترتيب الأقمار من «تعديل ملف القنوات» بس (الريسيفر مالوش أمر نعرفه لكده)';
+    if (!d.canStruct) return 'تعديل الأقمار مقفول: ${d.noStruct ?? d.readOnly}';
+    return null;
+  }
+
+  Future<void> _renameSat(ChSatRow r) async {
+    final e0 = _structErr();
+    if (e0 != null) return toast(context, e0);
+    final d = _doc!;
+    if (r.pos < 0 || r.pos >= d.sats.length) return;
+    final so = d.sats[r.pos];
+    final x = await chfSatDialog(context, d, d.satInfo(so));
+    if (x == null || !mounted) return;
+    if (!await _flushFilePlan() || !mounted) return;
+    final e = d.satEdit(so, name: x.$1, angle: x.$2, west: x.$3, low: x.$4, high: x.$5);
+    await _reloadFile();
+    if (!mounted) return;
+    if (view != null && view != -1 && view != -2) viewName = d.satInfo(so).name;
+    toast(context, e ?? d.satNameWarn(x.$1) ?? 'اتغير ✓ (في الملف)');
+  }
+
+  Future<void> _moveSat(int from, int to) async {
+    final e0 = _structErr();
+    if (e0 != null) return toast(context, e0);
+    if (from == to) return;
+    if (!await _flushFilePlan() || !mounted) return;
+    final e = _doc!.satMove(from, to);
+    await _reloadFile();
+    if (mounted && e != null) toast(context, e);
+  }
+
+  Future<void> _satsPage() async {
+    final d = _doc;
+    if (d == null) return;
+    if (!await _flushFilePlan() || !mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => ChFSatsPage(doc: d)));
+    if (mounted) await _reloadFile();
+  }
+
+  late final bool _pidHere = _playing != null && orig.any((c) => c.id == _playing);
+  Widget _hubTile(int i, ChSatRow r, {required bool drag}) {
+    final pid = _playing;
+    final here = pid != null && _pidHere && (r.sat == null ? gmSatOf(pid) == null : gmSatOf(pid) == r.sat!.index);
+    final name = r.sat?.name ?? 'من غير قمر';
+    final canEdit = _doc != null && r.pos >= 0;
+    final kind = widget.radio ? 'راديو' : 'قناة';
+    return Padding(
+      key: ValueKey('sat-${r.sat?.index ?? 'none'}-${r.pos}'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+      child: Material(
+        key: here ? _hubPlay : (i == 0 ? _hub0 : null),
+        color: here ? kGold.withValues(alpha: 0.12) : kSurface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: here ? kGold.withValues(alpha: 0.8) : kLine, width: here ? 1.5 : 1)),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          dense: true,
+          enabled: !busy,
+          leading: CircleAvatar(radius: 14, backgroundColor: kSurface2, child: Icon(r.sat == null ? Icons.help_outline_rounded : Icons.satellite_alt_rounded, size: 16, color: kGold)),
+          title: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Align(alignment: Alignment.centerLeft, child: Text('$name${(r.sat?.pos ?? '').isEmpty ? '' : '  ${r.sat!.pos}'}', overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w700, color: here ? kGold : null))),
           ),
-          IconButton(tooltip: 'أدوات التحرير', icon: const Icon(Icons.auto_fix_high_rounded, color: kGold), onPressed: busy || plan.isEmpty ? null : _toolsSheet),
-          IconButton(tooltip: 'رتّب أبجدي', icon: const Icon(Icons.sort_by_alpha_rounded), onPressed: busy || plan.isEmpty ? null : _sortSheet),
-          IconButton(tooltip: 'استرجع الترتيب من ملف', icon: const Icon(Icons.upload_file_rounded), onPressed: busy || plan.isEmpty ? null : _restoreFromFile),
-          IconButton(tooltip: 'احفظ ملف القنوات', icon: const Icon(Icons.save_alt_rounded), onPressed: busy || orig.isEmpty ? null : () => chExportShare(orig, widget.gm.info)),
-        ],
+          subtitle: Text(
+              '${r.n == 0 ? 'مفيش $kind' : '${r.n} $kind'}${r.other > 0 ? ' • ${r.other} ${widget.radio ? 'تلفزيون' : 'راديو'}' : ''}${here ? ' • فيه القناة الشغالة دلوقتي' : ''}',
+              style: TextStyle(fontSize: 11, color: here ? kGold : kMuted)),
+          onTap: busy || r.n == 0 ? null : () => _openView(r.sat?.index ?? -2, name),
+          onLongPress: canEdit && !busy ? () => _renameSat(r) : null,
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (canEdit) IconButton(tooltip: 'غيّر اسم القمر', visualDensity: VisualDensity.compact, icon: const Icon(Icons.edit_rounded, size: 18, color: kGold), onPressed: busy ? null : () => _renameSat(r)),
+            if (drag) ReorderableDragStartListener(index: i, enabled: !busy, child: const Padding(padding: EdgeInsets.all(6), child: Icon(Icons.drag_handle_rounded, color: kMuted))),
+            if (!drag) const Icon(Icons.chevron_left_rounded, color: kMuted),
+          ]),
+        ),
       ),
-      body: orig.isEmpty
-          ? const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('قايمة القنوات فاضية. الريسيفر مردّش بقنوات. اتأكد إنه شغّال واضغط «حدّث القنوات» الأول.', textAlign: TextAlign.center)))
-          : Column(children: [
-              Container(
-                margin: const EdgeInsets.all(10),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(12)),
-                child: Row(children: [
-                  const Icon(Icons.info_outline_rounded, size: 18, color: kGold),
-                  const SizedBox(width: 8),
-                  Expanded(
-                      child: Text(
-                          selMode
-                              ? 'علّم على القنوات اللي عايزها، وبعدين «نقل» واكتب الرقم، أو «مسح». ☑ = اختيار سريع (مشفرة، من غير اسم، من رقم لرقم…). «سات» فوق بيختار كل قنوات قمر.'
-                              : 'امسك القناة مطوّلاً واسحبها، أو اضغط عليها واكتب رقم المكان. التغيير مبيتبعتش للريسيفر غير لما تدوس «تطبيق». ☐ فوق = اختار كذا قناة مرة واحدة',
-                          style: const TextStyle(fontSize: 12))),
-                ]),
-              ),
-              if (selMode) _selBar(),
-              Expanded(
-                child: ReorderableListView.builder(
-                  buildDefaultDragHandles: !busy,
-                  itemCount: plan.length,
-                  onReorder: (a, b) {
-                    if (busy) return;
-                    _moveTo(a, b > a ? b - 1 : b);
-                  },
-                  itemBuilder: (c, i) {
-                    final ch = plan[i];
-                    final was = origPos[ch.id] ?? i;
-                    return Padding(
-                      key: ValueKey(ch.id),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                      child: Material(
-                        color: kSurface,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: was != i ? kGold.withValues(alpha: 0.6) : kLine)),
-                        clipBehavior: Clip.antiAlias,
-                        child: ListTile(
+    );
+  }
+
+  Widget _hubBody() {
+    final rows = chSatRows([...plan, ..._others], widget.radio, sats);
+    final satRows = [for (final r in rows) if (r.pos >= 0) r];
+    final extra = [for (final r in rows) if (r.pos < 0) r];
+    final d = _doc;
+    final drag = d != null && d.canStruct;
+    final head = Column(key: const ValueKey('hub-head'), mainAxisSize: MainAxisSize.min, children: [
+      Container(
+        margin: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(12)),
+        child: Row(children: [
+          const Icon(Icons.info_outline_rounded, size: 18, color: kGold),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(
+                  d == null
+                      ? 'دوس على القمر تشوف قنواته هو بس وترتبها براحتك (الباقي مكانه ثابت). تغيير اسم القمر وترتيب الأقمار من «تعديل ملف القنوات» بس.'
+                      : drag
+                          ? 'دوس على القمر تشوف قنواته وترتبها. ✎ = غيّر الاسم (فيه اقتراحات)، واسحب ☰ عشان ترتب الأقمار. كله في الملف بس.'
+                          : 'دوس على القمر تشوف قنواته وترتبها. تعديل الأقمار مقفول: ${d.noStruct ?? d.readOnly}',
+                  style: const TextStyle(fontSize: 12))),
+        ]),
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+        child: Material(
+          color: kSurface,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: const BorderSide(color: kLine)),
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            dense: true,
+            enabled: !busy,
+            leading: const CircleAvatar(radius: 14, backgroundColor: kSurface2, child: Icon(Icons.list_rounded, size: 16, color: kGold)),
+            title: const Text('كل القنوات', style: TextStyle(fontWeight: FontWeight.w700)),
+            subtitle: Text('${plan.length} ${widget.radio ? 'راديو' : 'قناة'} • القايمة كلها ورا بعض', style: const TextStyle(fontSize: 11, color: kMuted)),
+            trailing: const Icon(Icons.chevron_left_rounded, color: kMuted),
+            onTap: busy ? null : () => _openView(-1, 'كل القنوات'),
+          ),
+        ),
+      ),
+      if (sats.isEmpty && satRows.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('بحمّل الأقمار…', style: TextStyle(color: kMuted, fontSize: 12))),
+    ]);
+    final foot = Column(key: const ValueKey('hub-foot'), mainAxisSize: MainAxisSize.min, children: [for (var k = 0; k < extra.length; k++) _hubTile(satRows.length + k, extra[k], drag: false), const SizedBox(height: 12)]);
+    if (!drag) {
+      return ListView.builder(
+        controller: _hubSc,
+        itemCount: rows.length + 1,
+        itemBuilder: (_, i) => i == 0 ? head : _hubTile(i - 1, rows[i - 1], drag: false),
+      );
+    }
+    return ReorderableListView.builder(
+      scrollController: _hubSc,
+      buildDefaultDragHandles: false,
+      header: head,
+      footer: foot,
+      itemCount: satRows.length,
+      onReorderItem: (a, b) => _moveSat(a, b),
+      itemBuilder: (_, i) => _hubTile(i, satRows[i], drag: true),
+    );
+  }
+
+  ChSatRow? get _curSatRow {
+    if (!_sub) return null;
+    for (final r in chSatRows([...plan, ..._others], widget.radio, sats)) {
+      if (view == -2 ? r.sat == null : r.sat?.index == view) return r;
+    }
+    return null;
+  }
+
+  Widget _listBody(int mc) {
+    final origPos = {for (var i = 0; i < orig.length; i++) orig[i].id: i};
+    final vw = _view;
+    final glob = _sub ? {for (var i = 0; i < plan.length; i++) plan[i].id: i} : const <String, int>{};
+    final pid = _playing;
+    return Column(children: [
+      Container(
+        margin: const EdgeInsets.all(10),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(12)),
+        child: Row(children: [
+          const Icon(Icons.info_outline_rounded, size: 18, color: kGold),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(
+                  selMode
+                      ? 'علّم على القنوات اللي عايزها، وبعدين «نقل» واكتب الرقم، أو «مسح». ☑ = اختيار سريع (مشفرة، من غير اسم، من رقم لرقم…).${_sub ? '' : ' «سات» فوق بيختار كل قنوات قمر.'}'
+                      : _sub
+                          ? 'قنوات $viewName بس (${vw.length}). اسحب، أو ↑↓، أو دوس واكتب رقمها جوه القمر. قنوات الأقمار التانية مكانها ثابت. الرقم الصغير = مكانها في القايمة كلها.'
+                          : 'امسك القناة مطوّلاً واسحبها، أو ↑↓، أو اضغط عليها واكتب رقم المكان. التغيير مبيتبعتش للريسيفر غير لما تدوس «تطبيق». ☐ فوق = اختار كذا قناة مرة واحدة',
+                  style: const TextStyle(fontSize: 12))),
+        ]),
+      ),
+      if (selMode) _selBar(),
+      Expanded(
+        child: vw.isEmpty
+            ? const Center(child: Text('مفيش قنوات هنا', style: TextStyle(color: kMuted)))
+            : ReorderableListView.builder(
+                scrollController: _sc,
+                buildDefaultDragHandles: !busy,
+                itemCount: vw.length,
+                onReorder: (a, b) {
+                  if (busy) return;
+                  _moveTo(a, b > a ? b - 1 : b);
+                },
+                itemBuilder: (c, i) {
+                  final ch = vw[i];
+                  final g = _sub ? glob[ch.id]! : i;
+                  final was = origPos[ch.id] ?? g;
+                  final on = pid != null && ch.id == pid;
+                  return Padding(
+                    key: ValueKey(ch.id),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    child: Material(
+                      key: on ? _rowPlay : (i == 0 ? _row0 : null),
+                      color: on ? kGold.withValues(alpha: 0.12) : kSurface,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: on ? kGold : was != g ? kGold.withValues(alpha: 0.6) : kLine, width: on ? 1.5 : 1)),
+                      clipBehavior: Clip.antiAlias,
+                      child: ListTile(
                         dense: true,
                         onTap: busy ? null : () => selMode ? _toggle(ch) : _askNumber(i),
                         leading: Row(mainAxisSize: MainAxisSize.min, children: [
                           if (selMode) Checkbox(value: sel.contains(ch.id), onChanged: busy ? null : (_) => _toggle(ch), visualDensity: VisualDensity.compact),
-                          Directionality(textDirection: TextDirection.ltr, child: SizedBox(width: 34, child: Text('${i + 1}', style: const TextStyle(color: kGold, fontWeight: FontWeight.w800)))),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: SizedBox(
+                              width: 40,
+                              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Text('${i + 1}', style: const TextStyle(color: kGold, fontWeight: FontWeight.w800)),
+                                if (_sub) Text('${g + 1}', style: const TextStyle(color: kMuted, fontSize: 9)),
+                              ]),
+                            ),
+                          ),
                         ]),
-                        title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text(ch.name, overflow: TextOverflow.ellipsis))),
+                        title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text(ch.name, overflow: TextOverflow.ellipsis, style: TextStyle(color: on ? kGold : null, fontWeight: on ? FontWeight.w700 : null)))),
+                        subtitle: on ? const Text('شغالة دلوقتي', style: TextStyle(fontSize: 10.5, color: kGold)) : null,
                         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                          if (was != i) Text('كان ${was + 1}', style: const TextStyle(color: kMuted, fontSize: 11)),
-                          const SizedBox(width: 6),
+                          if (was != g) Text('كان ${was + 1}', style: const TextStyle(color: kMuted, fontSize: 11)),
+                          if (!selMode) ...[
+                            IconButton(tooltip: 'لفوق', visualDensity: VisualDensity.compact, padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 30, minHeight: 30), icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 20), onPressed: busy || i == 0 ? null : () => _moveTo(i, i - 1)),
+                            IconButton(tooltip: 'لتحت', visualDensity: VisualDensity.compact, padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 30, minHeight: 30), icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 20), onPressed: busy || i == vw.length - 1 ? null : () => _moveTo(i, i + 1)),
+                          ],
                           const Icon(Icons.drag_handle_rounded, color: kMuted),
                         ]),
                       ),
-                      ),
-                    );
-                  },
-                ),
+                    ),
+                  );
+                },
               ),
-              if (busy)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                  child: Row(children: [
-                    const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-                    const SizedBox(width: 10),
-                    Expanded(child: Text(progress, style: const TextStyle(fontSize: 12))),
-                    TextButton(onPressed: () => setState(() => cancel = true), child: const Text('وقّف')),
-                  ]),
-                ),
-              SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Row(children: [
-                    Expanded(child: OutlinedButton(onPressed: busy || mc == 0 ? null : () => setState(() => plan = [...orig]), child: const Text('تراجع عن الكل'))),
-                    const SizedBox(width: 10),
-                    Expanded(child: FilledButton.icon(onPressed: busy || mc == 0 ? null : _apply, icon: const Icon(Icons.check_rounded), label: Text(mc == 0 ? 'تطبيق' : 'تطبيق ($mc حركة)'))),
-                  ]),
-                ),
-              ),
-            ]),
+      ),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mc = movesCount;
+    final rx = StbBook.byIp(widget.gm.host)?.name ?? widget.gm.host;
+    final kind = widget.radio ? 'الراديو' : 'القنوات';
+    final cur = _curSatRow;
+    return PopScope(
+      canPop: view == null || !_hubOk,
+      onPopInvokedWithResult: (did, _) {
+        if (!did && !busy) _backToHub();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(view == null
+              ? 'أقمار $kind • $rx'
+              : _sub
+                  ? '$viewName • ${_view.length}'
+                  : '${widget.radio ? 'ترتيب الراديو' : 'ترتيب القنوات'} • $rx'),
+          actions: view == null
+              ? [
+                  if (_doc != null) IconButton(tooltip: 'الأقمار والترددات (اقترح أسامي، ترددات…)', icon: const Icon(Icons.settings_input_antenna_rounded, color: kGold), onPressed: busy ? null : _satsPage),
+                  IconButton(tooltip: 'أدوات التحرير', icon: const Icon(Icons.auto_fix_high_rounded, color: kGold), onPressed: busy || plan.isEmpty ? null : _toolsSheet),
+                ]
+              : [
+                  if (_hubOk) IconButton(tooltip: 'الأقمار', icon: const Icon(Icons.satellite_alt_rounded), onPressed: busy ? null : _backToHub),
+                  if (!_hubOk && !_sub) TextButton.icon(onPressed: busy || plan.isEmpty ? null : _sat, icon: const Icon(Icons.satellite_alt_rounded, size: 18), label: const Text('سات')),
+                  if (_sub && _doc != null && cur != null && cur.pos >= 0) IconButton(tooltip: 'غيّر اسم القمر', icon: const Icon(Icons.edit_rounded, color: kGold), onPressed: busy ? null : () => _renameSat(cur)),
+                  IconButton(
+                    tooltip: selMode ? 'اقفل الاختيار' : 'اختار كذا قناة',
+                    icon: Icon(selMode ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded, color: selMode ? kGold : null),
+                    onPressed: busy || plan.isEmpty
+                        ? null
+                        : () => setState(() {
+                              selMode = !selMode;
+                              if (!selMode) sel.clear();
+                            }),
+                  ),
+                  IconButton(tooltip: 'أدوات التحرير', icon: const Icon(Icons.auto_fix_high_rounded, color: kGold), onPressed: busy || plan.isEmpty ? null : _toolsSheet),
+                ],
+        ),
+        body: orig.isEmpty
+            ? const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('قايمة القنوات فاضية. الريسيفر مردّش بقنوات. اتأكد إنه شغّال واضغط «حدّث القنوات» الأول.', textAlign: TextAlign.center)))
+            : Column(children: [
+                if (_editLock) chEditLockBanner(context, widget.gm, after: _checkEditLock),
+                Expanded(child: view == null ? _hubBody() : _listBody(mc)),
+                if (busy)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                    child: Row(children: [
+                      const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+                      const SizedBox(width: 10),
+                      Expanded(child: Text(progress, style: const TextStyle(fontSize: 12))),
+                      TextButton(onPressed: () => setState(() => cancel = true), child: const Text('وقّف')),
+                    ]),
+                  ),
+                if (view != null || mc > 0)
+                  SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Row(children: [
+                        Expanded(child: OutlinedButton(onPressed: busy || mc == 0 ? null : () => setState(() => plan = [...orig]), child: const Text('تراجع عن الكل'))),
+                        const SizedBox(width: 10),
+                        Expanded(child: FilledButton.icon(onPressed: busy || mc == 0 ? null : _apply, icon: const Icon(Icons.check_rounded), label: Text(mc == 0 ? 'تطبيق' : 'تطبيق ($mc حركة)'))),
+                      ]),
+                    ),
+                  ),
+              ]),
+      ),
     );
   }
 }
@@ -9207,16 +9934,335 @@ class _ChFilePageState extends State<ChFilePage> {
             FilledButton.icon(onPressed: busy || d.readOnly != null || d.changes == 0 ? null : _save, icon: const Icon(Icons.save_rounded), label: const Text('احفظ كملف جديد')),
             const SizedBox(height: 6),
             OutlinedButton.icon(onPressed: busy || d.changes == 0 ? null : _reset, icon: const Icon(Icons.undo_rounded), label: const Text('رجّع زي الأصل')),
+            const SizedBox(height: 6),
+            // v-ch5: من غير فلاشة — بالشبكة (مسح/أسامي/قفل/ترتيب بس)
+            OutlinedButton.icon(
+              onPressed: busy || d.readOnly != null || (Store.receiverIp == null && StbBook.all.isEmpty && GmClient.active == null)
+                  ? null
+                  : () async {
+                      await Navigator.push(context, MaterialPageRoute(builder: (_) => ChFApplyPage(doc: d)));
+                      if (mounted) setState(() {});
+                    },
+              icon: const Icon(Icons.wifi_tethering_rounded),
+              label: const Text('طبّق الملف على الريسيفر (بالشبكة)'),
+            ),
+            const Text('مسح / أسامي / قفل / ترتيب بس. الأقمار والترددات بالفلاشة بس.', textAlign: TextAlign.center, style: TextStyle(fontSize: 11, color: kMuted)),
           ],
           if (saved != null)
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(12),
-                child: Text('اتحفظ ✓ $saved\nانقله للفلاشة وحمّله على الريسيفر. لو الريسيفر مش شايفه، سمّيه بنفس اسم الملف الأصلي (${d.fileName}) — وخلي الأصل معاك على جنب.', style: const TextStyle(fontSize: 12, height: 1.5)),
+                child: Text(
+                    'اتحفظ ✓ $saved\n\nعلشان تحمّله على الريسيفر بالفلاشة:\n'
+                    '1. انسخ الملف الجديد للفلاشة (في نفس المكان اللي الملف الأصلي كان فيه).\n'
+                    '2. لو الريسيفر مش شايفه، غيّر اسمه لنفس اسم الملف الأصلي بالظبط (${d.fileName}).\n'
+                    '3. من قايمة الريسيفر: تحميل/استرجاع من USB (الاسم بيختلف من ريسيفر للتاني) واختار الملف.\n'
+                    '4. خلي الملف الأصلي معاك على الفلاشة في فولدر تاني — لو حاجة باظت ترجّعه بنفس الطريقة.',
+                    style: const TextStyle(fontSize: 12, height: 1.6)),
               ),
             ),
           const SizedBox(height: 10),
           const Text('كله على الموبايل — مفيش نت ولا حاجة بتتبعت لأي حد. الحاجات اللي منعرفهاش في الملف بتفضل زي ما هي بالظبط، والملف بيتحفظ بنفس نسخته.', style: TextStyle(fontSize: 11, color: kMuted)),
+        ],
+      ]),
+    );
+  }
+}
+
+// ---------------- v-ch5: طبّق الملف على الريسيفر (بالشبكة) ----------------
+/// بيقارن الملف (الأصلي + اللي اتعدل) بقنوات الريسيفر، ويبعت بالأوامر المعروفة بس:
+/// 1002 مسح، 1001 أسامي، 1003 قفل (تجريبي)، وبعدين الترتيب بصفحة الترتيب نفسها (1005 + أول حركة بتتجرب).
+/// الأقمار والترددات مش بتتبعت (مفيش أمر نعرفه) — دي بالفلاشة بس.
+List<ChApplyCh> chfApplyList(ChFDoc d) => [
+      for (final p in [...d.tv, ...d.radio]) ChApplyCh(p.uid, d.idOf(p), d.nameOf(p), p.radio, lock: d.flagOf(p, 'Lock')),
+    ];
+
+class ChFApplyPage extends StatefulWidget {
+  final ChFDoc doc;
+  const ChFApplyPage({super.key, required this.doc});
+  @override
+  State<ChFApplyPage> createState() => _ChFApplyPageState();
+}
+
+class _ChFApplyPageState extends State<ChFApplyPage> {
+  GmClient? gm;
+  bool mine = false, busy = true, cancel = false, done = false;
+  String step = 'بتصل بالريسيفر…', err = '';
+  List<StbChannel> rx = [];
+  ChApplyPlan? plan;
+  bool _editLock = false;
+  final List<String> report = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    final g = gm;
+    if (mine && g != null) g.disconnect().catchError((_) {});
+    super.dispose();
+  }
+
+  void _log(String m) => AppLog.add('FILE→STB', m);
+
+  Future<void> _load() async {
+    setState(() {
+      busy = true;
+      err = '';
+      step = 'بتصل بالريسيفر…';
+    });
+    try {
+      var g = gm;
+      if (g == null || !g.connected) {
+        final a = GmClient.active;
+        if (a != null && a.connected) {
+          g = a;
+          mine = false;
+        } else {
+          final ip = Store.receiverIp ?? StbBook.all.firstOrNull?.ip;
+          if (ip == null || ip.isEmpty) throw StateError('مفيش ريسيفر متسجل. افتح تبويب الريسيفر واتصل بيه مرة الأول');
+          g = GmClient(ip);
+          await g.connect();
+          mine = true;
+        }
+        gm = g;
+      }
+      _log('اتصال ${g.host}${mine ? ' (اتصال جديد من الصفحة دي)' : ' (نفس اتصال تبويب الريسيفر)'}');
+      setState(() => step = 'بحمّل قنوات الريسيفر…');
+      final l = await g.channels(progress: (n) {
+        if (mounted) setState(() => step = 'بحمّل قنوات الريسيفر… $n');
+      });
+      if (!mounted) return;
+      final d = widget.doc;
+      final orig = chfApplyList(ChFDoc.parse(d.fileName, d.orig));
+      final now = chfApplyList(d);
+      final pl = chApplyFilePlan(orig: orig, now: now, rx: l);
+      _log('مقارنة: الملف الأصلي ${orig.length} • دلوقتي ${now.length} • الريسيفر ${l.length} • اتطابق ${pl.matched} (بالاسم ${pl.byName}) • مسح ${pl.del.length} • أسامي ${pl.ren.length} • قفل +${pl.lockOn.length}/-${pl.lockOff.length} • مش على الريسيفر ${pl.missing.length} • زيادة على الريسيفر ${pl.extra}');
+      final lk = await gmEditLockOn(g);
+      if (!mounted) return;
+      setState(() {
+        rx = l;
+        plan = pl;
+        _editLock = lk == true;
+        busy = false;
+      });
+    } catch (e) {
+      _log('تحميل ✗ $e');
+      if (mounted) {
+        setState(() {
+          busy = false;
+          err = '$e';
+        });
+      }
+    }
+  }
+
+  int _moves(List<String> want, bool radio) {
+    final o = [for (final c in rx) if (c.radio == radio) c];
+    final p = chOrderByIds(o, want);
+    var n = 0;
+    for (var i = 0; i < o.length; i++) {
+      if (o[i].id != p[i].id) n++;
+    }
+    return n;
+  }
+
+  Future<void> _run() async {
+    final g = gm, pl = plan;
+    if (g == null || pl == null) return;
+    final lockN = pl.lockOn.length + pl.lockOff.length;
+    if (!await confirm(
+        context,
+        'هبعت للريسيفر:\n• مسح ${pl.del.length} قناة\n• تغيير ${pl.ren.length} اسم\n• قفل/فتح $lockN قناة (تجريبي — بالباسورد)\n• وبعدين الترتيب (هتشوف الحركات وتأكد قبلها)\n\nهحفظ نسخة احتياطي الأول. المسح مالوش رجوع غير بالنسخة. تكمل؟')) {
+      _log('تطبيق: اتلغى من التأكيد');
+      return;
+    }
+    String? pwd;
+    if (lockN > 0) {
+      if (!mounted) return;
+      final p = await askText(context, 'باسورد الريسيفر (للقفل/الفتح) — سيبه فاضي وتخطّى القفل', obscure: true, type: TextInputType.number);
+      if (p != null && p.isNotEmpty) {
+        try {
+          if (await g.passwordOk(p)) {
+            pwd = p;
+            _log('القفل: الباسورد صح');
+          } else {
+            _log('القفل: الباسورد غلط — هتخطّى القفل');
+            if (mounted) toast(context, 'الباسورد غلط — هكمّل من غير القفل');
+          }
+        } catch (e) {
+          _log('القفل: فحص الباسورد ✗ $e');
+        }
+      } else {
+        _log('القفل: اتخطّى (مفيش باسورد)');
+      }
+    }
+    setState(() {
+      busy = true;
+      cancel = false;
+      report.clear();
+    });
+    try {
+      setState(() => step = 'بحفظ نسخة احتياطي من الريسيفر…');
+      final f = await chWriteFiles(rx, g.info);
+      _log('نسخة احتياطي ${f.first.path}');
+      report.add('نسخة احتياطي ✓');
+      // 1) المسح
+      for (var i = 0; i < pl.del.length && !cancel; i += 50) {
+        final part = pl.del.sublist(i, min(i + 50, pl.del.length));
+        setState(() => step = 'بمسح ${i + part.length} من ${pl.del.length}…');
+        _log('1002 مسح ${part.length}: ${part.take(5).map((c) => c.name).join(', ')}${part.length > 5 ? '…' : ''}');
+        await g.deleteChannels(part);
+        await Future.delayed(const Duration(milliseconds: 600));
+      }
+      if (pl.del.isNotEmpty) report.add('مسح ${pl.del.length} اتبعت');
+      // 2) الأسامي
+      var rn = 0;
+      for (final (c, n) in pl.ren) {
+        if (cancel) break;
+        setState(() => step = 'بغيّر الأسامي ${rn + 1} من ${pl.ren.length}…');
+        await g.renameChannel(c, n);
+        rn++;
+        await Future.delayed(const Duration(milliseconds: 300));
+      }
+      if (pl.ren.isNotEmpty) {
+        _log('1001 أسامي: اتبعت $rn من ${pl.ren.length}');
+        report.add('أسامي: اتبعت $rn من ${pl.ren.length}');
+      }
+      // 3) القفل (1003 بيقلب الحالة)
+      if (pwd != null && !cancel) {
+        final t = [...pl.lockOn, ...pl.lockOff];
+        for (var i = 0; i < t.length && !cancel; i += 50) {
+          final part = t.sublist(i, min(i + 50, t.length));
+          setState(() => step = 'بقفل/بفتح ${i + part.length} من ${t.length}…');
+          await g.passwordOk(pwd);
+          _log('1003 قفل/فتح ${part.length}');
+          await g.lockChannels(part);
+          await Future.delayed(const Duration(milliseconds: 600));
+        }
+        report.add('قفل/فتح: اتبعت ${t.length} (تجريبي)');
+      }
+      if (cancel) {
+        _log('تطبيق: وقفته بإيدك');
+        report.add('وقفت بإيدك — الترتيب متبعتش');
+        if (mounted) setState(() => busy = false);
+        return;
+      }
+      // 4) نتأكد ونرتب
+      setState(() => step = 'بقرا القنوات تاني من الريسيفر…');
+      await Future.delayed(const Duration(milliseconds: 900));
+      final fresh = await g.channels();
+      final names = {for (final c in fresh) '${c.radio ? 1 : 0}|${c.id}': c.name};
+      final okRen = pl.ren.where((r) => names['${r.$1.radio ? 1 : 0}|${r.$1.id}']?.trim() == r.$2.trim()).length;
+      final left = pl.del.where((c) => names.containsKey('${c.radio ? 1 : 0}|${c.id}')).length;
+      _log('بعد الإرسال: أسامي اتأكد $okRen من ${pl.ren.length} • مسح لسه موجود $left من ${pl.del.length}');
+      if (pl.ren.isNotEmpty) report.add('الأسامي اللي اتأكدت من الريسيفر: $okRen من ${pl.ren.length}');
+      if (pl.del.isNotEmpty) report.add(left == 0 ? 'المسح اتأكد ✓' : 'لسه $left قناة متمسحتش');
+      if ((okRen < pl.ren.length || left > 0) && _editLock) report.add('ممكن السبب: «قفل تعديل القنوات» شغال على الريسيفر');
+      if (!mounted) return;
+      setState(() {
+        rx = fresh;
+        busy = false;
+        step = '';
+      });
+      for (final radio in [false, true]) {
+        final want = radio ? pl.wantRadio : pl.wantTv;
+        final o = [for (final c in fresh) if (c.radio == radio) c];
+        final p = chOrderByIds(o, want);
+        if (listEquals([for (final c in o) c.id], [for (final c in p) c.id])) continue;
+        if (!mounted) return;
+        _log('الترتيب: ${radio ? 'الراديو' : 'التلفزيون'} — بفتح صفحة الترتيب بالترتيب المطلوب');
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: g, channels: fresh, radio: radio, hub: false, wantIds: want, autoApply: true, onChanged: () async {})));
+        report.add('ترتيب ${radio ? 'الراديو' : 'التلفزيون'}: اتفتح في صفحة الترتيب');
+      }
+      done = true;
+    } catch (e) {
+      _log('تطبيق ✗ $e');
+      report.add('خطأ وقفني: $e');
+      if (mounted) toast(context, 'خطأ: $e');
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Widget _row(String a, String b, {Color? c}) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(children: [Expanded(child: Text(a, style: const TextStyle(fontSize: 13))), Text(b, style: TextStyle(fontWeight: FontWeight.w700, color: c ?? kGold))]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final pl = plan;
+    final low = pl != null && pl.origCount > 0 && pl.matched < pl.origCount * 0.5;
+    final mTv = pl == null ? 0 : _moves(pl.wantTv, false), mRa = pl == null ? 0 : _moves(pl.wantRadio, true);
+    return Scaffold(
+      appBar: AppBar(title: const Text('طبّق الملف على الريسيفر'), actions: [IconButton(onPressed: busy ? null : _load, icon: const Icon(Icons.refresh_rounded))]),
+      body: ListView(padding: const EdgeInsets.all(12), children: [
+        Card(
+          color: kGold.withValues(alpha: 0.10),
+          child: const Padding(
+            padding: EdgeInsets.all(12),
+            child: Text('تجريبي: بيبعت تعديلات الملف (مسح / أسامي / قفل / ترتيب) للريسيفر بالشبكة بالأوامر اللي التطبيق بيستخدمها أصلاً. الأقمار والترددات بالفلاشة بس — مش بتتبعت.', style: TextStyle(fontSize: 12, height: 1.5)),
+          ),
+        ),
+        if (_editLock && gm != null) chEditLockBanner(context, gm!, after: _load),
+        if (busy) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          Padding(padding: const EdgeInsets.all(8), child: Text(step, style: const TextStyle(fontSize: 12))),
+          if (plan != null) Align(child: TextButton(onPressed: () => setState(() => cancel = true), child: const Text('وقّف'))),
+        ],
+        if (err.isNotEmpty) Padding(padding: const EdgeInsets.all(12), child: Text(err, style: const TextStyle(color: kBad))),
+        if (pl != null) ...[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(children: [
+                _row('قنوات الريسيفر', '${rx.length}'),
+                _row('اتطابقت مع الملف', '${pl.matched} من ${pl.origCount}${pl.byName > 0 ? ' (${pl.byName} بالاسم)' : ''}', c: low ? kBad : null),
+                const Divider(),
+                _row('هتتمسح', '${pl.del.length}'),
+                _row('أسامي هتتغير', '${pl.ren.length}'),
+                _row('قفل / فتح (تجريبي)', '${pl.lockOn.length} / ${pl.lockOff.length}'),
+                _row('حركات الترتيب (تقريباً)', '${mTv + mRa}${mTv + mRa > 0 ? ' • ${chMovesEta(mTv + mRa)} (تقدير)' : ''}'),
+                if (pl.extra > 0) _row('على الريسيفر ومش في الملف (هتفضل في الآخر)', '${pl.extra}', c: kMuted),
+              ]),
+            ),
+          ),
+          if (low)
+            Card(
+              color: Colors.red.withValues(alpha: .12),
+              child: const Padding(
+                padding: EdgeInsets.all(12),
+                child: Text('أقل من نص الملف اتطابق مع الريسيفر — غالباً الملف ده مش من الريسيفر ده أو اتعمل بحث جديد بعده. الأحسن تاخد ملف جديد من الريسيفر (فلاشة) وتعدّل عليه.', style: TextStyle(fontSize: 12, color: Colors.redAccent)),
+              ),
+            ),
+          if (pl.missing.isNotEmpty)
+            ExpansionTile(
+              title: Text('مش على الريسيفر — محتاجة فلاشة/بحث (${pl.missing.length})', style: const TextStyle(fontSize: 13)),
+              children: [
+                for (final n in pl.missing.take(200)) ListTile(dense: true, title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text(n.isEmpty ? '(من غير اسم)' : n, style: const TextStyle(fontSize: 12))))),
+                if (pl.missing.length > 200) Text('… و${pl.missing.length - 200} كمان', style: const TextStyle(fontSize: 11, color: kMuted)),
+              ],
+            ),
+          const Padding(padding: EdgeInsets.fromLTRB(4, 8, 4, 8), child: Text('الترتيب: لو الملف فيه قنوات مش على الريسيفر بتتشال من الحساب، والباقي بيترتب زي الملف. الأقمار والترددات بالفلاشة بس.', style: TextStyle(fontSize: 11, color: kMuted))),
+          FilledButton.icon(
+            onPressed: busy || (pl.empty && mTv + mRa == 0) || pl.matched == 0 ? null : _run,
+            icon: const Icon(Icons.send_rounded),
+            label: Text(pl.matched == 0 ? 'مفيش ولا قناة اتطابقت' : pl.empty && mTv + mRa == 0 ? 'الريسيفر زي الملف — مفيش حاجة تتبعت' : 'ابعت للريسيفر'),
+          ),
+          if (report.isNotEmpty)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(done ? 'خلص ✓' : 'اللي حصل', style: const TextStyle(fontWeight: FontWeight.w800, color: kGold)),
+                  for (final r in report) Text('• $r', style: const TextStyle(fontSize: 12, height: 1.5)),
+                ]),
+              ),
+            ),
         ],
       ]),
     );
@@ -10805,71 +11851,107 @@ class _ReceiverSecurityPageState extends State<ReceiverSecurityPage> {
     return v.isNotEmpty && v != '0' && v.toLowerCase() != 'false';
   }
 
-  Future<String?> _pwd([String t = 'باسورد الريسيفر']) async {
+  // v-ch5: كل خطوة بتتكتب في السجل (السجل اللي فات كان فيه 1056 نجح ومفيش بعده حاجة)
+  void _log(String m) => AppLog.add('SEC', m);
+  void _cancelled(String what) {
+    _log('$what: اتلغى');
+    if (mounted) toast(context, 'اتلغى — مفيش حاجة اتبعتت ($what)');
+  }
+
+  Future<String?> _pwd([String t = 'باسورد الريسيفر', String what = '']) async {
     final p = await askText(context, t, obscure: true, type: TextInputType.number);
-    if (p == null || p.isEmpty) return null;
-    if (!await widget.gm.passwordOk(p)) {
-      if (mounted) toast(context, 'الباسورد غلط');
+    if (p == null || p.isEmpty) {
+      _cancelled(what.isEmpty ? t : what);
+      return null;
+    }
+    try {
+      _log('${what.isEmpty ? t : what}: بفحص الباسورد (1056)');
+      if (!await widget.gm.passwordOk(p)) {
+        _log('${what.isEmpty ? t : what}: الباسورد غلط');
+        if (mounted) toast(context, 'الباسورد غلط');
+        return null;
+      }
+    } catch (e) {
+      _log('${what.isEmpty ? t : what}: فحص الباسورد ✗ $e');
+      if (mounted) toast(context, 'مقدرتش أفحص الباسورد: $e');
+      return null;
+    }
+    _log('${what.isEmpty ? t : what}: الباسورد صح — بكمّل');
+    if (!mounted) {
+      _log('${what.isEmpty ? t : what}: الصفحة اتقفلت بعد الباسورد — مفيش حاجة اتبعتت');
       return null;
     }
     return p;
   }
 
-  Future<void> _run(Future<void> Function() f, String ok) async {
+  Future<void> _run(Future<void> Function() f, String ok, String what) async {
     setState(() => busy = true);
     try {
+      _log('$what: ببعت الطلب');
       await f();
+      _log('$what: اتبعت — بقرا الحالة تاني (13 + 20)');
       if (mounted) toast(context, ok);
       await Future.delayed(const Duration(milliseconds: 600));
       await load();
+      _log('$what: الحالة بعدها ${st.entries.map((e) => '${e.key}=${e.value}').join(' ')}');
     } catch (e) {
+      _log('$what ✗ $e');
       if (mounted) toast(context, 'خطأ: $e');
     }
     if (mounted) setState(() => busy = false);
   }
 
   Future<void> toggle(String k, bool v) async {
-    final p = await _pwd();
+    final what = '${v ? 'تشغيل' : 'إيقاف'} $k';
+    _log('$what: بدأ (الحالي ${st[k] ?? '-'})');
+    final p = await _pwd('باسورد الريسيفر', what);
     if (p == null) return;
     final n = Map<String, dynamic>.from(st)..[k] = v ? '1' : '0';
-    await _run(() => widget.gm.saveLocks(n), 'اتبعت — بقرا الحالة تاني');
+    _log('$what: هبعت 1051 ${n.entries.where((e) => e.key.contains('Lock') || e.key == 'AgeRating').map((e) => '${e.key}=${e.value}').join(' ')}');
+    await _run(() => widget.gm.saveLocks(n), 'اتبعت — بقرا الحالة تاني', what);
+    if (mounted && loaded && _on(k) != v) {
+      _log('$what: الحالة متغيرتش بعد 1051');
+      toast(context, 'اتبعت بس الريسيفر لسه بيقول ${_on(k) ? 'شغال' : 'مقفول'} — ابعتلي السجل');
+    }
   }
 
   Future<void> screenLock(bool on) async {
     String p = '';
     if (!on) {
-      final x = await _pwd('باسورد فتح الشاشة');
+      final x = await _pwd('باسورد فتح الشاشة', 'فتح الشاشة');
       if (x == null) return;
       p = x;
     }
-    await _run(() => widget.gm.screenLock(on, pwd: p), on ? 'قفلت شاشة الريسيفر' : 'فتحت الشاشة');
+    await _run(() => widget.gm.screenLock(on, pwd: p), on ? 'قفلت شاشة الريسيفر' : 'فتحت الشاشة', on ? 'قفل الشاشة (1053)' : 'فتح الشاشة (1008)');
   }
 
   Future<void> changePwd() async {
-    final o = await _pwd('الباسورد الحالي');
+    final o = await _pwd('الباسورد الحالي', 'تغيير الباسورد');
     if (o == null) return;
     if (!mounted) return;
     final n = await askText(context, 'الباسورد الجديد (أرقام)', obscure: true, type: TextInputType.number);
-    if (n == null || n.isEmpty || !mounted) return;
+    if (n == null || n.isEmpty || !mounted) return _cancelled('تغيير الباسورد');
     final n2 = await askText(context, 'اكتب الجديد تاني للتأكيد', obscure: true, type: TextInputType.number);
     if (n2 != n) {
+      _log('تغيير الباسورد: التأكيد مش متطابق — اتلغى');
       if (mounted) toast(context, 'مش متطابقين — اتلغى');
       return;
     }
-    await _run(() => widget.gm.changePassword(o, n), 'اتبعت طلب تغيير الباسورد — جرّب الباسورد الجديد');
+    await _run(() => widget.gm.changePassword(o, n), 'اتبعت طلب تغيير الباسورد — جرّب الباسورد الجديد', 'تغيير الباسورد (1052)');
   }
 
   Future<void> reset(int req, String what) async {
-    final p = await _pwd();
+    final p = await _pwd('باسورد الريسيفر', 'مسح $what ($req)');
     if (p == null || !mounted) return;
-    if (!await confirm(context, 'هتمسح $what من الريسيفر نهائي ومفيش رجوع.\n\nمتأكد؟')) return;
+    if (!await confirm(context, 'هتمسح $what من الريسيفر نهائي ومفيش رجوع.\n\nمتأكد؟')) return _cancelled('مسح $what');
     if (!mounted) return;
     final w = await askText(context, 'تأكيد أخير: اكتب كلمة مسح علشان تكمل', hint: 'مسح');
     if (w?.trim() != 'مسح') {
+      _log('مسح $what: التأكيد الأخير اتلغى');
       if (mounted) toast(context, 'اتلغى — مفيش حاجة اتمسحت');
       return;
     }
-    await _run(() => widget.gm.factoryReset(req), 'اتبعت أمر المسح — الريسيفر ممكن يعيد التشغيل');
+    await _run(() => widget.gm.factoryReset(req), 'اتبعت أمر المسح — الريسيفر ممكن يعيد التشغيل', 'مسح $what ($req)');
   }
 
   @override
@@ -15283,7 +16365,8 @@ class GmClient extends ChangeNotifier {
   Future<dynamic> send(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12)}) async {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
-    if (request != 26) AppLog.add('STB', '→ $request $body');
+    // v-ch5: طلبات الباسورد (1056 فحص، 1008 فتح الشاشة، 1052 تغيير) مبتتكتبش بالباسورد في السجل
+    if (request != 26) AppLog.add('STB', '→ $request ${const {1056, 1008, 1052}.contains(request) ? '(الباسورد مخفي)' : body}');
     Completer<GmPacket>? c;
     if (reply) {
       _wait.remove(request);
@@ -27570,6 +28653,10 @@ abstract class ChEngine extends ChangeNotifier {
   Future<void> selectAudio(String id);
   Widget view(); // بيملا المساحة اللي يتحط فيها
   Future<void> close();
+  /// v-ch5: تسجيل نفس البث اللي شغال (من غير اتصال تاني بالريسيفر). القديم (ExoPlayer) مبيعرفش
+  bool get canRecord => false;
+  /// [path] فاضي = وقّف التسجيل
+  Future<void> recSet(String path) async => throw UnsupportedError('التسجيل بالمشغّل الجديد بس');
 
   static ChEngine create(String kind, String url) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url);
 }
@@ -27667,6 +28754,16 @@ class MpvChEngine extends ChEngine {
   String? get errorDescription => _err;
   @override
   bool get audioTracksSupported => true;
+  @override
+  bool get canRecord => _p?.platform is mk.NativePlayer;
+
+  /// v-ch5: خاصية mpv «stream-record»: بتكتب البث نفسه (اللي جاي من الريسيفر) في ملف .ts — نفس الاتصال، مفيش طلب تاني
+  @override
+  Future<void> recSet(String path) async {
+    final np = _p?.platform;
+    if (np is! mk.NativePlayer) throw UnsupportedError('المشغّل مش جاهز');
+    await np.setProperty('stream-record', path);
+  }
 
   @override
   Future<void> initialize(Duration timeout) async {
@@ -27844,6 +28941,186 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
 
   StbChannel get ch => widget.list[idx];
 
+  // ---------- v-ch5: تسجيل القناة اللي شغالة ----------
+  String? _recPath, _recName;
+  ChEngine? _recEng;
+  DateTime? _recAt;
+  int _recBytes = 0, _recTicks = 0;
+  Timer? _recTimer;
+  ScaffoldMessengerState? _msgr;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _msgr = ScaffoldMessenger.maybeOf(context);
+  }
+
+  static Future<Directory> _recDir() async {
+    final d = Directory('${(await getApplicationSupportDirectory()).path}/rec');
+    await d.create(recursive: true);
+    return d;
+  }
+
+  /// تسجيلات فضلت في فولدر التطبيق (التطبيق اتقفل فجأة وهو بيسجل) → نحفظها في Download/A2R
+  static Future<void> _salvage(Directory d, String skip, ScaffoldMessengerState? m) async {
+    try {
+      for (final f in d.listSync().whereType<File>()) {
+        if (f.path == skip || !f.path.endsWith('.ts')) continue;
+        AppLog.add('PLAYER', 'تسجيل قديم فضل في فولدر التطبيق: ${f.uri.pathSegments.last} — بحفظه');
+        await _recSave(f.path, f.uri.pathSegments.last, m, why: 'تسجيل قديم مكانش اتحفظ');
+      }
+    } catch (e) {
+      AppLog.add('PLAYER', 'تسجيلات قديمة ✗ $e');
+    }
+  }
+
+  static Future<void> _recSave(String path, String name, ScaffoldMessengerState? m, {String why = ''}) async {
+    void say(String t, {String? uri, String? mime}) {
+      if (m == null || !m.mounted) return;
+      m.hideCurrentSnackBar();
+      m.showSnackBar(SnackBar(
+        content: Text(t),
+        duration: const Duration(seconds: 8),
+        action: uri == null || uri.isEmpty ? null : SnackBarAction(label: 'افتحه', onPressed: () => Native4.openUri(uri, mime ?? 'video/*')),
+      ));
+    }
+
+    final f = File(path);
+    try {
+      final len = f.existsSync() ? f.lengthSync() : 0;
+      if (len == 0) {
+        AppLog.add('PLAYER', 'تسجيل: الملف فاضي (0 بايت) — مااتحفظش${why.isEmpty ? '' : ' ($why)'}');
+        if (f.existsSync()) await f.delete();
+        say('التسجيل طلع فاضي — مااتحفظش. ابعتلي السجل');
+        return;
+      }
+      final r = await Native4.saveDownload(path, name);
+      AppLog.add('PLAYER', 'تسجيل: اتحفظ $name ${fmtBytes(len)} → ${r == null ? '✗ مقدرتش أحفظ' : r.path.isEmpty ? 'Download/A2R' : r.path}${why.isEmpty ? '' : ' ($why)'}');
+      if (r == null) {
+        say('مقدرتش أحفظ التسجيل في Download/A2R — هحاول تاني أول ما تسجّل تاني');
+        return;
+      }
+      await f.delete();
+      final mime = r.mime.startsWith('video') ? r.mime : 'video/*';
+      say('اتحفظ: Download/A2R/$name (${fmtBytes(len)})${why.isEmpty ? '' : ' • $why'}', uri: r.uri, mime: mime);
+      if (r.uri.isNotEmpty) unawaited(Native4.notifyFile('تسجيل اتحفظ', '$name • ${fmtBytes(len)} — دوس علشان تفتحه', r.uri, mime).catchError((_) {}));
+    } catch (e) {
+      AppLog.add('PLAYER', 'تسجيل: حفظ ✗ $e');
+      say('خطأ في حفظ التسجيل: $e');
+    }
+  }
+
+  Future<void> _recToggle() async => _recPath == null ? _recStart() : _recStop();
+
+  Future<void> _recStart() async {
+    final c = vc;
+    if (c == null || loading || err != null) return toast(context, 'استنى القناة تشتغل الأول وبعدين سجّل');
+    if (!c.canRecord) return toast(context, 'التسجيل شغال على «المشغّل الجديد» بس — غيّره من ⋮ وجرّب تاني');
+    final dir = await _recDir();
+    final free = await chFreeMb(dir.path);
+    if (!mounted) return;
+    AppLog.add('PLAYER', 'تسجيل: المساحة الفاضية ${free == null ? 'مش معروفة' : '$free MB'}');
+    if (free != null && free < 1500) {
+      if (!await confirm(context, 'المساحة الفاضية على الموبايل حوالي $free ميجا بس. التسجيل بياخد تقريباً ١–٣ جيجا في الساعة (حسب القناة)، ولما يخلص بيتنسخ لـ Download/A2R (يعني محتاج قده مرة كمان لحظة الحفظ). تكمل؟')) return;
+      if (!mounted) return;
+    }
+    final name = chRecName(ch.name, DateTime.now());
+    final path = '${dir.path}/$name';
+    try {
+      await c.recSet(path);
+    } catch (e) {
+      AppLog.add('PLAYER', 'تسجيل: مقدرتش أبدأ $e');
+      if (mounted) toast(context, 'مقدرتش أبدأ التسجيل: $e');
+      return;
+    }
+    AppLog.add('PLAYER', 'تسجيل: بدأ ${ch.name} → $name (stream-record على نفس البث، من غير اتصال تاني)');
+    unawaited(_salvage(dir, path, _msgr));
+    setState(() {
+      _recPath = path;
+      _recName = name;
+      _recEng = c;
+      _recAt = DateTime.now();
+      _recBytes = 0;
+      _recTicks = 0;
+    });
+    _recTimer?.cancel();
+    _recTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final p = _recPath;
+      if (p == null || !mounted) return;
+      try {
+        final f = File(p);
+        _recBytes = f.existsSync() ? f.lengthSync() : 0;
+      } catch (_) {}
+      _recTicks++;
+      if (_recTicks == 12 && _recBytes == 0) {
+        AppLog.add('PLAYER', 'تسجيل: 12 ثانية ومفيش ولا بايت اتكتب');
+        toast(context, 'التسجيل مش بيكتب حاجة لسه — لو فضل كده وقّفه وابعتلي السجل');
+      }
+      if (_recTicks % 30 == 0) {
+        final fr = await chFreeMb(p.substring(0, p.lastIndexOf('/')));
+        if (fr != null && fr < 400 && _recPath == p) {
+          AppLog.add('PLAYER', 'تسجيل: المساحة قربت تخلص ($fr MB) — وقفته');
+          await _recStop(why: 'وقف لوحده: المساحة قربت تخلص');
+          return;
+        }
+      }
+      if (mounted) setState(() {});
+    });
+    _poke();
+  }
+
+  Future<void> _recStop({String why = ''}) async {
+    final p = _recPath, n = _recName, e = _recEng;
+    if (p == null || n == null) return;
+    _recTimer?.cancel();
+    _recTimer = null;
+    if (mounted) {
+      setState(() {
+        _recPath = null;
+        _recName = null;
+        _recEng = null;
+      });
+    } else {
+      _recPath = null;
+    }
+    try {
+      await e?.recSet('');
+    } catch (x) {
+      AppLog.add('PLAYER', 'تسجيل: وقف ✗ $x');
+    }
+    AppLog.add('PLAYER', 'تسجيل: وقف ${why.isEmpty ? 'بإيدك' : why} • ${_recAt == null ? '' : DateTime.now().difference(_recAt!).inSeconds}s');
+    await Future.delayed(const Duration(milliseconds: 400)); // mpv يقفل الملف
+    await _recSave(p, n, _msgr, why: why);
+  }
+
+  String get _recLabel {
+    final s = _recAt == null ? 0 : DateTime.now().difference(_recAt!).inSeconds;
+    final t = '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
+    return '$t • ${(_recBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Widget _recPill() => Material(
+        color: const Color(0xFFD32F2F),
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _recStop(),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.fiber_manual_record_rounded, color: Colors.white, size: 14),
+                const SizedBox(width: 4),
+                Text(_recLabel, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                const SizedBox(width: 4),
+                const Icon(Icons.stop_rounded, color: Colors.white, size: 16),
+              ]),
+            ),
+          ),
+        ),
+      );
+
   @override
   void initState() {
     super.initState();
@@ -27865,7 +29142,25 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     final c = vc;
     vc = null;
     c?.removeListener(_onTick);
-    c?.close();
+    if (_recPath != null) {
+      // v-ch5: المشغّل اتقفل وهو بيسجل → نوقف التسجيل الأول (الملف يتقفل صح)، وبعدين نقفل المشغّل ونحفظ
+      final p = _recPath!, n = _recName ?? 'تسجيل.ts', e = _recEng, m = _msgr;
+      _recTimer?.cancel();
+      _recPath = null;
+      unawaited(() async {
+        try {
+          await e?.recSet('');
+        } catch (_) {}
+        AppLog.add('PLAYER', 'تسجيل: وقف لوحده (المشغّل اتقفل)');
+        await Future.delayed(const Duration(milliseconds: 400));
+        try {
+          await c?.close();
+        } catch (_) {}
+        await _recSave(p, n, m, why: 'المشغّل اتقفل');
+      }());
+    } else {
+      c?.close();
+    }
     _pending?.close();
     if (!widget.demo) widget.gm.stopStream().catchError((_) {});
     if (bright >= 0) PlayerNative.brightness(-1);
@@ -27909,6 +29204,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       noPicture = false;
     });
     _spGet(() => Store.p.setString('stb_last_play', jsonEncode({'id': ch.id, 'n': ch.name, 'r': ch.radio})));
+    if (_recPath != null) await _recStop(why: retry ? 'البث اتقطع واتفتح تاني' : 'القناة اتغيرت');
     final old = vc;
     vc = null;
     old?.removeListener(_onTick);
@@ -28386,6 +29682,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                       ]),
                     ),
                   ),
+                if (_recPath != null && (!overlay || pip)) Positioned(top: 6, left: 6, child: IgnorePointer(ignoring: pip, child: _recPill())),
                 if (overlay && !pip) ...[
                   Positioned(
                     top: 0,
@@ -28404,6 +29701,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                         const SizedBox(width: 8),
                         Expanded(child: Text(ch.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 16))),
                         if (ch.hd) const Badge2('HD'),
+                        if (_recPath != null) _recPill() else if (!widget.demo) _btn(Icons.fiber_manual_record_rounded, 'سجّل القناة دي (على الموبايل)', _recToggle, size: 24),
                         _btn(Icons.picture_in_picture_alt_rounded, 'صورة جوه صورة', _pip, size: 24),
                         PopupMenuButton<String>(
                           icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
