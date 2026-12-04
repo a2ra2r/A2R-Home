@@ -12,6 +12,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart' show EagerGestureRecognizer;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection; // chedit7
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -3545,6 +3546,8 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   Timer? _playTimer;
   // v-ch5: قايمة القنوات تفتح على القناة الشغالة
   final ScrollController _chSc = ScrollController();
+  final _chWatch = ChScrollWatch(); // chedit7
+  Timer? _livePoll; // chedit7: طلب 3 كل 10 ثواني وقايمة القنوات مفتوحة (لو الـnotify موصلش)
   final GlobalKey _chRow0 = GlobalKey(), _chRowPlay = GlobalKey();
 
   @override
@@ -3567,6 +3570,10 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     super.initState();
     kOpenChannel.addListener(_openFromShortcut);
     WidgetsBinding.instance.addObserver(this);
+    _chWatch.attach(_chSc);
+    _livePoll = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (mounted && connected && (view == 1 || ChannelOrganizerPage.openCount > 0)) _refreshPlaying();
+    });
     if (notifRemote) Native4.remoteNotif(true);
     if (kOpenChannel.value != null) WidgetsBinding.instance.addPostFrameCallback((_) => _openFromShortcut());
   }
@@ -3575,6 +3582,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   void dispose() {
     kOpenChannel.removeListener(_openFromShortcut);
     WidgetsBinding.instance.removeObserver(this);
+    _livePoll?.cancel();
     gm?.disconnect();
     super.dispose();
   }
@@ -3880,9 +3888,27 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   }
 
   Future<void> _refreshPlaying() async {
-    playingId = await gm?.playingId();
+    final before = playingId;
+    final got = await gm?.playingId();
+    if (got != null) playingId = got; // chedit7: لو الطلب فشل نسيب اللي معانا
     final ch = channels.where((c) => c.id == playingId).firstOrNull;
     if (ch != null) StbPrefs.addRecent(ch);
+    if (got != null && got != before) {
+      AppLog.add('STB', 'القناة الشغالة اتغيرت: ${ch?.name ?? got}');
+      kStbPlaying.value = got;
+      if (mounted && view == 1 && ch != null) {
+        final noFilter = q.trim().isEmpty && satF == null && !favOnly && group == null && !hdOnly && !ftaOnly;
+        if (chLiveJumpOk(dragging: false, dirty: false, selecting: false, filtered: !noFilter, userScrolled: _chWatch.recent)) {
+          if (ch.radio != radio) radio = ch.radio;
+          final i = _shown().indexWhere((c) => c.id == got);
+          if (i >= 0) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) chJumpToRow(_chSc, i == 0 ? _chRowPlay : _chRow0, _chRowPlay, i, guess: 58, extra: 6);
+            });
+          }
+        }
+      }
+    }
     if (mounted) setState(() {});
   }
 
@@ -3941,6 +3967,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       playingId = pid;
       if (ch != null && noFilter) radio = ch.radio;
     });
+    kStbPlaying.value = pid;
     final i = _shown().indexWhere((c) => c.id == pid);
     if (i < 0) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -5939,6 +5966,25 @@ String? chListPlaying(List<StbChannel> l) {
 
 /// v-ch5: يروح لصف رقم [i] في قايمة طويلة (آلاف القنوات) من غير ما يبني كل الصفوف:
 /// بيقيس صف ظاهر، يقفز للمكان التقريبي، وبعدين يظبطه على الصف نفسه
+/// chedit7: القناة الشغالة على الريسيفر دلوقتي (بتتحدّث لايف من notify 2001 / طلب 3 كل 10 ثواني) — كل الصفحات بتسمعها
+final ValueNotifier<String?> kStbPlaying = ValueNotifier<String?>(null);
+
+/// chedit7: هل المستخدم حرّك القايمة بإيده في آخر 5 ثواني؟ (القفز الأوتوماتيك مبيتحسبش)
+class ChScrollWatch {
+  int userAt = 0;
+  void attach(ScrollController sc) {
+    sc.addListener(() {
+      if (sc.hasClients && sc.position.userScrollDirection != ScrollDirection.idle) userAt = DateTime.now().millisecondsSinceEpoch;
+    });
+  }
+
+  bool get recent => DateTime.now().millisecondsSinceEpoch - userAt < 5000;
+}
+
+/// chedit7: نروح للقناة الشغالة لوحدنا؟ لأ لو بتسحب/بترتب/بتختار/فيه بحث أو فلتر/حرّكت القايمة بإيدك من قريب
+bool chLiveJumpOk({required bool dragging, required bool dirty, required bool selecting, required bool filtered, required bool userScrolled, bool busy = false}) =>
+    !dragging && !dirty && !selecting && !filtered && !userScrolled && !busy;
+
 void chJumpToRow(ScrollController sc, GlobalKey measure, GlobalKey target, int i, {double guess = 60, double extra = 0}) {
   if (!sc.hasClients || i < 0) return;
   final s = measure.currentContext?.size?.height;
@@ -6128,6 +6174,8 @@ class ChannelOrganizerPage extends StatefulWidget {
       this.playingId,
       this.wantIds,
       this.autoApply = false});
+  /// chedit7: كام صفحة ترتيب مفتوحة (علشان طلب 3 كل 10 ثواني يشتغل وهي مفتوحة بس)
+  static int openCount = 0;
   @override
   State<ChannelOrganizerPage> createState() => _ChannelOrganizerPageState();
 }
@@ -6174,6 +6222,10 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     view = widget.hub && !widget.select && widget.wantIds == null && satIds.where((x) => x != null).length > 1 ? null : -1;
     unawaited(_loadSats());
     unawaited(_checkEditLock());
+    ChannelOrganizerPage.openCount++;
+    _scW.attach(_sc);
+    _hubW.attach(_hubSc);
+    if (!_file) kStbPlaying.addListener(_onLivePlaying);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (view == null) {
@@ -6187,9 +6239,29 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
 
   @override
   void dispose() {
+    ChannelOrganizerPage.openCount--;
+    kStbPlaying.removeListener(_onLivePlaying);
     _sc.dispose();
     _hubSc.dispose();
     super.dispose();
+  }
+
+  // ---------- chedit7: القناة الشغالة لايف ----------
+  final _scW = ChScrollWatch(), _hubW = ChScrollWatch();
+  bool _dragging = false;
+
+  void _onLivePlaying() {
+    final v = kStbPlaying.value;
+    if (!mounted || v == null || v == _playing) return;
+    setState(() => _playing = v);
+    if (!orig.any((c) => c.id == v)) return; // راديو والصفحة تلفزيون (أو العكس)
+    final ok = chLiveJumpOk(dragging: _dragging, dirty: movesCount > 0, selecting: selMode, filtered: false, userScrolled: view == null ? _hubW.recent : _scW.recent, busy: busy);
+    if (!ok) return;
+    if (view == null) {
+      _jumpHub();
+    } else {
+      _jumpPlaying();
+    }
   }
 
   Future<void> _loadSats() async {
@@ -6201,7 +6273,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     }
   }
 
-  late final String? _playing = widget.playingId ?? chListPlaying(widget.channels);
+  late String? _playing = widget.playingId ?? chListPlaying(widget.channels); // chedit7: بيتغير لايف
 
   void _jumpPlaying() {
     final id = _playing;
@@ -7871,7 +7943,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (mounted) await _reloadFile();
   }
 
-  late final bool _pidHere = _playing != null && orig.any((c) => c.id == _playing);
+  bool get _pidHere => _playing != null && orig.any((c) => c.id == _playing);
   Widget _hubTile(int i, ChSatRow r, {required bool drag}) {
     final pid = _playing;
     final here = pid != null && _pidHere && (r.sat == null ? gmSatOf(pid) == null : gmSatOf(pid) == r.sat!.index);
@@ -7984,6 +8056,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       header: head,
       footer: foot,
       itemCount: satRows.length,
+      onReorderStart: (_) => _dragging = true,
+      onReorderEnd: (_) => _dragging = false,
       onReorderItem: (a, b) => _moveSat(a, b),
       itemBuilder: (_, i) => _hubTile(i, satRows[i], drag: true),
     );
@@ -8035,6 +8109,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                 scrollController: _sc,
                 buildDefaultDragHandles: !busy,
                 itemCount: vw.length,
+                onReorderStart: (_) => _dragging = true,
+                onReorderEnd: (_) => _dragging = false,
                 onReorder: (a, b) {
                   if (busy) return;
                   _moveTo(a, b > a ? b - 1 : b);
@@ -26088,6 +26164,59 @@ class _StbGroupsPageState extends State<StbGroupsPage> {
             setState(() {});
           },
         ),
+        ListTile(
+          leading: const Icon(Icons.swap_horiz_rounded),
+          title: const Text('غيّر القناة على الريسيفر الأول'),
+          subtitle: Text('${kZapLabels[stbZapMode()]}\nالتلفزيون هيتغير لنفس القناة (الريسيفر فيه تيونر واحد)', style: const TextStyle(fontSize: 12, color: kMuted)),
+          isThreeLine: true,
+          onTap: () async {
+            final cur = stbZapMode();
+            final v = await showModalBottomSheet<String>(
+              context: context,
+              builder: (c) => SafeArea(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const ListTile(title: Text('غيّر القناة على الريسيفر الأول'), subtitle: Text('الريسيفر بيبعت للموبايل القناة اللي شغال عليها بس. التلفزيون هيتغير لنفس القناة.', style: TextStyle(fontSize: 12, color: kMuted))),
+                  for (final e in kZapLabels.entries)
+                    ListTile(
+                      leading: Icon(e.key == cur ? Icons.radio_button_checked_rounded : Icons.radio_button_unchecked_rounded),
+                      title: Text(e.value),
+                      onTap: () => Navigator.pop(c, e.key),
+                    ),
+                ]),
+              ),
+            );
+            if (v == null) return;
+            await Store.p.setString('stb_zap_first', v);
+            setState(() {});
+          },
+        ),
+        if (stbEngineKind() == 'mpv')
+          ListTile(
+            leading: const Icon(Icons.memory_rounded),
+            title: const Text('فك تشفير الصورة'),
+            subtitle: Text(kHwdecLabels[stbHwdecMode()]!, style: const TextStyle(fontSize: 12, color: kMuted)),
+            onTap: () async {
+              final cur = stbHwdecMode();
+              final v = await showModalBottomSheet<String>(
+                context: context,
+                builder: (c) => SafeArea(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    const ListTile(title: Text('فك تشفير الصورة'), subtitle: Text('لو قنوات HD بتقطّع جرّب «تلقائي»؛ ولو لسه بتقطّع جرّب «مباشر». بيتطبّق من القناة الجاية.', style: TextStyle(fontSize: 12, color: kMuted))),
+                    for (final e in kHwdecLabels.entries)
+                      ListTile(
+                        leading: Icon(e.key == cur ? Icons.radio_button_checked_rounded : Icons.radio_button_unchecked_rounded),
+                        title: Text(e.value),
+                        onTap: () => Navigator.pop(c, e.key),
+                      ),
+                  ]),
+                ),
+              );
+              if (v == null) return;
+              await Store.p.setString('stb_hwdec', v);
+              MpvChEngine.directBroken = false;
+              setState(() {});
+            },
+          ),
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 12),
           child: Text('المجموعات دي على الموبايل بس (مش بتغيّر حاجة في الريسيفر). اسحب علشان ترتب، ودوس على المجموعة علشان ترتب قنواتها.', style: TextStyle(fontSize: 12, color: kMuted)),
@@ -29022,6 +29151,94 @@ const String kGmStreamUA = 'AppleCoreMedia/1.0.0.9A405 (iPad; U; CPU OS 5_0_1 li
 /// المشغّل اللي بيشغّل قنوات الريسيفر: 'mpv' = الجديد (الافتراضي) • 'exo' = القديم
 String stbEngineKind() => _spGet(() => Store.p.getString('stb_engine')) == 'exo' ? 'exo' : 'mpv';
 
+/// chedit7: فك تشفير الصورة في المشغّل الجديد — auto (كارت الشاشة ولو منفعش المعالج) / hw (كارت الشاشة مباشر، تجريبي) / sw (المعالج بس)
+String stbHwdecMode() {
+  final v = _spGet(() => Store.p.getString('stb_hwdec'));
+  return v == 'hw' || v == 'sw' ? v! : 'auto';
+}
+
+/// chedit7: الريسيفر فيه تيونر واحد → بيبث للموبايل القناة اللي شغالة عليه بس. قبل التشغيل نغيّرها عليه (1000) — auto / ask / no
+String stbZapMode() {
+  final v = _spGet(() => Store.p.getString('stb_zap_first'));
+  return v == 'ask' || v == 'no' ? v! : 'auto';
+}
+
+const kZapLabels = {
+  'auto': 'تلقائي (يغيّرها لوحده)',
+  'ask': 'اسألني كل مرة',
+  'no': 'لا (شغّل من غير ما تغيّر)',
+};
+
+/// skip-same = الريسيفر شغال عليها أصلاً • skip-off = الإعداد «لا» • ask • zap
+String zapDecision(String mode, String? current, String target) {
+  if (mode == 'no') return 'skip-off';
+  if (current != null && current == target) return 'skip-same';
+  return mode == 'ask' ? 'ask' : 'zap';
+}
+
+const kHwdecLabels = {
+  'auto': 'تلقائي (كارت الشاشة، ولو منفعش المعالج)',
+  'hw': 'كارت الشاشة مباشر (أسرع — تجريبي)',
+  'sw': 'المعالج بس',
+};
+
+/// chedit7: إعدادات mpv للبث الحي من الريسيفر — حجز أكبر في الرام + فك بكارت الشاشة بطريقة بتنفع مع خرج الصورة بتاع التطبيق
+class MpvTune {
+  /// media_kit على أندرويد بيستخدم vo=gpu: «mediacodec» العادي محتاج سطح مباشر (ده «Both surface and native_window are NULL» في اللوج)
+  /// → «mediacodec-copy» بيفك بالكارت وينسخ الصورة؛ ولو فشل mpv بيرجع للمعالج لوحده
+  static String hwdecFor(String mode) => mode == 'sw' ? 'no' : (mode == 'hw' ? 'mediacodec' : 'mediacodec-copy');
+  static String? voFor(String mode) => mode == 'hw' ? 'mediacodec_embed' : null; // null = الافتراضي (gpu)
+
+  /// حجم الحجز حسب رام الموبايل (MB)
+  static int bufBytes(int? ramMb) {
+    const mib = 1024 * 1024;
+    if (ramMb == null || ramMb <= 0) return 32 * mib;
+    if (ramMb <= 2048) return 24 * mib;
+    if (ramMb <= 3072) return 40 * mib;
+    return 64 * mib;
+  }
+
+  static Map<String, String> cacheProps(int? ramMb) => {
+        'cache': 'yes',
+        'cache-on-disk': 'no', // chedit6: «Failed to create file cache»
+        'cache-secs': '8',
+        'demuxer-readahead-secs': '8',
+        'demuxer-max-bytes': '${bufBytes(ramMb)}',
+        'demuxer-max-back-bytes': '${4 * 1024 * 1024}', // بث حي: مش محتاجين نرجع لورا كتير → رام أقل
+        'cache-pause': 'yes',
+        'cache-pause-initial': 'yes', // يستنى شوية بث في الأول قبل ما يبدأ → مايقطعش مع أول تهنيجة واي فاي
+        'cache-pause-wait': '1.5',
+        'framedrop': 'vo',
+        'video-sync': 'audio',
+        // المعالج: فك أسرع لقنوات HD (فرق الجودة بسيط) — مالهمش تأثير لما الكارت هو اللي بيفك
+        'vd-lavc-fast': 'yes',
+        'vd-lavc-skiploopfilter': 'nonref',
+        'vd-lavc-threads': '0',
+      };
+
+  static int? ramMb() {
+    try {
+      for (final l in File('/proc/meminfo').readAsLinesSync()) {
+        if (l.startsWith('MemTotal:')) {
+          final kb = int.tryParse(l.replaceAll(RegExp(r'[^0-9]'), ''));
+          return kb == null ? null : kb ~/ 1024;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static String decLabel(String cur) {
+    final c = cur.trim();
+    if (c.isEmpty || c == 'no') return 'المعالج';
+    return 'كارت الشاشة ($c)';
+  }
+
+  /// سطر الحالة اللي بيتكتب في اللوج كل 10 ثواني
+  static String statLine({required String dec, required int drops, required int dDrops, required int newDrops, required double cacheSec, required double mbps, required int stalls}) =>
+      'حالة: فك=$dec • فريمات وقعت ${drops + dDrops}${newDrops > 0 ? ' (+$newDrops)' : ''} • الحجز ${cacheSec.toStringAsFixed(1)}ث • البث ${mbps.toStringAsFixed(1)} Mbps • وقفات ${stalls}';
+}
+
 /// تراك صوت (لغة) بشكل واحد للمشغلين
 class ChAudio {
   final String id;
@@ -29303,7 +29520,19 @@ class MpvChEngine extends ChEngine {
   bool startFailed = false; // المكتبة/المشغّل نفسه مقدرش يبدأ (مش مشكلة بث) → الصفحة ترجع للقديم
   String? _err;
   int _w = 0, _h = 0;
-  MpvChEngine(this.url);
+  /// chedit7: وضع فك التشفير للمرة دي + لو «مباشر» فشل مرة يرجع تلقائي لحد ما التطبيق يتقفل
+  static bool directBroken = false;
+  late final String mode;
+  Timer? _diag;
+  int _stalls = 0, _lastDrops = 0, _lastServed = 0, _maxDrops = 0;
+  double _sumMbps = 0, _minCache = 1e9;
+  int _diagN = 0;
+  String _dec = '-';
+  final _sw = Stopwatch();
+  MpvChEngine(this.url, {String? hwdec}) {
+    final m = hwdec ?? stbHwdecMode();
+    mode = (m == 'hw' && directBroken) ? 'auto' : m;
+  }
 
   @override
   String get kind => 'mpv';
@@ -29352,9 +29581,17 @@ class MpvChEngine extends ChEngine {
         mk.MediaKit.ensureInitialized(); // بيحمّل libmpv مرة واحدة
         _libReady = true;
       }
-      p = mk.Player(configuration: const mk.PlayerConfiguration(title: 'A2R Home', bufferSize: 16 * 1024 * 1024, logLevel: mk.MPVLogLevel.warn));
+      final ram = MpvTune.ramMb();
+      p = mk.Player(configuration: mk.PlayerConfiguration(title: 'A2R Home', bufferSize: MpvTune.bufBytes(ram), logLevel: mk.MPVLogLevel.warn));
       _p = p;
-      final vc = mkv.VideoController(p); // hwdec=auto-safe: لو الموبايل مش بيفك الصورة بالهاردوير → ffmpeg سوفت وير لوحده
+      // chedit7: auto-safe كان بيجرب mediacodec المباشر ويفشل («surface NULL») → المعالج. دلوقتي mediacodec-copy (أو مباشر/معالج حسب الإعداد)
+      final vc = mkv.VideoController(p,
+          configuration: mkv.VideoControllerConfiguration(
+            hwdec: MpvTune.hwdecFor(mode),
+            vo: MpvTune.voFor(mode),
+            enableHardwareAcceleration: mode != 'sw',
+          ));
+      AppLog.add('PLAYER', 'mpv إعداد: فك التشفير ${kHwdecLabels[mode]} (hwdec=${MpvTune.hwdecFor(mode)}${MpvTune.voFor(mode) == null ? '' : ', vo=${MpvTune.voFor(mode)}'}) • الحجز ${MpvTune.bufBytes(ram) ~/ (1024 * 1024)} MB${ram == null ? '' : ' (رام ${ram} MB)'} • 8ث');
       _vc = vc;
       await vc.platform.future.timeout(const Duration(seconds: 10)); // لو خرج الصورة نفسه مقدرش يتعمل → نعرف هنا
       final np = p.platform;
@@ -29364,9 +29601,14 @@ class MpvChEngine extends ChEngine {
         await np.setProperty('network-timeout', '15');
         await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
         // «Failed to create file cache»: mpv بيحاول يعمل كاش على الديسك ومعندوش مكان → نقفله (الكاش في الرام كفاية)
-        try {
-          await np.setProperty('cache-on-disk', 'no');
-        } catch (_) {}
+        // chedit7: حجز أكبر في الرام + بداية بعد ثانية ونص بث علشان قنوات HD ماتقطعش
+        for (final e in MpvTune.cacheProps(ram).entries) {
+          try {
+            await np.setProperty(e.key, e.value);
+          } catch (err) {
+            AppLog.add('PLAYER', 'mpv مقبلش ${e.key}=${e.value}: $err');
+          }
+        }
       }
     } catch (e) {
       if (_closed) rethrow; // اتقفل وهو بيفتح (غيّرت القناة) — مش عطل في المشغّل
@@ -29396,7 +29638,13 @@ class MpvChEngine extends ChEngine {
       notifyListeners();
     }));
     _subs.add(p.stream.playing.listen((_) => notifyListeners()));
-    _subs.add(p.stream.buffering.listen((_) => notifyListeners()));
+    _subs.add(p.stream.buffering.listen((b) {
+      if (b && _init && !_closed) {
+        _stalls++;
+        AppLog.add('PLAYER', 'وقف يستنى البث (الحجز خلص) • مرة $_stalls');
+      }
+      notifyListeners();
+    }));
     // أخطاء mpv: أخطاء الشبكة/الفتح بتوقف (ونعيد زي القديم) • أخطاء فك فريم (vd/ad) بتتسجل بس — عادي تحصل في بث الريسيفر
     void fatal(String e) {
       AppLog.add('PLAYER', 'mpv: $e');
@@ -29454,6 +29702,53 @@ class MpvChEngine extends ChEngine {
     _init = true;
     final v = p.state.track.video;
     AppLog.add('PLAYER', 'mpv شغال: صورة ${_w}x$_h${v.codec == null ? '' : ' • ${v.codec}'}${v.decoder == null ? '' : ' • ${v.decoder}'}');
+    await _logDecoder(first: true);
+    _sw.start();
+    _lastServed = _px?.served ?? 0;
+    _diag = Timer.periodic(const Duration(seconds: 10), (_) => _tick());
+  }
+
+  Future<String> _prop(String k) async {
+    final np = _p?.platform;
+    if (np is! mk.NativePlayer) return '';
+    try {
+      return await np.getProperty(k, waitForInitialization: false);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _logDecoder({bool first = false}) async {
+    final cur = await _prop('hwdec-current');
+    final d = MpvTune.decLabel(cur);
+    if (d == _dec) return;
+    final was = _dec;
+    _dec = d;
+    if (first) {
+      AppLog.add('PLAYER', 'فك التشفير: $d${mode != 'sw' && d == 'المعالج' ? ' — الكارت منفعش مع القناة دي/الموبايل ده' : ''}');
+    } else {
+      AppLog.add('PLAYER', 'فك التشفير اتغير: $was → $d');
+    }
+  }
+
+  Future<void> _tick() async {
+    if (_closed || !_init) return;
+    await _logDecoder();
+    final drops = int.tryParse(await _prop('frame-drop-count')) ?? 0;
+    final dDrops = int.tryParse(await _prop('decoder-frame-drop-count')) ?? 0;
+    final cache = double.tryParse(await _prop('demuxer-cache-duration')) ?? 0;
+    final served = _px?.served ?? 0;
+    final mbps = served > _lastServed ? (served - _lastServed) * 8 / 10 / 1e6 : 0.0;
+    _lastServed = served;
+    final tot = drops + dDrops;
+    final nd = tot - _lastDrops;
+    _lastDrops = tot;
+    _maxDrops = tot;
+    _diagN++;
+    if (mbps > 0) _sumMbps += mbps;
+    if (cache < _minCache) _minCache = cache;
+    if (_closed) return;
+    AppLog.add('PLAYER', MpvTune.statLine(dec: _dec, drops: drops, dDrops: dDrops, newDrops: nd, cacheSec: cache, mbps: mbps, stalls: _stalls));
   }
 
   @override
@@ -29500,6 +29795,11 @@ class MpvChEngine extends ChEngine {
   @override
   Future<void> close() async {
     if (_closed) return;
+    _diag?.cancel();
+    if (_init && _sw.isRunning) {
+      final secs = _sw.elapsed.inSeconds;
+      AppLog.add('PLAYER', 'ملخص التشغيل: ${secs ~/ 60}د ${secs % 60}ث • فك=$_dec • فريمات وقعت $_maxDrops • وقفات $_stalls${_diagN > 0 ? ' • متوسط البث ${(_sumMbps / _diagN).toStringAsFixed(1)} Mbps • أقل حجز ${_minCache.toStringAsFixed(1)}ث' : ''}');
+    }
     _closed = true;
     if (!_ready.isCompleted) _ready.completeError(StateError('اتقفل'));
     for (final s in _subs) {
@@ -29819,6 +30119,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     _pending = null;
     await pend?.close();
     try {
+      if (!await _tuneReceiverFirst(gen)) return;
       final u = await widget.gm.streamUrl(ch);
       if (gen != _gen || !mounted) return;
       if (u == null) throw StateError('الريسيفر مرجّعش رابط بث للقناة دي');
@@ -29843,6 +30144,12 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         noPicture = nc.size.width == 0;
       });
       if (noPicture) AppLog.add('PLAYER', 'صوت من غير صورة (size=0) — المشغّل ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
+      if (noPicture && nc is MpvChEngine && nc.mode == 'hw' && !MpvChEngine.directBroken) {
+        MpvChEngine.directBroken = true;
+        AppLog.add('PLAYER', 'كارت الشاشة المباشر من غير صورة — هجرب التلقائي');
+        await _open(retry: true, attempt: attempt);
+        return;
+      }
       _poke();
     } catch (e) {
       if (identical(_pending, c)) _pending = null;
@@ -29852,6 +30159,12 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       } catch (_) {}
       if (gen != _gen || !mounted) return;
       AppLog.add('PLAYER', 'خطأ ${ch.name} (محاولة ${attempt + 1}): $e');
+      if (c is MpvChEngine && c.mode == 'hw' && !MpvChEngine.directBroken) {
+        // chedit7: «كارت الشاشة مباشر» منفعش → تلقائي لحد ما التطبيق يتقفل (من غير ما نغيّر الإعداد)
+        MpvChEngine.directBroken = true;
+        AppLog.add('PLAYER', 'كارت الشاشة المباشر منفعش — هجرب التلقائي');
+        return _open(retry: true, attempt: attempt);
+      }
       if (startFailed) {
         // المشغّل الجديد مقدرش يبدأ خالص على الموبايل ده → نرجع للقديم للمرة دي من غير ما نغيّر الاختيار
         AppLog.add('PLAYER', 'المشغّل الجديد مقدرش يبدأ — هجرب القديم');
@@ -29870,6 +30183,70 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         detail = [if (url != null) 'الرابط: ${url!.split('?').first}', 'المحاولات: ${attempt + 1}', 'الخطأ: $e'].join('\n');
       });
     }
+  }
+
+  /// chedit7: الريسيفر بيبث القناة اللي شغالة عليه بس (تيونر واحد) → نغيّرها عليه الأول بنفس أمر 1000 المجرّب، ونتأكد بطلب 3
+  /// false = اتلغى (قناة تانية اتفتحت/الصفحة اتقفلت)
+  Future<bool> _tuneReceiverFirst(int gen) async {
+    final target = ch;
+    final mode = stbZapMode();
+    final cur = mode == 'no' ? null : await widget.gm.playingId();
+    if (gen != _gen || !mounted) return false;
+    final d = zapDecision(mode, cur, target.id);
+    if (d == 'skip-off') {
+      AppLog.add('PLAYER', 'تغيير القناة على الريسيفر: مقفول من الإعدادات');
+      return true;
+    }
+    if (d == 'skip-same') {
+      AppLog.add('PLAYER', 'الريسيفر شغال على ${target.name} أصلاً — مش محتاج أغيّر');
+      return true;
+    }
+    if (d == 'ask') {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('أغيّر القناة على الريسيفر؟'),
+          content: Text('«${target.name}» مش شغالة على الريسيفر دلوقتي، والريسيفر بيبعت للموبايل القناة اللي شغال عليها بس (فيه تيونر واحد).\nالتلفزيون هيتغير لنفس القناة.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('شغّل من غير تغيير')),
+            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('غيّرها')),
+          ],
+        ),
+      );
+      if (gen != _gen || !mounted) return false;
+      if (ok != true) {
+        AppLog.add('PLAYER', 'تغيير القناة على الريسيفر: اخترت من غير تغيير');
+        return true;
+      }
+    }
+    AppLog.add('PLAYER', 'بغيّر الريسيفر لـ ${target.name} (1000) — كان على ${cur ?? '-'}');
+    try {
+      await widget.gm.zap(target);
+    } catch (e) {
+      AppLog.add('PLAYER', 'تغيير القناة على الريسيفر فشل: $e');
+      if (mounted) toast(context, 'مقدرتش أغيّر القناة على الريسيفر — هجرب أشغّلها برضو');
+      return gen == _gen && mounted;
+    }
+    final sw = Stopwatch()..start();
+    var ok = false;
+    while (sw.elapsedMilliseconds < 5000) {
+      await Future.delayed(const Duration(milliseconds: 500));
+      if (gen != _gen || !mounted) return false;
+      if (await widget.gm.playingId() == target.id) {
+        ok = true;
+        break;
+      }
+    }
+    if (gen != _gen || !mounted) return false;
+    if (ok) {
+      AppLog.add('PLAYER', 'الريسيفر اتغيّر لـ ${target.name} ✓ بعد ${sw.elapsedMilliseconds}ms — مستني ثانية يظبط');
+      kStbPlaying.value = target.id;
+      await Future.delayed(const Duration(milliseconds: 1200));
+    } else {
+      AppLog.add('PLAYER', 'الريسيفر ماأكدش إنه اتغيّر لـ ${target.name} خلال 5 ثواني — بجرب أشغّل برضو');
+      if (mounted) toast(context, 'الريسيفر ماأكدش تغيير القناة — بجرب أشغّلها');
+    }
+    return gen == _gen && mounted;
   }
 
   /// v18: تشخيص قراية بس بعد المهلة: بنفتح الرابط لمدة 6 ثواني ونسجّل الرد (الحالة، النوع، أول بايتات، حجم اللي وصل). مفيش تغيير على الريسيفر.
