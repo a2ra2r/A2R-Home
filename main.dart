@@ -7992,7 +7992,15 @@ class ChFDoc {
       final r = chfSatLookup(i);
       var nn = r == null ? chfSatClean(i.name, tags) : (long ? r.full : r.short);
       if (utf8.encode(nn).length > satNameHardMax) nn = r?.short ?? nn;
-      if (nn.isNotEmpty && nn != i.name) out.add((x, i.name, nn));
+      if (nn.isEmpty || nn == i.name) continue;
+      // لو الاسم المقترح موجود أصلاً على قمر تاني (زي «beIN VIP» على 7°W
+      // والاقتراح «Nilesat 7W» اللي هياخده قمر نايل سات) — سيبه زي ما هو
+      // بدل ما يبقى عندك قمرين بنفس الاسم على نفس المكان
+      final key = nn.toLowerCase();
+      final clash = sats.any((y) => !identical(y, x) && chfSatClean(satInfo(y).name, tags).toLowerCase() == key) ||
+          out.any((e) => e.$3.toLowerCase() == key);
+      if (clash) continue;
+      out.add((x, i.name, nn));
     }
     return out;
   }
@@ -8686,6 +8694,7 @@ class ChFSatName {
 const kChfSatNames = <ChFSatName>[
   ChFSatName(-345, 'Intelsat 35e', 'Intelsat 35e', null, false),
   ChFSatName(-300, 'Hispasat 30W-5/30W-6', 'Hispasat 30W', 'هيسباسات 30W'),
+  ChFSatName(-248, 'AlcomSat 1', 'AlcomSat 24W', 'ألكوم سات'),
   ChFSatName(-220, 'SES 4', 'SES 4 22W', null, false),
   ChFSatName(-150, 'Telstar 12 Vantage', 'Telstar 15W'),
   ChFSatName(-140, 'Express AM8', 'Express 14W'),
@@ -8746,6 +8755,40 @@ const kChfSatNames = <ChFSatName>[
 ];
 
 /// أقرب قمر في الجدول (±0.3° ونفس الشرق/الغرب). قريب من الصفر (≤1°) الشرق/الغرب ممكن يتعكس في الملفات.
+/// الاسم نفسه بيدل على قمر في الجدول؟ (عيلة + رقم، أو عيلة متفردة)
+/// بنستخدمه بس لما مفيش مطابقة قوية بالمكان — عشان اسم زي «Eutelsat7» بزاوية
+/// مكتوبة غلط في الملف (0.7° بدل 7.0°) مايقترحش «Thor 1W» لمجرد إن 0.7 قريبة من الصفر.
+/// بيرجع null لو مفيش مرشح واحد واضح.
+ChFSatName? chfSatByName(String name) {
+  final toks = <String>[];
+  for (final m in RegExp(r'[a-z]+|\d+(?:\.\d+)?').allMatches(chfSatClean(name).toLowerCase())) {
+    toks.add(m.group(0)!);
+  }
+  if (toks.isEmpty) return null;
+  ChFSatName? hit;
+  for (final e in kChfSatNames) {
+    final et = <String>[
+      for (final m in RegExp(r'[a-z]+|\d+(?:\.\d+)?').allMatches(e.full.toLowerCase())) m.group(0)!,
+    ];
+    if (!et.contains(toks.first)) continue; // العيلة لازم تبقى في اسم القمر
+    var numOk = false;
+    for (var i = 1; i < toks.length; i++) {
+      final t = toks[i];
+      if (et.contains(t)) numOk = true;
+      final pv = double.tryParse(t);
+      if (pv != null && (e.pos.abs() / 10 - pv).abs() < 0.05) numOk = true;
+    }
+    final famUnique = kChfSatNames.where((x) {
+      final xt = RegExp(r'[a-z]+|\d+(?:\.\d+)?').allMatches(x.full.toLowerCase()).map((m) => m.group(0)!);
+      return xt.contains(toks.first);
+    }).length == 1;
+    if (!numOk && !famUnique) continue;
+    if (hit != null) return null; // أكتر من مرشح — مش متأكدين
+    hit = e;
+  }
+  return hit;
+}
+
 ChFSatName? chfSatLookup(ChFSat s) {
   if (s.angle < 0) return null;
   ChFSatName? best;
@@ -8757,7 +8800,11 @@ ChFSatName? chfSatLookup(ChFSat s) {
       best = e;
     }
   }
-  if (best == null && s.angle <= 10) {
+  if (best != null) return best;
+  // مفيش مطابقة قوية بالمكان — جرّب الاسم نفسه قبل ما تلجأ لتقريب الصفر
+  best = chfSatByName(s.name);
+  if (best != null) return best;
+  if (s.angle <= 10) {
     for (final e in kChfSatNames) {
       final dd = (e.pos.abs() - s.angle).abs();
       if (e.pos.abs() <= 10 && dd < bd) {
