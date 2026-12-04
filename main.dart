@@ -5185,8 +5185,10 @@ List<(StbChannel, StbChannel)> chPlanMoves(List<StbChannel> orig, List<StbChanne
   final moves = <(StbChannel, StbChannel)>[];
   for (var i = 0; i < plan.length && i < cur.length; i++) {
     if (cur[i].id == plan[i].id) continue;
+    // v-ch6: الريسيفر بيدوّر بالرقم (أول قناة بالرقم ده). قناتين بنفس الرقم = الحركة ملهاش معنى واضح → بنسيبها
     final j = cur.indexWhere((c) => c.id == plan[i].id);
-    if (j < 0) continue;
+    if (j < i) continue;
+    if (cur.indexWhere((c) => c.id == cur[i].id) != i) continue;
     moves.add((plan[i], cur[i]));
     final c = cur.removeAt(j);
     cur.insert(i, c);
@@ -5203,7 +5205,8 @@ List<(StbChannel, StbChannel)> chPlanMovesDown(List<StbChannel> orig, List<StbCh
   for (var i = n - 1; i >= 0; i--) {
     if (cur[i].id == plan[i].id) continue;
     final j = cur.indexWhere((c) => c.id == plan[i].id);
-    if (j < 0) continue;
+    if (j < 0 || j > i) continue;
+    if (cur.indexWhere((c) => c.id == cur[i].id) != i) continue;
     moves.add((plan[i], cur[i]));
     final c = cur.removeAt(j);
     cur.insert(i, c);
@@ -5212,8 +5215,13 @@ List<(StbChannel, StbChannel)> chPlanMovesDown(List<StbChannel> orig, List<StbCh
 }
 
 /// الحركة دي بتنزّل القناة لتحت؟ (حسب الترتيب قبلها)
-bool chMoveIsDown(List<StbChannel> cur, (StbChannel, StbChannel) m) =>
-    cur.indexWhere((c) => c.id == m.$1.id) < cur.indexWhere((c) => c.id == m.$2.id);
+bool chMoveIsDown(List<StbChannel> cur, (StbChannel, StbChannel) m) => chIdx(cur, m.$1) < chIdx(cur, m.$2);
+
+/// v-ch6: مكان القناة نفسها في القايمة (لو مش لاقيها: أول واحدة بنفس الرقم)
+int chIdx(List<StbChannel> l, StbChannel c) {
+  final i = l.indexWhere((x) => identical(x, c));
+  return i >= 0 ? i : l.indexWhere((x) => x.id == c.id);
+}
 
 /// أقل حركات: لفوق بس (المجرّب)، أو لتحت لو أقصر والريسيفر ماقالش إنه مبيعرفش
 List<(StbChannel, StbChannel)> chBestMoves(List<StbChannel> orig, List<StbChannel> plan, {bool allowDown = true}) {
@@ -5306,11 +5314,7 @@ List<List<StbChannel>> chDuplicateGroups(List<StbChannel> list, {bool ignoreQual
 List<StbChannel> chLockTargets(List<StbChannel> list, bool lock) => [for (final c in list) if (c.locked != lock) c];
 
 /// ترتيب [got] زي ترتيب [want] (اللي اتمسح من الريسيفر بيتشال، والجديد بيتحط في الآخر)
-List<StbChannel> chReorderLike(List<StbChannel> got, List<StbChannel> want) {
-  final byId = {for (final c in got) c.id: c};
-  final out = <StbChannel>[for (final w in want) if (byId.remove(w.id) != null) got.firstWhere((c) => c.id == w.id)];
-  return [...out, ...got.where((c) => byId.containsKey(c.id))];
-}
+List<StbChannel> chReorderLike(List<StbChannel> got, List<StbChannel> want) => chOrderByIds(got, [for (final w in want) w.id]);
 
 // ---------- v-ch3: أدوات تحرير القنوات (تنظيف / تعريب / تنسيق / تصنيفات / وصفة) — حسابات بس، كله على الموبايل ----------
 // مفيش أي اتصال بالنت هنا: الشغل كله بين الموبايل والريسيفر على شبكة البيت، بالأوامر المعروفة (1001 / 1002 / 1005).
@@ -5629,7 +5633,11 @@ String chMovesEta(int moves) {
 List<StbChannel> chPermuteWithin(List<StbChannel> plan, Set<String> ids, List<StbChannel> Function(List<StbChannel>) f) {
   final picked = [for (final c in plan) if (ids.contains(c.id)) c];
   final out = f([...picked]);
-  if (out.length != picked.length || out.map((c) => c.id).toSet().length != picked.length || !out.every((c) => ids.contains(c.id))) return [...plan];
+  // v-ch6: بالقناة نفسها مش بالرقم — الريسيفر فيه قنوات بنفس الرقم (5 أزواج في H8 بتاعه)، وكان أي قمر فيه
+  // زوج منهم (نايل سات مثلاً) الترتيب جواه بيرجع زي ما هو من غير ما حاجة تتغير
+  final want = Set<StbChannel>.identity()..addAll(picked);
+  final got = Set<StbChannel>.identity()..addAll(out);
+  if (out.length != picked.length || got.length != want.length || !got.every(want.contains)) return [...plan];
   var k = 0;
   return [for (final c in plan) ids.contains(c.id) ? out[k++] : c];
 }
@@ -5666,14 +5674,105 @@ List<ChSatRow> chSatRows(List<StbChannel> all, bool radio, List<StbSat> sats) {
 
 /// القايمة [got] بترتيب الأرقام [ids] (اللي مش موجود بيتشال، واللي مش في [ids] في الآخر بترتيبه)
 List<StbChannel> chOrderByIds(List<StbChannel> got, List<String> ids) {
-  final by = {for (final c in got) c.id: c};
-  final seen = <String>{};
+  // chedit6: في قنوات بنفس الرقم على الريسيفر (5 أزواج في ملف أحمد) → طابور لكل رقم: كل نسخة بتتاخد مرة، ومفيش قناة بتضيع
+  final q = <String, List<StbChannel>>{};
+  for (final c in got) {
+    (q[c.id] ??= []).add(c);
+  }
+  final used = Set<StbChannel>.identity();
   final out = <StbChannel>[];
   for (final id in ids) {
-    final c = by[id];
-    if (c != null && seen.add(id)) out.add(c);
+    final l = q[id];
+    if (l == null || l.isEmpty) continue;
+    final c = l.removeAt(0);
+    used.add(c);
+    out.add(c);
   }
-  return [...out, for (final c in got) if (!seen.contains(c.id)) c];
+  return [...out, for (final c in got) if (!used.contains(c)) c];
+}
+
+/// chedit6: «قارن بملف قنوات» على الريسيفر نفسه — قنوات الريسيفر ↔ ملف (من ريسيفر تاني أو نسخة قديمة).
+/// 1) نفس الرقم ونفس الاسم  2) نفس الرقم (بالترتيب)  3) نفس الاسم لو مش متكرر في الناحيتين
+Map<StbChannel, ChApplyCh> chMatchRxFile(List<StbChannel> rx, List<ChApplyCh> file) {
+  String base(String id) => id.contains('~') ? id.substring(0, id.indexOf('~')) : id;
+  String k(bool r, String id) => '${r ? 1 : 0}|${base(id)}';
+  final out = Map<StbChannel, ChApplyCh>.identity();
+  final usedF = Set<ChApplyCh>.identity();
+  final byId = <String, List<ChApplyCh>>{};
+  for (final p in file) {
+    (byId[k(p.radio, p.id)] ??= []).add(p);
+  }
+  for (final c in rx) {
+    for (final p in byId[k(c.radio, c.id)] ?? const <ChApplyCh>[]) {
+      if (!usedF.contains(p) && _chApplyKey(p.name) == _chApplyKey(c.name)) {
+        out[c] = p;
+        usedF.add(p);
+        break;
+      }
+    }
+  }
+  for (final c in rx) {
+    if (out.containsKey(c)) continue;
+    for (final p in byId[k(c.radio, c.id)] ?? const <ChApplyCh>[]) {
+      if (!usedF.contains(p)) {
+        out[c] = p;
+        usedF.add(p);
+        break;
+      }
+    }
+  }
+  final fc = <String, int>{}, rc = <String, int>{};
+  final fBy = <String, ChApplyCh>{};
+  for (final p in file) {
+    if (usedF.contains(p)) continue;
+    final x = '${p.radio ? 1 : 0}|${_chApplyKey(p.name)}';
+    fc[x] = (fc[x] ?? 0) + 1;
+    fBy[x] = p;
+  }
+  for (final c in rx) {
+    if (out.containsKey(c)) continue;
+    final x = '${c.radio ? 1 : 0}|${_chApplyKey(c.name)}';
+    rc[x] = (rc[x] ?? 0) + 1;
+  }
+  for (final c in rx) {
+    if (out.containsKey(c) || _chApplyKey(c.name).isEmpty) continue;
+    final x = '${c.radio ? 1 : 0}|${_chApplyKey(c.name)}';
+    if (fc[x] == 1 && rc[x] == 1) {
+      out[c] = fBy[x]!;
+      usedF.add(fBy[x]!);
+    }
+  }
+  return out;
+}
+
+/// ترتيب [list] زي الملف: المتطابق بترتيبه في الملف، والباقي في الآخر بترتيبه الحالي
+List<StbChannel> chOrderLikeFile(List<StbChannel> list, Map<StbChannel, ChApplyCh> m, List<ChApplyCh> file) {
+  final pos = Map<ChApplyCh, int>.identity();
+  for (var i = 0; i < file.length; i++) {
+    pos[file[i]] = i;
+  }
+  final hit = [for (final c in list) if (m[c] != null && pos[m[c]] != null) c];
+  hit.sort((a, b) => pos[m[a]]!.compareTo(pos[m[b]]!));
+  final hs = Set<StbChannel>.identity()..addAll(hit);
+  return [...hit, for (final c in list) if (!hs.contains(c)) c];
+}
+
+/// الحاجات اللي بالملف والفلاشة بس (مفيش أمر شبكة معروف في G-MScreen — مش هنجرب أوامر ممكن تبوّظ الريسيفر)
+const String kChFileOnlyNote = 'تغيير اسم/ترتيب الأقمار والترددات بالملف والفلاشة بس — الريسيفر مش بيقبله بالشبكة';
+
+Future<void> chFileOnlyDialog(BuildContext context, String what, {String? note}) async {
+  final go = await showDialog<bool>(
+    context: context,
+    builder: (d) => AlertDialog(
+      title: Text(what),
+      content: Text('${note ?? kChFileOnlyNote}.\n\nG-MScreen مفيهوش أمر بالشبكة لده (الريسيفر بيدّي قايمة الأقمار والترددات للقراية بس)، ومش هنجرب أوامر مش معروفة على الريسيفر بتاعك.\n\nالطريقة: طلّع ملف القنوات على فلاشة ← عدّله في «تعديل ملف القنوات» ← حمّله تاني على الريسيفر.', style: const TextStyle(fontSize: 13, height: 1.5)),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(d), child: const Text('تمام')),
+        FilledButton.icon(onPressed: () => Navigator.pop(d, true), icon: const Icon(Icons.usb_rounded, size: 18), label: const Text('افتح تعديل ملف القنوات')),
+      ],
+    ),
+  );
+  if (go == true && context.mounted) await Navigator.push(context, MaterialPageRoute(builder: (_) => const ChFilePage()));
 }
 
 /// قناة من ملف القنوات: [id] و[name] زي ما كانوا في الملف الأصلي (قبل التعديل) — دول اللي بنطابق بيهم الريسيفر
@@ -6594,7 +6693,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   Future<void> _toolsSheet() async {
     Widget head(String t, IconData i) => Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
-          child: Row(children: [Icon(i, size: 16, color: kGold), const SizedBox(width: 6), Text(t, style: const TextStyle(fontWeight: FontWeight.w800, color: kGold, fontSize: 13))]),
+          child: Row(children: [Icon(i, size: 16, color: kGold), const SizedBox(width: 6), Flexible(child: Text(t, style: const TextStyle(fontWeight: FontWeight.w800, color: kGold, fontSize: 13)))]),
         );
     Widget item(BuildContext c, IconData i, String t, String sub, String v) => ListTile(
           dense: true,
@@ -6629,7 +6728,26 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
             item(c, Icons.content_copy_rounded, 'القنوات المكررة', 'نفس الاسم أكتر من مرة', 'dup'),
             head('الملف والنسخ', Icons.folder_rounded),
             if (!_file) item(c, Icons.save_alt_rounded, 'احفظ نسخة احتياطي من القايمة', 'ملف على الموبايل', 'save'),
+            item(c, Icons.compare_arrows_rounded, 'قارن بملف قنوات وانسخ منه', _file ? 'الأسامي / الترتيب / القفل / التخطي / الترددات الناقصة' : 'الأسامي / الترتيب / القفل من ملف .sdx/.chl على الريسيفر نفسه', 'cmpfile'),
             if (!_file) item(c, Icons.usb_rounded, 'تعديل ملف القنوات (فلاشة)', '.sdx / .chl — على الموبايل من غير الريسيفر', 'chfile'),
+            head(_file ? 'الأقمار والترددات (في الملف)' : 'الأقمار والترددات (بالملف بس)', Icons.satellite_alt_rounded),
+            if (_file && _doc != null) item(c, Icons.satellite_alt_rounded, 'الأقمار والترددات', 'اسم القمر ✎ / ترتيب / مسح / إضافة / ترددات / اقتراح أسامي', 'satspage'),
+            if (!_file) ...[
+              Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 2), child: Text('$kChFileOnlyNote.', style: const TextStyle(fontSize: 11, color: Colors.orangeAccent))),
+              for (final (t, sub) in const [
+                ('تغيير اسم القمر + اقتراح أسامي الأقمار', 'جدول الأقمار (61 مكان) — في الملف'),
+                ('ترتيب الأقمار / مسح / إضافة قمر', 'في الملف'),
+                ('الترددات: إضافة / مسح / الناقصة من ملف تاني', 'في الملف'),
+                ('تخطي / إخفاء القنوات', 'في الملف (مفيش أمر شبكة معروف)'),
+              ])
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.usb_rounded, color: kMuted),
+                  title: Text(t, style: const TextStyle(color: kMuted)),
+                  subtitle: Text('$sub • دوس تفتح تعديل الملف', style: const TextStyle(fontSize: 11, color: kMuted)),
+                  onTap: () => Navigator.pop(c, 'fo:$t'),
+                ),
+            ],
             if (_file) const Padding(padding: EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('الحفظ والتحميل على الريسيفر من صفحة الملف (ارجع لورا).', style: TextStyle(fontSize: 11, color: kMuted))),
             const SizedBox(height: 8),
           ]),
@@ -6637,10 +6755,15 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       ),
     );
     if (r == null || !mounted) return;
+    if (r.startsWith('fo:')) return chFileOnlyDialog(context, r.substring(3), note: r.contains('تخطي') ? 'التخطي والإخفاء بالملف والفلاشة بس — الريسيفر مش بيقبله بالشبكة' : null);
     switch (r) {
       case 'chfile':
         await Navigator.push(context, MaterialPageRoute(builder: (_) => const ChFilePage()));
         return;
+      case 'satspage':
+        return _satsPage();
+      case 'cmpfile':
+        return _cmpFile();
       case 'clean':
         return _cleanup();
       case 'ar':
@@ -6940,7 +7063,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (r == 'go') {
       await _apply();
     } else {
-      toast(context, 'الخطة اتغيرت. راجعها ودوس «تطبيق»');
+      toast(context, 'الخطة اتغيرت. راجعها ودوس «${_file ? 'طبّق' : 'طبّق على الريسيفر'}» تحت');
     }
   }
 
@@ -6984,8 +7107,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
 
   void _step(bool up) {
     if (sel.isEmpty) return;
-    setState(() => plan = _within((l) => up ? chStepUp(l, sel) : chStepDown(l, sel)));
-    toast(context, 'اتحركوا في الخطة — دوس «تطبيق» لما تخلص');
+    _setPlan(_within((l) => up ? chStepUp(l, sel) : chStepDown(l, sel)), 'خطوة ${up ? 'لفوق' : 'لتحت'} (${sel.length} متحدد)');
+    // v-ch6: من غير رسالة — الرسالة كانت بتغطي زرار «تطبيق» تحت 4 ثواني مع كل خطوة
   }
 
   // ---------- الوصفة الشهرية ----------
@@ -7194,18 +7317,32 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
               const SizedBox(width: 6),
               Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : () => _fileFlag('Hide'), icon: const Icon(Icons.visibility_off_rounded, size: 18), label: const FittedBox(child: Text('إخفاء/إظهار (تجريبي)')))),
             ]),
+          ] else ...[
+            // chedit6: باينين بس رمادي — بالملف بس
+            const SizedBox(height: 4),
+            Row(children: [
+              Expanded(
+                  child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(foregroundColor: kMuted, side: BorderSide(color: kMuted.withValues(alpha: 0.3))),
+                      onPressed: busy ? null : () => chFileOnlyDialog(context, 'تخطي / إخفاء', note: 'التخطي والإخفاء بالملف والفلاشة بس — الريسيفر مش بيقبله بالشبكة'),
+                      icon: const Icon(Icons.usb_rounded, size: 18),
+                      label: const FittedBox(child: Text('تخطي / إخفاء — بالملف بس')))),
+            ]),
           ],
         ]),
       );
 
   /// [from]/[to] = أماكن في القايمة الظاهرة (القمر لوحده أو كل القنوات)
   void _moveTo(int from, int to) {
-    setState(() => plan = _within((l) {
+    if (from == to) return;
+    _setPlan(
+        _within((l) {
           if (from < 0 || from >= l.length) return l;
           final c = l.removeAt(from);
           l.insert(to.clamp(0, l.length), c);
           return l;
-        }));
+        }),
+        'نقل ${from + 1} ← ${to + 1}');
   }
 
   Future<void> _askNumber(int i) async {
@@ -7265,7 +7402,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       await _receiverSort();
     } else {
       setState(() => plan = _within((l) => chSorted(l, arabicFirst: r == 'ar')));
-      toast(context, 'الخطة اتغيرت. راجعها ودوس «تطبيق»');
+      toast(context, 'الخطة اتغيرت. راجعها ودوس «${_file ? 'طبّق' : 'طبّق على الريسيفر'}» تحت');
     }
   }
 
@@ -7296,7 +7433,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       case 'ar':
       case 'en':
         setState(() => plan = _within((l) => chSorted(l, arabicFirst: r == 'ar')));
-        toast(context, 'الخطة اتغيرت. راجعها ودوس «تطبيق»');
+        toast(context, 'الخطة اتغيرت. راجعها ودوس «${_file ? 'طبّق' : 'طبّق على الريسيفر'}» تحت');
       case 'cat':
         return _sortCats();
       case 'sat':
@@ -7344,21 +7481,161 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     }
   }
 
+  // ---------- chedit6: «قارن بملف قنوات» ----------
+  Future<void> _cmpFile() async {
+    final d = _doc;
+    if (d != null) {
+      // ملف: صفحة المقارنة الكاملة (فيها التخطي والترددات كمان)
+      if (!await _flushFilePlan() || !mounted) return;
+      await Navigator.push(context, MaterialPageRoute(builder: (_) => ChFComparePage(doc: d)));
+      if (mounted) await _reloadFile();
+      return;
+    }
+    final r = await FilePicker.pickFile(type: FileType.any);
+    if (r == null || !mounted) return;
+    final b = await r.readAsBytes();
+    if (!mounted) return;
+    final x = ChFDoc.parse(r.name, b);
+    if ((x.fmt != 'sdx' && x.fmt != 'chl') || x.tv.length + x.radio.length == 0) {
+      toast(context, 'ده مش ملف قنوات أعرف أقراه (${x.readOnly ?? x.fmt})');
+      return;
+    }
+    final file = [for (final c in chfApplyList(x)) if (c.radio == widget.radio) c];
+    await cmpWith(r.name, file);
+  }
+
+  /// [file] = قنوات الملف (من نفس النوع تلفزيون/راديو) — منفصلة علشان الاختبار
+  @visibleForTesting
+  Future<void> cmpWith(String fileName, List<ChApplyCh> file) async {
+    final vw = _view;
+    final m = chMatchRxFile(vw, file);
+    final ren = <(StbChannel, String)>[
+      for (final c in vw)
+        if (m[c] case final p? when p.name.trim().isNotEmpty && p.name.trim() != c.name.trim()) (c, p.name.trim())
+    ];
+    final locks = [for (final c in vw) if (m[c] case final p? when p.lock != c.locked) c];
+    final next = _within((l) => chOrderLikeFile(l, m, file));
+    final mv = _moves(orig, next).length;
+    AppLog.add('SORT', 'مقارنة بملف $fileName: ${_sub ? 'قمر $viewName' : 'كل القنوات'} ${vw.length} • اتطابق ${m.length} • أسامي ${ren.length} • قفل ${locks.length} • ترتيب $mv حركة');
+    if (!mounted) return;
+    final low = vw.isNotEmpty && m.length < vw.length * 0.5;
+    final pick = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: kSurface,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (c) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            SectionTitle('قارن بـ $fileName', icon: Icons.compare_arrows_rounded),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: Text('${_sub ? 'قنوات $viewName' : 'كل القنوات'}: ${vw.length} • اتطابق مع الملف ${m.length}${low ? '\n⚠️ أقل من النص اتطابق — غالباً الملف من ريسيفر/بحث مختلف. راجع قبل ما تبعت.' : ''}\nالريسيفر بيتغير بالأوامر المعروفة بس (1001 أسامي / 1003 قفل / 1005 ترتيب)، وكل حاجة بتتعرض عليك الأول.',
+                  style: TextStyle(fontSize: 11.5, color: low ? Colors.orangeAccent : kMuted)),
+            ),
+            ListTile(
+              enabled: ren.isNotEmpty,
+              leading: const Icon(Icons.drive_file_rename_outline_rounded, color: kGold),
+              title: Text('انسخ الأسامي منه (${ren.length})'),
+              subtitle: const Text('بتختار اللي عايزه قبل ما يتبعت', style: TextStyle(fontSize: 11)),
+              onTap: () => Navigator.pop(c, 'ren'),
+            ),
+            ListTile(
+              enabled: mv > 0,
+              leading: const Icon(Icons.sort_rounded, color: kGold),
+              title: Text('رتّب زيه ($mv حركة)'),
+              subtitle: const Text('بيتحط في الخطة — وبعدين «طبّق على الريسيفر»', style: TextStyle(fontSize: 11)),
+              onTap: () => Navigator.pop(c, 'ord'),
+            ),
+            ListTile(
+              enabled: locks.isNotEmpty,
+              leading: const Icon(Icons.lock_rounded, color: kGold),
+              title: Text('انسخ القفل منه (${locks.length}) — تجريبي'),
+              subtitle: const Text('بالباسورد', style: TextStyle(fontSize: 11)),
+              onTap: () => Navigator.pop(c, 'lock'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.usb_rounded, color: kMuted),
+              title: const Text('التخطي / الترددات الناقصة / أسامي الأقمار', style: TextStyle(color: kMuted)),
+              subtitle: const Text('بالملف والفلاشة بس — الريسيفر مش بيقبله بالشبكة', style: TextStyle(fontSize: 11, color: kMuted)),
+              onTap: () => Navigator.pop(c, 'fo'),
+            ),
+            const SizedBox(height: 8),
+          ]),
+        ),
+      ),
+    );
+    if (pick == null || !mounted) return;
+    switch (pick) {
+      case 'ren':
+        final keep = await _previewRenames('الأسامي من $fileName', ren);
+        if (keep == null || keep.isEmpty || !mounted) return;
+        AppLog.add('STB', 'مقارنة بملف: هبعت ${keep.length} اسم (1001)');
+        await _runRenames(keep);
+      case 'ord':
+        await _offerPlan('رتّب زي $fileName', next, details: '${m.length} قناة بترتيبهم في الملف، والباقي (${vw.length - m.length}) في الآخر بنفس ترتيبهم.');
+      case 'lock':
+        await _lockFlip(locks, 'القفل من $fileName');
+      case 'fo':
+        await chFileOnlyDialog(context, 'التخطي / الترددات / الأقمار');
+    }
+  }
+
+  /// بيقلب قفل [targets] (1003 بيقلب الحالة) — بعد باسورد، ويتأكد من الريسيفر
+  Future<void> _lockFlip(List<StbChannel> targets, String what) async {
+    if (targets.isEmpty) return;
+    final on = targets.where((c) => !c.locked).length;
+    if (!await confirm(context, '$what: هقفل $on وهفتح ${targets.length - on} قناة على ${_file ? 'الملف' : 'الريسيفر'}. تكمل؟') || !mounted) return;
+    final p = _file ? 'ملف' : await askText(context, 'باسورد الريسيفر', obscure: true, type: TextInputType.number);
+    if (p == null || p.isEmpty || !mounted) return;
+    setState(() {
+      busy = true;
+      cancel = false;
+      progress = 'بتأكد من الباسورد…';
+    });
+    try {
+      if (!await widget.gm.passwordOk(p)) {
+        msg('الباسورد غلط — مبعتش حاجة');
+        setState(() => busy = false);
+        return;
+      }
+      for (var k = 0; k < targets.length; k += 50) {
+        if (cancel) break;
+        final part = targets.sublist(k, min(k + 50, targets.length));
+        setState(() => progress = 'قفل/فتح ${min(k + 50, targets.length)} من ${targets.length}');
+        await widget.gm.lockChannels(part);
+        await _wait(500);
+      }
+      final got = await _refreshKeepPlan();
+      final done = targets.where((c) => got.any((g) => g.id == c.id && g.locked != c.locked)).length;
+      AppLog.add('STB', '$what: ${targets.length} قناة، اتأكد $done');
+      msg(done == targets.length ? 'اتغير القفل ✓ ($done قناة)' : 'اتأكد $done من ${targets.length} بس — ابعتلي السجل.$_lockHint');
+    } catch (e) {
+      AppLog.add('STB', '$what ✗ $e');
+      msg('خطأ: $e');
+      try {
+        await _refreshKeepPlan();
+      } catch (_) {}
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
   Future<void> _restoreFromFile() async {
     try {
       final r = await FilePicker.pickFile(type: FileType.any);
       if (r == null) return;
       final j = jsonDecode(utf8.decode(await r.readAsBytes(), allowMalformed: true));
       final list = (j['channels'] as List).map((e) => '${(e as Map)['id']}').toList();
-      final byId = {for (final c in plan) c.id: c};
-      final ordered = <StbChannel>[for (final id in list) if (byId.remove(id) != null) plan.firstWhere((c) => c.id == id)];
-      final rest = plan.where((c) => byId.containsKey(c.id)).toList();
-      if (ordered.isEmpty) {
+      final next = chOrderByIds(plan, list);
+      final ids = list.toSet();
+      final hit = plan.where((c) => ids.contains(c.id)).length;
+      final rest = plan.length - hit;
+      if (hit == 0) {
         if (mounted) toast(context, 'الملف مفيهوش قنوات موجودة على الريسيفر');
         return;
       }
-      setState(() => plan = [...ordered, ...rest]);
-      if (mounted) toast(context, 'رجّعت ترتيب ${ordered.length} قناة في الخطة (الأسماء والأقفال مبترجعش). ${rest.isEmpty ? '' : '${rest.length} قناة مش في الملف اتحطت في الآخر. '}دوس «تطبيق»');
+      _setPlan(next, 'استرجاع من نسخة');
+      if (mounted) toast(context, 'رجّعت ترتيب $hit قناة في الخطة (الأسماء والأقفال مبترجعش). ${rest == 0 ? '' : '$rest قناة مش في الملف اتحطت في الآخر. '}دوس «${_file ? 'طبّق' : 'طبّق على الريسيفر'}» تحت');
     } catch (e) {
       if (mounted) toast(context, 'الملف مش مفهوم: $e');
     }
@@ -7373,8 +7650,21 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
 
   Future<void> _apply({bool again = false}) async {
     final moves = _moves(orig, plan);
-    if (moves.isEmpty) return;
-    if (!again && !await confirm(context, _file ? 'هغيّر ترتيب ${moves.length} حركة في الملف (على طول). الملف الأصلي بيفضل زي ما هو لحد ما تحفظ نسخة جديدة. تكمل؟' : 'هبعت ${moves.length} حركة للريسيفر${moves.length > 100 ? ' (${chMovesEta(moves.length)})' : ''} وهيتغير ترتيب القنوات عليه نفسه. هحفظ نسخة احتياطي الأول، وأول حركة هتتجرب لوحدها وأتأكد منها. تكمل؟')) return;
+    AppLog.add('SORT', 'طبّق: ${moves.length} حركة${_sub ? ' • قمر $viewName' : ''}${_file ? ' (ملف)' : ''}${again ? ' (تاني)' : ''}');
+    if (moves.isEmpty) {
+      msg('مفيش تغيير في الترتيب يتبعت');
+      return;
+    }
+    final dupIds = <String>{}, seenIds = <String>{};
+    for (final c in orig) {
+      if (!seenIds.add(c.id)) dupIds.add(c.id);
+    }
+    final amb = moves.where((m) => dupIds.contains(m.$1.id) || dupIds.contains(m.$2.id)).length;
+    if (amb > 0) AppLog.add('SORT', '$amb حركة فيها قناة رقمها مكرر على الريسيفر (${dupIds.take(5).join(',')}) — اتأكدت إن الريسيفر هيلاقي نفس القناة');
+    if (!again && !await confirm(context, _file ? 'هغيّر ترتيب ${moves.length} حركة في الملف (على طول). الملف الأصلي بيفضل زي ما هو لحد ما تحفظ نسخة جديدة. تكمل؟' : 'هبعت ${moves.length} حركة للريسيفر${moves.length > 100 ? ' (${chMovesEta(moves.length)})' : ''} وهيتغير ترتيب القنوات عليه نفسه. هحفظ نسخة احتياطي الأول، وأول حركة هتتجرب لوحدها وأتأكد منها. تكمل؟')) {
+      AppLog.add('SORT', 'اتلغى من رسالة التأكيد');
+      return;
+    }
     final want = [...plan];
     final firstDown = chMoveIsDown(orig, moves.first);
     setState(() {
@@ -7384,7 +7674,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     });
     final sim = [...orig];
     void simMove((StbChannel, StbChannel) m) {
-      final from = sim.indexWhere((c) => c.id == m.$1.id), to = sim.indexWhere((c) => c.id == m.$2.id);
+      final from = chIdx(sim, m.$1), to = chIdx(sim, m.$2);
       final c = sim.removeAt(from);
       sim.insert(to, c);
     }
@@ -7394,6 +7684,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       AppLog.add('STB', 'ترتيب: نسخة احتياطي ${f.first.path}');
       // أول حركة لوحدها
       setState(() => progress = 'بجرّب أول حركة…');
+      AppLog.add('SORT', 'أول حركة: «${moves.first.$1.name}» (${moves.first.$1.id}) لمكان «${moves.first.$2.name}» (${moves.first.$2.id})');
       await widget.gm.moveChannel(moves.first.$1, moves.first.$2);
       simMove(moves.first);
       var got = await _fresh();
@@ -7424,6 +7715,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       for (var k = 1; k < moves.length; k++) {
         if (cancel) break;
         setState(() => progress = 'حركة ${k + 1} من ${moves.length}');
+        if (k % 50 == 0 || k == moves.length - 1) AppLog.add('SORT', 'حركة ${k + 1} من ${moves.length}');
         await widget.gm.moveChannel(moves[k].$1, moves[k].$2);
         simMove(moves[k]);
         await _wait(300);
@@ -7441,6 +7733,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
               : 'خلصت بس الترتيب اللي رجع من الريسيفر مش مطابق للخطة بالظبط. القايمة دي من الريسيفر. النسخة الاحتياطي اتحفظت.');
     } catch (e) {
       AppLog.add('STB', 'ترتيب ✗ $e');
+      AppLog.add('SORT', 'خطأ: $e');
       msg('خطأ وقفني: $e');
       try {
         final got = await _fresh();
@@ -7454,6 +7747,58 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   void msg(String m) {
     if (mounted) toast(context, m);
   }
+
+  // ---------- v-ch6: تراجع + خروج من غير ما الخطة تضيع بالغلط ----------
+  bool _leaveOk = false;
+  void _undoAll() {
+    AppLog.add('SORT', 'تراجع عن الكل ($movesCount حركة اتلغت)');
+    setState(() => plan = [...orig]);
+  }
+
+  Future<void> _askLeave() async {
+    final mc = movesCount;
+    if (mc == 0) {
+      setState(() => _leaveOk = true);
+      if (mounted) Navigator.of(context).maybePop();
+      return;
+    }
+    final r = await showDialog<int>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('الترتيب لسه متطبقش'),
+        content: Text('غيّرت ترتيب ($mc حركة) ولسه ما${_file ? 'اتحطش في الملف' : 'تبعتش للريسيفر'}. لو خرجت دلوقتي التغيير هيضيع.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, 0), child: const Text('ارجع')),
+          TextButton(onPressed: () => Navigator.pop(d, 1), child: const Text('اخرج من غير تطبيق')),
+          FilledButton(onPressed: () => Navigator.pop(d, 2), child: Text(_file ? 'طبّق' : 'طبّق على الريسيفر')),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (r == 1) {
+      AppLog.add('SORT', 'خرج من الترتيب من غير تطبيق ($mc حركة اتلغت)');
+      setState(() => _leaveOk = true);
+      Navigator.of(context).pop();
+    } else if (r == 2) {
+      await _apply();
+    }
+  }
+
+  /// v-ch6: كل تغيير في الترتيب بيتسجّل، ولو الحركة متقدرش تتعمل بيقول
+  void _setPlan(List<StbChannel> next, String what) {
+    final before = movesCount;
+    final same = listEquals(_idsOf(next), _idsOf(plan)) && next.length == plan.length && [for (var i = 0; i < next.length; i++) identical(next[i], plan[i])].every((x) => x);
+    setState(() => plan = next);
+    final after = movesCount;
+    AppLog.add('SORT', '$what${_sub ? ' • قمر $viewName' : ''} → الخطة $after حركة (كانت $before)${same ? ' • مفيش تغيير' : ''}');
+    if (same) {
+      msg('الحركة دي ماتنفعش هنا');
+    } else if (after == 0 && !listEquals(_idsOf(next), _idsOf(orig))) {
+      msg('القناتين دول ليهم نفس الرقم على الريسيفر — تبديلهم ببعض مبيتبعتش. حرّك قناة تانية');
+    }
+  }
+
+  List<String> _idsOf(List<StbChannel> l) => [for (final c in l) c.id];
 
   // ---------- v-ch5: صفحة الأقمار (أول ما تفتح) ----------
   bool _editLock = false;
@@ -7556,6 +7901,12 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
           onLongPress: canEdit && !busy ? () => _renameSat(r) : null,
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             if (canEdit) IconButton(tooltip: 'غيّر اسم القمر', visualDensity: VisualDensity.compact, icon: const Icon(Icons.edit_rounded, size: 18, color: kGold), onPressed: busy ? null : () => _renameSat(r)),
+            if (_doc == null && r.pos >= 0)
+              IconButton(
+                  tooltip: 'اسم القمر — بالملف بس',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(Icons.edit_off_rounded, size: 18, color: kMuted.withValues(alpha: 0.55)),
+                  onPressed: busy ? null : () => chFileOnlyDialog(context, 'تغيير اسم «$name»')),
             if (drag) ReorderableDragStartListener(index: i, enabled: !busy, child: const Padding(padding: EdgeInsets.all(6), child: Icon(Icons.drag_handle_rounded, color: kMuted))),
             if (!drag) const Icon(Icons.chevron_left_rounded, color: kMuted),
           ]),
@@ -7581,13 +7932,25 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
           Expanded(
               child: Text(
                   d == null
-                      ? 'دوس على القمر تشوف قنواته هو بس وترتبها براحتك (الباقي مكانه ثابت). تغيير اسم القمر وترتيب الأقمار من «تعديل ملف القنوات» بس.'
+                      ? 'دوس على القمر تشوف قنواته هو بس وترتبها براحتك (الباقي مكانه ثابت). كل أدوات القنوات (أسامي، ترتيب، مسح، قفل، تنظيف، تعريب، مقارنة بملف) شغالة على الريسيفر من ⋮ / ☐.\n$kChFileOnlyNote.'
                       : drag
                           ? 'دوس على القمر تشوف قنواته وترتبها. ✎ = غيّر الاسم (فيه اقتراحات)، واسحب ☰ عشان ترتب الأقمار. كله في الملف بس.'
                           : 'دوس على القمر تشوف قنواته وترتبها. تعديل الأقمار مقفول: ${d.noStruct ?? d.readOnly}',
                   style: const TextStyle(fontSize: 12))),
         ]),
       ),
+      if (d == null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              onPressed: busy ? null : () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ChFilePage())),
+              icon: const Icon(Icons.usb_rounded, size: 18),
+              label: const Text('افتح تعديل ملف القنوات (للأقمار والترددات)', style: TextStyle(fontSize: 12)),
+            ),
+          ),
+        ),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
         child: Material(
@@ -7635,10 +7998,17 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   }
 
   Widget _listBody(int mc) {
-    final origPos = {for (var i = 0; i < orig.length; i++) orig[i].id: i};
+    // v-ch6: بالقناة نفسها (identity) — في قنوات بنفس الرقم
+    final origPos = Map<StbChannel, int>.identity()..addAll({for (var i = 0; i < orig.length; i++) orig[i]: i});
     final vw = _view;
-    final glob = _sub ? {for (var i = 0; i < plan.length; i++) plan[i].id: i} : const <String, int>{};
+    final glob = Map<StbChannel, int>.identity();
+    if (_sub) {
+      for (var i = 0; i < plan.length; i++) {
+        glob[plan[i]] = i;
+      }
+    }
     final pid = _playing;
+    final playAt = pid == null ? -1 : vw.indexWhere((c) => c.id == pid);
     return Column(children: [
       Container(
         margin: const EdgeInsets.all(10),
@@ -7671,11 +8041,11 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                 },
                 itemBuilder: (c, i) {
                   final ch = vw[i];
-                  final g = _sub ? glob[ch.id]! : i;
-                  final was = origPos[ch.id] ?? g;
-                  final on = pid != null && ch.id == pid;
+                  final g = _sub ? (glob[ch] ?? i) : i;
+                  final was = origPos[ch] ?? g;
+                  final on = i == playAt;
                   return Padding(
-                    key: ValueKey(ch.id),
+                    key: ObjectKey(ch), // v-ch6: مش بالرقم — في قنوات بنفس الرقم
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
                     child: Material(
                       key: on ? _rowPlay : (i == 0 ? _row0 : null),
@@ -7724,9 +8094,14 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     final kind = widget.radio ? 'الراديو' : 'القنوات';
     final cur = _curSatRow;
     return PopScope(
-      canPop: view == null || !_hubOk,
+      canPop: (view == null || !_hubOk) && (mc == 0 || _leaveOk),
       onPopInvokedWithResult: (did, _) {
-        if (!did && !busy) _backToHub();
+        if (did || busy) return;
+        if (view != null && _hubOk) {
+          _backToHub();
+        } else {
+          _askLeave();
+        }
       },
       child: Scaffold(
         appBar: AppBar(
@@ -7774,12 +8149,32 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                   ),
                 if (view != null || mc > 0)
                   SafeArea(
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Row(children: [
-                        Expanded(child: OutlinedButton(onPressed: busy || mc == 0 ? null : () => setState(() => plan = [...orig]), child: const Text('تراجع عن الكل'))),
-                        const SizedBox(width: 10),
-                        Expanded(child: FilledButton.icon(onPressed: busy || mc == 0 ? null : _apply, icon: const Icon(Icons.check_rounded), label: Text(mc == 0 ? 'تطبيق' : 'تطبيق ($mc حركة)'))),
+                    child: Container(
+                      // v-ch6: شريط واضح ثابت تحت — الترتيب مبيتبعتش للريسيفر غير من هنا
+                      margin: const EdgeInsets.fromLTRB(10, 6, 10, 10),
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                      decoration: BoxDecoration(
+                          color: mc > 0 ? kGold.withValues(alpha: 0.14) : kSurface2,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: mc > 0 ? kGold : kLine, width: mc > 0 ? 1.5 : 1)),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Text(
+                            mc > 0
+                                ? (_file ? 'اتغيّر الترتيب ($mc حركة) — دوس «طبّق» عشان يتحط في الملف' : 'اتغيّر الترتيب ($mc حركة) — لسه متبعتش للريسيفر، دوس «طبّق على الريسيفر»')
+                                : 'اسحب أو ↑↓ أو دوس على القناة واكتب رقمها — وبعدين «طبّق» من هنا',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12, fontWeight: mc > 0 ? FontWeight.w700 : FontWeight.w400, color: mc > 0 ? kGold : kMuted)),
+                        const SizedBox(height: 6),
+                        Row(children: [
+                          Expanded(child: OutlinedButton.icon(onPressed: busy || mc == 0 ? null : _undoAll, icon: const Icon(Icons.undo_rounded, size: 18), label: const Text('تراجع'))),
+                          const SizedBox(width: 10),
+                          Expanded(
+                              flex: 2,
+                              child: FilledButton.icon(
+                                  onPressed: busy || mc == 0 ? null : _apply,
+                                  icon: const Icon(Icons.send_rounded, size: 18),
+                                  label: FittedBox(child: Text(_file ? (mc == 0 ? 'طبّق' : 'طبّق ($mc حركة)') : (mc == 0 ? 'طبّق على الريسيفر' : 'طبّق على الريسيفر ($mc)'))))),
+                        ]),
                       ]),
                     ),
                   ),
@@ -10555,7 +10950,7 @@ class _ChFSatsPageState extends State<ChFSatsPage> {
       body: Column(children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-          child: Text(can ? 'دوس على القمر تشوف ترددات. ↑↓ بيغيّر ترتيب الأقمار (الترددات والقنوات بتمشي معاه). تعديل الملف بس — الريسيفر هيعرف لما تحمّل الملف الجديد.' : 'مقفول: ${d.noStruct ?? d.readOnly}',
+          child: Text(can ? '✎ = غيّر اسم القمر (أو امسكه مطوّل) • 🪄 فوق = اقتراح أسامي لكل الأقمار. دوس على القمر تشوف ترددات. ↑↓ بيغيّر ترتيب الأقمار (الترددات والقنوات بتمشي معاه). تعديل الملف بس — الريسيفر هيعرف لما تحمّل الملف الجديد.' : 'مقفول: ${d.noStruct ?? d.readOnly}',
               style: TextStyle(fontSize: 12, color: can ? kMuted : Colors.orangeAccent)),
         ),
         Expanded(
@@ -10574,7 +10969,10 @@ class _ChFSatsPageState extends State<ChFSatsPage> {
                   await Navigator.push(context, MaterialPageRoute(builder: (_) => ChFTpsPage(doc: d, sat: s)));
                   if (mounted) setState(() {});
                 },
+                onLongPress: can ? () => _edit(s) : null,
                 trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  // chedit6: ✎ باين على كل قمر (مش بس جوه ⋮)
+                  IconButton(tooltip: 'غيّر اسم القمر', visualDensity: VisualDensity.compact, icon: const Icon(Icons.edit_rounded, size: 18, color: kGold), onPressed: can ? () => _edit(s) : null),
                   IconButton(visualDensity: VisualDensity.compact, icon: const Icon(Icons.arrow_upward_rounded, size: 18), onPressed: !can || i == 0 ? null : () => _err(d.satMove(i, i - 1))),
                   IconButton(visualDensity: VisualDensity.compact, icon: const Icon(Icons.arrow_downward_rounded, size: 18), onPressed: !can || i == d.sats.length - 1 ? null : () => _err(d.satMove(i, i + 1))),
                   PopupMenuButton<String>(
@@ -28720,6 +29118,179 @@ class ExoChEngine extends ChEngine {
   }
 }
 
+/// chedit6: تسجيل القنوات. mpv بتاع media_kit (libmpv v1.1.7) معندوش ولا muxer خالص (اتأكدنا من المكتبة نفسها: 74 demuxer و0 muxer)
+/// → «stream-record» عمره ما هيشتغل («Output format not found» والملف 0 بايت).
+/// الحل: التطبيق نفسه بيفتح اتصال واحد بس بالريسيفر، ويدّي البث لـ mpv من عنوان محلي (127.0.0.1)،
+/// ولما تدوس ● نفس البايتات (MPEG-TS زي ما هي من الريسيفر) بتتكتب في ملف .ts — من غير اتصال تاني ومن غير تحويل.
+class StreamTeeProxy {
+  final String upstream;
+  final Map<String, String> headers;
+  final void Function(String)? log;
+  HttpServer? _srv;
+  HttpClient? _cli;
+  StreamSubscription<List<int>>? _cur; // الاتصال الحالي بالريسيفر (واحد بس في أي وقت)
+  StreamController<List<int>>? _curCtl;
+  int _gen = 0;
+  IOSink? _rec;
+  String? _recPath;
+  bool _recSynced = false;
+  Uint8List _carry = Uint8List(0);
+  int recBytes = 0, served = 0, opens = 0;
+  bool _closed = false;
+  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log});
+
+  String get localUrl => 'http://127.0.0.1:${_srv!.port}/s.ts';
+  bool get recording => _rec != null;
+
+  Future<void> start() async {
+    _srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _srv!.listen(_serve, onError: (Object e) => log?.call('proxy server: $e'));
+  }
+
+  Future<void> _serve(HttpRequest req) async {
+    final my = ++_gen;
+    // mpv بيعيد الاتصال لو البث وقف: نقفل القديم الأول → عمر ما يبقى فيه اتصالين بالريسيفر
+    _dropUpstream();
+    final res = req.response;
+    HttpClientResponse up;
+    try {
+      _cli ??= HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      final rq = await _cli!.getUrl(Uri.parse(upstream));
+      headers.forEach(rq.headers.set);
+      up = await rq.close();
+      opens++;
+    } catch (e) {
+      log?.call('proxy: مقدرتش أفتح البث من الريسيفر: $e');
+      try {
+        res.statusCode = HttpStatus.badGateway;
+        await res.close();
+      } catch (_) {}
+      return;
+    }
+    if (my != _gen || _closed) {
+      up.listen(null).cancel().ignore();
+      try {
+        await res.close();
+      } catch (_) {}
+      return;
+    }
+    // اشتراك نقدر نقفله إحنا (يقفل الاتصال بالريسيفر فعلاً) + backpressure: لو mpv بطيء نوقف القراية من الريسيفر
+    final ctl = StreamController<List<int>>();
+    final sub = up.listen((b) {
+      served += b.length;
+      _tee(b);
+      ctl.add(b);
+    }, onError: (Object e) {
+      if (!ctl.isClosed) ctl.addError(e);
+    }, onDone: () {
+      if (!ctl.isClosed) ctl.close();
+    }, cancelOnError: true);
+    ctl
+      ..onPause = sub.pause
+      ..onResume = sub.resume
+      ..onCancel = () => sub.cancel();
+    _cur = sub;
+    _curCtl = ctl;
+    if (opens > 1) log?.call('proxy: اتصال جديد بالريسيفر (#$opens) — القديم اتقفل');
+    res.statusCode = up.statusCode;
+    final ct = up.headers.contentType;
+    if (ct != null) res.headers.contentType = ct;
+    res.headers.chunkedTransferEncoding = false;
+    res.persistentConnection = false;
+    res.contentLength = -1;
+    try {
+      await res.addStream(ctl.stream);
+    } catch (_) {
+      // mpv قفل (غيّرت القناة/قفلت) — عادي
+    }
+    if (identical(_cur, sub)) _dropUpstream();
+    try {
+      await res.close();
+    } catch (_) {}
+  }
+
+  void _dropUpstream() {
+    final u = _cur, c = _curCtl;
+    _cur = null;
+    _curCtl = null;
+    if (u != null) u.cancel().catchError((_) {});
+    if (c != null && !c.isClosed) c.close().catchError((_) {});
+  }
+
+  void _tee(List<int> b) {
+    final s = _rec;
+    if (s == null) return;
+    if (_recSynced) {
+      s.add(b);
+      recBytes += b.length;
+      return;
+    }
+    // أول الملف يبدأ من أول باكت TS سليم (0x47 كل 188 بايت) علشان أي مشغّل يفتحه من غير ما يتلخبط
+    final all = Uint8List(_carry.length + b.length)
+      ..setAll(0, _carry)
+      ..setAll(_carry.length, b);
+    final k = tsSyncAt(all);
+    if (k < 0) {
+      _carry = all.length > 188 * 3 ? Uint8List.sublistView(all, all.length - 188 * 3) : all;
+      if (recBytes == 0 && all.length > 64 * 1024) {
+        // مش لاقي sync (مش TS؟) → نكتب زي ما هو
+        _recSynced = true;
+        s.add(all);
+        recBytes += all.length;
+        _carry = Uint8List(0);
+      }
+      return;
+    }
+    _recSynced = true;
+    _carry = Uint8List(0);
+    final out = Uint8List.sublistView(all, k);
+    s.add(out);
+    recBytes += out.length;
+  }
+
+  /// أول مكان فيه 3 باكتات TS ورا بعض
+  static int tsSyncAt(Uint8List a) {
+    for (var i = 0; i < 188 && i + 376 < a.length; i++) {
+      if (a[i] == 0x47 && a[i + 188] == 0x47 && a[i + 376] == 0x47) return i;
+    }
+    return -1;
+  }
+
+  Future<void> recStart(String path) async {
+    await recStop();
+    final f = File(path);
+    _rec = f.openWrite(); // IOSink بيكتب في الخلفية (buffered) — مبيعطلش البث
+    _recPath = path;
+    _recSynced = false;
+    _carry = Uint8List(0);
+    recBytes = 0;
+  }
+
+  Future<void> recStop() async {
+    final s = _rec;
+    _rec = null;
+    _recPath = null;
+    if (s != null) {
+      try {
+        await s.flush();
+      } catch (_) {}
+      await s.close();
+    }
+  }
+
+  String? get recPath => _recPath;
+
+  Future<void> close() async {
+    _closed = true;
+    await recStop();
+    _dropUpstream();
+    _cli?.close(force: true);
+    _cli = null;
+    await _srv?.close(force: true);
+    _srv = null;
+  }
+}
+
 /// الجديد: media_kit (libmpv + ffmpeg) — بيفك MPEG-2 وأي صورة بالسوفت وير لو الموبايل معندوش decoder (زي ijkplayer بتاع G-MScreen)
 class MpvChEngine extends ChEngine {
   static bool _libReady = false;
@@ -28754,15 +29325,22 @@ class MpvChEngine extends ChEngine {
   String? get errorDescription => _err;
   @override
   bool get audioTracksSupported => true;
+  /// chedit6: البث بيعدّي على بروكسي محلي (اتصال واحد بالريسيفر) — التسجيل = نفس البايتات في ملف
+  StreamTeeProxy? _px;
+  String? noRecWhy;
   @override
-  bool get canRecord => _p?.platform is mk.NativePlayer;
+  bool get canRecord => _px != null;
+  int get recBytes => _px?.recBytes ?? 0;
 
-  /// v-ch5: خاصية mpv «stream-record»: بتكتب البث نفسه (اللي جاي من الريسيفر) في ملف .ts — نفس الاتصال، مفيش طلب تاني
   @override
   Future<void> recSet(String path) async {
-    final np = _p?.platform;
-    if (np is! mk.NativePlayer) throw UnsupportedError('المشغّل مش جاهز');
-    await np.setProperty('stream-record', path);
+    final px = _px;
+    if (px == null) throw UnsupportedError(noRecWhy ?? 'التسجيل مش متاح في التشغيل ده');
+    if (path.isEmpty) {
+      await px.recStop();
+    } else {
+      await px.recStart(path);
+    }
   }
 
   @override
@@ -28785,6 +29363,10 @@ class MpvChEngine extends ChEngine {
         await np.setProperty('user-agent', kGmStreamUA);
         await np.setProperty('network-timeout', '15');
         await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
+        // «Failed to create file cache»: mpv بيحاول يعمل كاش على الديسك ومعندوش مكان → نقفله (الكاش في الرام كفاية)
+        try {
+          await np.setProperty('cache-on-disk', 'no');
+        } catch (_) {}
       }
     } catch (e) {
       if (_closed) rethrow; // اتقفل وهو بيفتح (غيّرت القناة) — مش عطل في المشغّل
@@ -28841,7 +29423,28 @@ class MpvChEngine extends ChEngine {
         AppLog.add('PLAYER', 'mpv ${l.prefix}: $t');
       }
     }));
-    await p.open(mk.Media(url, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
+    var openUrl = url;
+    if (url.startsWith('http://') && p.platform is mk.NativePlayer) {
+      try {
+        final px = StreamTeeProxy(url, headers: const {'User-Agent': kGmStreamUA}, log: (t) => AppLog.add('PLAYER', t));
+        await px.start();
+        _px = px;
+        openUrl = px.localUrl;
+        AppLog.add('PLAYER', 'mpv: البث بيعدّي على ${px.localUrl} (اتصال واحد بالريسيفر — علشان التسجيل)');
+      } catch (e) {
+        _px = null;
+        noRecWhy = 'البروكسي المحلي مااشتغلش ($e) — القناة شغالة مباشر بس من غير تسجيل';
+        AppLog.add('PLAYER', 'mpv: $noRecWhy');
+      }
+    } else {
+      noRecWhy = 'التسجيل للبث اللي جاي من الريسيفر بس';
+    }
+    if (_closed) {
+      await _px?.close();
+      _px = null;
+      throw StateError('اتقفل');
+    }
+    await p.open(mk.Media(openUrl, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
     try {
       await ready.future.timeout(timeout, onTimeout: () => throw TimeoutException('مهلة'));
     } finally {
@@ -28907,6 +29510,9 @@ class MpvChEngine extends ChEngine {
     _p = null;
     _vc = null;
     await p?.dispose();
+    final px = _px;
+    _px = null;
+    await px?.close();
   }
 }
 
@@ -29015,7 +29621,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   Future<void> _recStart() async {
     final c = vc;
     if (c == null || loading || err != null) return toast(context, 'استنى القناة تشتغل الأول وبعدين سجّل');
-    if (!c.canRecord) return toast(context, 'التسجيل شغال على «المشغّل الجديد» بس — غيّره من ⋮ وجرّب تاني');
+    if (!c.canRecord) return toast(context, c is MpvChEngine && c.noRecWhy != null ? 'مقدرش أسجل: ${c.noRecWhy}' : 'التسجيل شغال على «المشغّل الجديد» بس — غيّره من ⋮ وجرّب تاني');
     final dir = await _recDir();
     final free = await chFreeMb(dir.path);
     if (!mounted) return;
@@ -29033,7 +29639,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       if (mounted) toast(context, 'مقدرتش أبدأ التسجيل: $e');
       return;
     }
-    AppLog.add('PLAYER', 'تسجيل: بدأ ${ch.name} → $name (stream-record على نفس البث، من غير اتصال تاني)');
+    AppLog.add('PLAYER', 'تسجيل: بدأ ${ch.name} → $name (نفس بايتات البث من البروكسي المحلي، من غير اتصال تاني ومن غير تحويل)');
     unawaited(_salvage(dir, path, _msgr));
     setState(() {
       _recPath = path;
