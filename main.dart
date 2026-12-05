@@ -3859,7 +3859,13 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     c.onNotify = (t) {
       AppLog.add('STB', 'notify $t');
       if (t == 2001) _refreshPlaying();
-      if (t == 2002) loadChannels();
+      if (t == 2002) {
+        if (c.quiet > 0) {
+          AppLog.add('STB', 'notify 2002 وقت الترتيب/التعديل — القايمة هتتقري مرة واحدة لما يخلص');
+        } else {
+          loadChannels();
+        }
+      }
     };
     c.addListener(() {
       if (mounted) setState(() {});
@@ -5341,6 +5347,17 @@ List<List<StbChannel>> chDuplicateGroups(List<StbChannel> list, {bool ignoreQual
 List<StbChannel> chLockTargets(List<StbChannel> list, bool lock) => [for (final c in list) if (c.locked != lock) c];
 
 /// ترتيب [got] زي ترتيب [want] (اللي اتمسح من الريسيفر بيتشال، والجديد بيتحط في الآخر)
+/// chedit8: الحركة اتطبقت على الريسيفر؟ — القناة المنقولة بقت لازقة في القناة اللي اتنقلت لمكانها
+/// (طالعة لفوق: الهدف بقى بعدها • نازلة لتحت: الهدف بقى قبلها). بيتجاهل أي اختلاف في باقي القايمة.
+bool chMoveLanded(List<StbChannel> got, StbChannel moved, StbChannel target, {required bool down}) {
+  for (var i = 0; i < got.length; i++) {
+    if (got[i].id != moved.id || got[i].name != moved.name) continue;
+    final nb = down ? i - 1 : i + 1;
+    if (nb >= 0 && nb < got.length && got[nb].id == target.id && got[nb].name == target.name) return true;
+  }
+  return false;
+}
+
 List<StbChannel> chReorderLike(List<StbChannel> got, List<StbChannel> want) => chOrderByIds(got, [for (final w in want) w.id]);
 
 // ---------- v-ch3: أدوات تحرير القنوات (تنظيف / تعريب / تنسيق / تصنيفات / وصفة) — حسابات بس، كله على الموبايل ----------
@@ -7720,6 +7737,16 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     return (await widget.gm.channels()).where((c) => c.radio == widget.radio).toList();
   }
 
+  /// chedit8: قراية بعد الحركة — لو العدد مش زي الأول (قراية ناقصة/متلخبطة) نقرا تاني (لحد مرتين)
+  Future<List<StbChannel>> _freshSane(int n) async {
+    var got = await _fresh();
+    for (var k = 0; k < 2 && got.length != n; k++) {
+      AppLog.add('SORT', 'القايمة اللي اتقرت ${got.length} قناة بدل $n — بقراها تاني');
+      got = await _fresh();
+    }
+    return got;
+  }
+
   Future<void> _apply({bool again = false}) async {
     final moves = _moves(orig, plan);
     AppLog.add('SORT', 'طبّق: ${moves.length} حركة${_sub ? ' • قمر $viewName' : ''}${_file ? ' (ملف)' : ''}${again ? ' (تاني)' : ''}');
@@ -7751,23 +7778,37 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       sim.insert(to, c);
     }
 
+    var q8 = false;
+    void unq8() {
+      if (q8) {
+        q8 = false;
+        widget.gm.quiet--;
+      }
+    }
+
     try {
       final f = await chWriteFiles(orig, widget.gm.info);
       AppLog.add('STB', 'ترتيب: نسخة احتياطي ${f.first.path}');
       // أول حركة لوحدها
       setState(() => progress = 'بجرّب أول حركة…');
       AppLog.add('SORT', 'أول حركة: «${moves.first.$1.name}» (${moves.first.$1.id}) لمكان «${moves.first.$2.name}» (${moves.first.$2.id})');
+      widget.gm.quiet++;
+      q8 = true;
       await widget.gm.moveChannel(moves.first.$1, moves.first.$2);
       simMove(moves.first);
-      var got = await _fresh();
+      var got = await _freshSane(orig.length);
+      final exact = listEquals(_ids(got), _ids(sim));
+      final landed = exact || chMoveLanded(got, moves.first.$1, moves.first.$2, down: firstDown);
+      AppLog.add('SORT', 'أول حركة: ${exact ? 'مطابقة بالظبط' : landed ? 'القناة اتنقلت لمكانها ✓ (فيه اختلاف في باقي القايمة — هكمل من القايمة الحقيقية)' : 'القناة مااتنقلتش للمكان المتوقع'}');
       if (firstDown && _downState != 'ok') {
-        final good = listEquals(_ids(got), _ids(sim));
+        final good = landed;
         AppLog.add('STB', 'ترتيب: أول حركة لتحت ${good ? 'نجحت' : 'مطابقتش'}');
         await _setDown(good ? 'ok' : 'bad');
         if (!good) {
           // الريسيفر مبينزلش بالطريقة دي → نكمل بالحركات لفوق بس (المجرّبة)، من القايمة الحقيقية
           orig = got;
           plan = chReorderLike(got, want);
+          unq8();
           setState(() => busy = false);
           if (_moves(orig, plan).isNotEmpty) return await _apply(again: true);
           await widget.onChanged();
@@ -7775,24 +7816,50 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
           return;
         }
       }
-      if (!listEquals(_ids(got), _ids(sim))) {
+      if (!landed) {
         AppLog.add('STB', 'ترتيب: أول حركة مطابقتش. المتوقع ${_ids(sim).take(15).join(',')} | اللي حصل ${_ids(got).take(15).join(',')}');
         orig = got;
         plan = [...got];
+        unq8();
         msg('وقفت: أول حركة ما اتطبقتش زي المتوقع (الريسيفر ينقل بطريقة تانية أو مردّش). مفيش حركات تانية اتبعتت. ابعتلي السجل. القايمة اتحدّثت من الريسيفر.$_lockHint');
         await widget.onChanged();
         setState(() => busy = false);
         return;
       }
-      for (var k = 1; k < moves.length; k++) {
+      var rest = moves.sublist(1);
+      if (!exact) {
+        // القناة وصلت مكانها بس القايمة فيها فرق تاني → نقرا تاني نتأكد (ممكن القراية نفسها كانت متلخبطة)، ونخطط الباقي من اللي الريسيفر قاله فعلاً
+        final again = await _freshSane(orig.length);
+        AppLog.add('SORT', 'قراية تانية للتأكيد: ${listEquals(_ids(again), _ids(got)) ? 'نفس القايمة' : 'مختلفة عن الأولى — بعتمد التانية'}${listEquals(_ids(again), _ids(sim)) ? ' • ومطابقة للمتوقع ✓' : ''}');
+        got = again;
+        if (!listEquals(_ids(got), _ids(sim)) && !chMoveLanded(got, moves.first.$1, moves.first.$2, down: firstDown)) {
+          AppLog.add('STB', 'ترتيب: أول حركة مطابقتش في القراية التانية. اللي حصل ${_ids(got).take(15).join(',')}');
+          orig = got;
+          plan = [...got];
+          unq8();
+          msg('وقفت: أول حركة ما اتطبقتش زي المتوقع. مفيش حركات تانية اتبعتت. ابعتلي السجل. القايمة اتحدّثت من الريسيفر.$_lockHint');
+          await widget.onChanged();
+          setState(() => busy = false);
+          return;
+        }
+        orig = got;
+        sim
+          ..clear()
+          ..addAll(got);
+        rest = _moves(got, chReorderLike(got, want));
+        AppLog.add('SORT', 'خطة جديدة من القايمة الحقيقية: ${rest.length} حركة');
+      }
+      final total = rest.length + 1;
+      for (var k = 0; k < rest.length; k++) {
         if (cancel) break;
-        setState(() => progress = 'حركة ${k + 1} من ${moves.length}');
-        if (k % 50 == 0 || k == moves.length - 1) AppLog.add('SORT', 'حركة ${k + 1} من ${moves.length}');
-        await widget.gm.moveChannel(moves[k].$1, moves[k].$2);
-        simMove(moves[k]);
+        setState(() => progress = 'حركة ${k + 2} من $total');
+        if ((k + 1) % 50 == 0 || k == rest.length - 1) AppLog.add('SORT', 'حركة ${k + 2} من $total');
+        await widget.gm.moveChannel(rest[k].$1, rest[k].$2);
+        simMove(rest[k]);
         await _wait(300);
       }
-      got = await _fresh();
+      got = await _freshSane(orig.length);
+      unq8();
       final ok = listEquals(_ids(got), _ids(sim));
       AppLog.add('STB', 'ترتيب: خلص ${cancel ? '(اتوقف)' : ''} مطابق=$ok');
       orig = got;
@@ -7804,6 +7871,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
               ? 'تم ✓ الترتيب على الريسيفر مطابق للخطة'
               : 'خلصت بس الترتيب اللي رجع من الريسيفر مش مطابق للخطة بالظبط. القايمة دي من الريسيفر. النسخة الاحتياطي اتحفظت.');
     } catch (e) {
+      unq8();
       AppLog.add('STB', 'ترتيب ✗ $e');
       AppLog.add('SORT', 'خطأ: $e');
       msg('خطأ وقفني: $e');
@@ -16836,7 +16904,28 @@ class GmClient extends ChangeNotifier {
     _wait.clear();
   }
 
+  /// chedit8: طلبين من نفس النوع في نفس الوقت (زي قراية القايمة مرتين — واحدة من notify 2002 وواحدة بعد الترتيب)
+  /// كانوا بيسرقوا ردود بعض (صفحة 0-99 كانت بتاخد رد صفحة 300) → القايمة تبان متلخبطة و«أول حركة مطابقتش».
+  /// دلوقتي كل نوع طلب بيستنى اللي قبله يخلص.
+  final Map<int, Future<void>> _reqLock = {};
+  /// chedit8: > 0 وقت الترتيب/التعديل → notify 2002 مبيعملش قراية قايمة كاملة (هتتقري مرة واحدة في الآخر)
+  int quiet = 0;
+
   Future<dynamic> send(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12)}) async {
+    if (!reply) return _send0(request, fields, reply: false, timeout: timeout);
+    final prev = _reqLock[request];
+    final gate = Completer<void>();
+    _reqLock[request] = gate.future;
+    try {
+      if (prev != null) await prev;
+      return await _send0(request, fields, reply: true, timeout: timeout);
+    } finally {
+      gate.complete();
+      if (identical(_reqLock[request], gate.future)) _reqLock.remove(request);
+    }
+  }
+
+  Future<dynamic> _send0(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12)}) async {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
     // v-ch5: طلبات الباسورد (1056 فحص، 1008 فتح الشاشة، 1052 تغيير) مبتتكتبش بالباسورد في السجل
@@ -26191,6 +26280,17 @@ class _StbGroupsPageState extends State<StbGroupsPage> {
           },
         ),
         if (stbEngineKind() == 'mpv')
+          SwitchListTile(
+            value: stbRelayOn(),
+            title: const Text('تشغيل عن طريق التطبيق (علشان التسجيل)'),
+            subtitle: Text(stbRelayOn() ? 'التسجيل متاح. لو القناة مااشتغلتش بالطريقة دي بيرجع مباشر لوحده.' : 'مباشر من الريسيفر زي الأول — من غير تسجيل', style: const TextStyle(fontSize: 12, color: kMuted)),
+            onChanged: (v) async {
+              await Store.p.setBool('stb_relay', v);
+              StreamTeeProxy.sessionBroken = false;
+              setState(() {});
+            },
+          ),
+        if (stbEngineKind() == 'mpv')
           ListTile(
             leading: const Icon(Icons.memory_rounded),
             title: const Text('فك تشفير الصورة'),
@@ -29339,14 +29439,24 @@ class ExoChEngine extends ChEngine {
 /// → «stream-record» عمره ما هيشتغل («Output format not found» والملف 0 بايت).
 /// الحل: التطبيق نفسه بيفتح اتصال واحد بس بالريسيفر، ويدّي البث لـ mpv من عنوان محلي (127.0.0.1)،
 /// ولما تدوس ● نفس البايتات (MPEG-TS زي ما هي من الريسيفر) بتتكتب في ملف .ts — من غير اتصال تاني ومن غير تحويل.
+/// chedit8: chedit7 كان بيستخدم HttpClient بتاع Dart وmpv مستني الهيدر — القناة مااشتغلتش خالص («Failed to open» بعد 15 ث).
+/// دلوقتي «ريلاي شفاف»: طلب mpv نفسه بيروح للريسيفر (Host بس اتغيّر)، والرد كله (بهيدره أو من غيره) بيرجع لـ mpv زي ما هو
+/// = نفس اللي mpv كان بيشوفه مباشر. ولو الريسيفر مبعتش حاجة خلال 6 ثواني → التشغيل يرجع مباشر لوحده.
 class StreamTeeProxy {
   final String upstream;
   final Map<String, String> headers;
   final void Function(String)? log;
-  HttpServer? _srv;
-  HttpClient? _cli;
-  StreamSubscription<List<int>>? _cur; // الاتصال الحالي بالريسيفر (واحد بس في أي وقت)
+  final Duration firstByteTimeout;
+
+  /// chedit8: لو التشغيل عن طريق التطبيق فشل مرة → باقي الجلسة مباشر من الريسيفر (زي chedit5) لحد ما التطبيق يتقفل
+  static bool sessionBroken = false;
+
+  ServerSocket? _srv;
+  late final Uri _up = Uri.parse(upstream);
+  Socket? _upSock, _down;
+  StreamSubscription<Uint8List>? _cur; // الاتصال الحالي بالريسيفر (واحد بس في أي وقت)
   StreamController<List<int>>? _curCtl;
+  Timer? _dog;
   int _gen = 0;
   IOSink? _rec;
   String? _recPath;
@@ -29354,84 +29464,246 @@ class StreamTeeProxy {
   Uint8List _carry = Uint8List(0);
   int recBytes = 0, served = 0, opens = 0;
   bool _closed = false;
-  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log});
 
-  String get localUrl => 'http://127.0.0.1:${_srv!.port}/s.ts';
+  /// وصل أي بايت من الريسيفر (في أي اتصال)
+  bool gotBytes = false;
+
+  /// الريسيفر باعت Transfer-Encoding: chunked → mpv بياخده زي ما هو، والتسجيل بيشيل علامات الـ chunk
+  bool chunked = false;
+  int _ckLeft = -1; // -1 بيقرا سطر الحجم • >0 بيانات • -2 مستني نهاية السطر بعد البيانات • -3 خلص
+  final _ckLine = StringBuffer();
+  final _fail = Completer<String>();
+
+  /// بيكمّل بالسبب لو البروكسي فشل قبل أول بايت (مااتوصلش للريسيفر / الريسيفر مبعتش حاجة)
+  Future<String> get failed => _fail.future;
+  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log, this.firstByteTimeout = const Duration(seconds: 6)});
+
+  String get _path {
+    final p = _up.path.isEmpty ? '/' : _up.path;
+    return _up.hasQuery ? '$p?${_up.query}' : p;
+  }
+
+  /// نفس مسار الريسيفر بالظبط (player.N) — عنوان محلي بس
+  String get localUrl => 'http://127.0.0.1:${_srv!.port}$_path';
   bool get recording => _rec != null;
+  bool get canRecord => true;
 
   Future<void> start() async {
-    _srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _srv = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     _srv!.listen(_serve, onError: (Object e) => log?.call('proxy server: $e'));
   }
 
-  Future<void> _serve(HttpRequest req) async {
+  void _failNow(String why) {
+    if (gotBytes || _fail.isCompleted) return;
+    log?.call('proxy: $why');
+    _fail.complete(why);
+  }
+
+  /// آخر الهيدر: \r\n\r\n أو \n\n — بيرجع أول بايت بعده، أو -1
+  static int headEnd(List<int> a) {
+    for (var i = 0; i + 1 < a.length; i++) {
+      if (a[i] == 10 && a[i + 1] == 10) return i + 2;
+      if (i + 3 < a.length && a[i] == 13 && a[i + 1] == 10 && a[i + 2] == 13 && a[i + 3] == 10) return i + 4;
+    }
+    return -1;
+  }
+
+  /// طلب mpv زي ما هو، بس Host بتاع الريسيفر (وUser-Agent لو mpv مبعتهوش)
+  Uint8List rewriteRequest(Uint8List head) {
+    final txt = latin1.decode(head, allowInvalid: true);
+    final lines = txt.split(RegExp(r'\r?\n'));
+    while (lines.isNotEmpty && lines.last.isEmpty) {
+      lines.removeLast();
+    }
+    final host = _up.hasPort && _up.port != 80 ? '${_up.host}:${_up.port}' : _up.host;
+    final out = <String>[];
+    var hasUa = false;
+    for (var i = 0; i < lines.length; i++) {
+      final l = lines[i];
+      if (i == 0) {
+        final p = l.split(' ');
+        out.add(p.length >= 3 ? '${p[0]} $_path ${p.sublist(2).join(' ')}' : 'GET $_path HTTP/1.1');
+        continue;
+      }
+      final k = l.split(':').first.trim().toLowerCase();
+      if (k == 'host') continue;
+      if (k == 'user-agent') hasUa = true;
+      out.add(l);
+    }
+    out.insert(1, 'Host: $host');
+    if (!hasUa) headers.forEach((k, v) => out.add('$k: $v'));
+    return Uint8List.fromList(latin1.encode('${out.join('\r\n')}\r\n\r\n'));
+  }
+
+  Future<void> _serve(Socket down) async {
     final my = ++_gen;
     // mpv بيعيد الاتصال لو البث وقف: نقفل القديم الأول → عمر ما يبقى فيه اتصالين بالريسيفر
     _dropUpstream();
-    final res = req.response;
-    HttpClientResponse up;
+    _down = down;
+    final buf = BytesBuilder(copy: true);
+    final headDone = Completer<Uint8List?>();
+    down.listen((b) {
+      if (headDone.isCompleted) return; // GET مفيهوش body
+      buf.add(b);
+      final all = buf.toBytes();
+      final k = headEnd(all);
+      if (k >= 0) {
+        headDone.complete(Uint8List.sublistView(all, 0, k));
+      } else if (all.length > 32768) {
+        headDone.complete(null);
+      }
+    }, onError: (Object _) {
+      if (!headDone.isCompleted) headDone.complete(null);
+    }, onDone: () {
+      if (!headDone.isCompleted) headDone.complete(null);
+      if (identical(_down, down)) _dropUpstream(); // mpv قفل (غيّرت القناة/قفلت)
+    }, cancelOnError: true);
+    final head = await headDone.future.timeout(const Duration(seconds: 5), onTimeout: () => null);
+    if (head == null || my != _gen || _closed) {
+      down.destroy();
+      return;
+    }
+    final Socket up;
     try {
-      _cli ??= HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      final rq = await _cli!.getUrl(Uri.parse(upstream));
-      headers.forEach(rq.headers.set);
-      up = await rq.close();
-      opens++;
+      up = await Socket.connect(_up.host, _up.hasPort ? _up.port : 80, timeout: const Duration(seconds: 6));
     } catch (e) {
-      log?.call('proxy: مقدرتش أفتح البث من الريسيفر: $e');
-      try {
-        res.statusCode = HttpStatus.badGateway;
-        await res.close();
-      } catch (_) {}
+      _failNow('مقدرتش أوصل للريسيفر: $e');
+      if (!gotBytes) return; // البروكسي هيتقفل والتشغيل يرجع مباشر
+      down.destroy();
       return;
     }
     if (my != _gen || _closed) {
-      up.listen(null).cancel().ignore();
-      try {
-        await res.close();
-      } catch (_) {}
+      up.destroy();
+      down.destroy();
       return;
     }
-    // اشتراك نقدر نقفله إحنا (يقفل الاتصال بالريسيفر فعلاً) + backpressure: لو mpv بطيء نوقف القراية من الريسيفر
+    opens++;
+    if (opens > 1) log?.call('proxy: اتصال جديد بالريسيفر (#$opens) — القديم اتقفل');
+    _upSock = up;
+    up.add(rewriteRequest(head));
+    var mine = false; // الاتصال ده وصّل بايتات
+    _dog?.cancel();
+    _dog = Timer(firstByteTimeout, () {
+      if (mine || my != _gen || _closed) return;
+      if (!gotBytes) {
+        _failNow('الريسيفر مبعتش ولا بايت خلال ${firstByteTimeout.inSeconds} ثواني');
+      } else {
+        log?.call('proxy: الريسيفر مبعتش بايتات للاتصال الجديد — بقفله');
+        up.destroy();
+        down.destroy();
+      }
+    });
+    // هيدر الرد (لو فيه) بيعدّي لـ mpv زي ما هو؛ التسجيل بياخد البث بس
+    final upHead = BytesBuilder(copy: true);
+    var hdrDone = false;
     final ctl = StreamController<List<int>>();
     final sub = up.listen((b) {
+      if (!mine) {
+        mine = true;
+        gotBytes = true;
+      }
       served += b.length;
-      _tee(b);
       ctl.add(b);
+      if (hdrDone) {
+        _body(b);
+        return;
+      }
+      upHead.add(b);
+      final all = upHead.toBytes();
+      final isHttp = all.length >= 4 && (latin1.decode(all.sublist(0, 4), allowInvalid: true) == 'HTTP' || latin1.decode(all.sublist(0, 4), allowInvalid: true) == 'ICY ');
+      if (all.length >= 4 && !isHttp) {
+        hdrDone = true;
+        log?.call('proxy: الريسيفر بيبعت البث من غير هيدر HTTP (خام)');
+        _body(all);
+        return;
+      }
+      if (all.length < 4) return;
+      final k = headEnd(all);
+      if (k < 0) {
+        if (all.length > 16384) {
+          hdrDone = true;
+          log?.call('proxy: هيدر رد الريسيفر طويل/غريب — بعدّيه زي ما هو');
+        }
+        return;
+      }
+      hdrDone = true;
+      final h = latin1.decode(all.sublist(0, k), allowInvalid: true);
+      final lines = h.split(RegExp(r'\r?\n')).where((l) => l.isNotEmpty).toList();
+      String hv(String key) {
+        for (final l in lines.skip(1)) {
+          final i = l.indexOf(':');
+          if (i > 0 && l.substring(0, i).trim().toLowerCase() == key) return l.substring(i + 1).trim();
+        }
+        return '-';
+      }
+
+      chunked = hv('transfer-encoding').toLowerCase().contains('chunked');
+      _ckLeft = -1;
+      _ckLine.clear();
+      if (opens <= 1) log?.call('proxy: رد الريسيفر: ${lines.isEmpty ? '-' : lines.first} • type=${hv('content-type')} • len=${hv('content-length')} • te=${hv('transfer-encoding')}');
+      if (k < all.length) _body(Uint8List.sublistView(all, k));
     }, onError: (Object e) {
-      if (!ctl.isClosed) ctl.addError(e);
+      if (!ctl.isClosed) ctl.close();
     }, onDone: () {
       if (!ctl.isClosed) ctl.close();
     }, cancelOnError: true);
+    // backpressure: لو mpv بطيء نوقف القراية من الريسيفر
     ctl
       ..onPause = sub.pause
       ..onResume = sub.resume
       ..onCancel = () => sub.cancel();
     _cur = sub;
     _curCtl = ctl;
-    if (opens > 1) log?.call('proxy: اتصال جديد بالريسيفر (#$opens) — القديم اتقفل');
-    res.statusCode = up.statusCode;
-    final ct = up.headers.contentType;
-    if (ct != null) res.headers.contentType = ct;
-    res.headers.chunkedTransferEncoding = false;
-    res.persistentConnection = false;
-    res.contentLength = -1;
     try {
-      await res.addStream(ctl.stream);
+      await down.addStream(ctl.stream);
+      await down.flush();
     } catch (_) {
-      // mpv قفل (غيّرت القناة/قفلت) — عادي
+      // mpv قفل — عادي
     }
     if (identical(_cur, sub)) _dropUpstream();
     try {
-      await res.close();
+      await down.close();
     } catch (_) {}
   }
 
   void _dropUpstream() {
-    final u = _cur, c = _curCtl;
+    final u = _cur, c = _curCtl, s = _upSock;
     _cur = null;
     _curCtl = null;
+    _upSock = null;
+    _dog?.cancel();
     if (u != null) u.cancel().catchError((_) {});
     if (c != null && !c.isClosed) c.close().catchError((_) {});
+    s?.destroy();
+  }
+
+  void _body(List<int> b) {
+    if (!chunked) return _tee(b);
+    var i = 0;
+    while (i < b.length) {
+      if (_ckLeft > 0) {
+        final n = min(_ckLeft, b.length - i);
+        _tee(b.sublist(i, i + n));
+        _ckLeft -= n;
+        i += n;
+        if (_ckLeft == 0) _ckLeft = -2;
+      } else if (_ckLeft == -2) {
+        if (b[i] == 10) _ckLeft = -1;
+        i++;
+      } else if (_ckLeft == -1) {
+        final c = b[i++];
+        if (c == 10) {
+          final t = _ckLine.toString().split(';').first.trim();
+          _ckLine.clear();
+          final n = int.tryParse(t, radix: 16) ?? 0;
+          _ckLeft = n == 0 ? -3 : n;
+        } else if (c != 13) {
+          _ckLine.writeCharCode(c);
+        }
+      } else {
+        return;
+      }
+    }
   }
 
   void _tee(List<int> b) {
@@ -29501,12 +29773,15 @@ class StreamTeeProxy {
     _closed = true;
     await recStop();
     _dropUpstream();
-    _cli?.close(force: true);
-    _cli = null;
-    await _srv?.close(force: true);
+    _down?.destroy();
+    _down = null;
+    await _srv?.close();
     _srv = null;
   }
 }
+
+/// chedit8: «تشغيل عن طريق التطبيق (علشان التسجيل)» — مفتوح افتراضي • مقفول = مباشر من الريسيفر زي chedit5 (من غير تسجيل)
+bool stbRelayOn() => _spGet(() => Store.p.getBool('stb_relay')) ?? true;
 
 /// الجديد: media_kit (libmpv + ffmpeg) — بيفك MPEG-2 وأي صورة بالسوفت وير لو الموبايل معندوش decoder (زي ijkplayer بتاع G-MScreen)
 class MpvChEngine extends ChEngine {
@@ -29558,13 +29833,15 @@ class MpvChEngine extends ChEngine {
   StreamTeeProxy? _px;
   String? noRecWhy;
   @override
-  bool get canRecord => _px != null;
+  bool get canRecord => _px != null && _px!.canRecord;
+  bool _directUsed = false;
+  DateTime? _ignoreErrUntil;
   int get recBytes => _px?.recBytes ?? 0;
 
   @override
   Future<void> recSet(String path) async {
     final px = _px;
-    if (px == null) throw UnsupportedError(noRecWhy ?? 'التسجيل مش متاح في التشغيل ده');
+    if (px == null || !px.canRecord) throw UnsupportedError(noRecWhy ?? 'التسجيل مش متاح على القناة دي دلوقتي');
     if (path.isEmpty) {
       await px.recStop();
     } else {
@@ -29647,6 +29924,11 @@ class MpvChEngine extends ChEngine {
     }));
     // أخطاء mpv: أخطاء الشبكة/الفتح بتوقف (ونعيد زي القديم) • أخطاء فك فريم (vd/ad) بتتسجل بس — عادي تحصل في بث الريسيفر
     void fatal(String e) {
+      final ig = _ignoreErrUntil;
+      if (e.contains('127.0.0.1') && _directUsed || (ig != null && DateTime.now().isBefore(ig))) {
+        AppLog.add('PLAYER', 'mpv (من البروكسي اللي اتقفل — مش مهم): $e');
+        return;
+      }
       AppLog.add('PLAYER', 'mpv: $e');
       if (!ready.isCompleted) {
         ready.completeError(StateError('mpv: $e'));
@@ -29672,20 +29954,27 @@ class MpvChEngine extends ChEngine {
       }
     }));
     var openUrl = url;
-    if (url.startsWith('http://') && p.platform is mk.NativePlayer) {
+    if (url.startsWith('http://') && p.platform is mk.NativePlayer && stbRelayOn() && !StreamTeeProxy.sessionBroken) {
       try {
         final px = StreamTeeProxy(url, headers: const {'User-Agent': kGmStreamUA}, log: (t) => AppLog.add('PLAYER', t));
         await px.start();
         _px = px;
         openUrl = px.localUrl;
         AppLog.add('PLAYER', 'mpv: البث بيعدّي على ${px.localUrl} (اتصال واحد بالريسيفر — علشان التسجيل)');
+        px.failed.then((why) => _fallbackDirect(why)).ignore();
       } catch (e) {
         _px = null;
         noRecWhy = 'البروكسي المحلي مااشتغلش ($e) — القناة شغالة مباشر بس من غير تسجيل';
         AppLog.add('PLAYER', 'mpv: $noRecWhy');
       }
-    } else {
+    } else if (!url.startsWith('http://')) {
       noRecWhy = 'التسجيل للبث اللي جاي من الريسيفر بس';
+    } else if (!stbRelayOn()) {
+      noRecWhy = 'التسجيل محتاج «تشغيل عن طريق التطبيق» مفتوح في إعدادات مشغّل القنوات';
+      AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر (الإعداد مقفول) — من غير تسجيل');
+    } else if (StreamTeeProxy.sessionBroken) {
+      noRecWhy = 'التسجيل مش متاح على القناة دي دلوقتي';
+      AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر (التشغيل عن طريق التطبيق منفعش قبل كده في الجلسة دي)');
     }
     if (_closed) {
       await _px?.close();
@@ -29706,6 +29995,27 @@ class MpvChEngine extends ChEngine {
     _sw.start();
     _lastServed = _px?.served ?? 0;
     _diag = Timer.periodic(const Duration(seconds: 10), (_) => _tick());
+  }
+
+  /// chedit8: البروكسي مجابش بث → نقفله ونشغّل الرابط المباشر بتاع الريسيفر زي chedit5 (من غير تسجيل)، وباقي الجلسة مباشر
+  Future<void> _fallbackDirect(String why) async {
+    if (_closed || _directUsed || _init) return;
+    _directUsed = true;
+    StreamTeeProxy.sessionBroken = true;
+    AppLog.add('PLAYER', 'mpv: التشغيل عن طريق التطبيق منفعش ($why) — بشغّل مباشر من الريسيفر زي الأول (من غير تسجيل) لحد ما التطبيق يتقفل');
+    _ignoreErrUntil = DateTime.now().add(const Duration(milliseconds: 2500));
+    final px = _px;
+    _px = null;
+    noRecWhy = 'التسجيل مش متاح على القناة دي دلوقتي';
+    try {
+      await px?.close();
+    } catch (_) {}
+    if (_closed) return;
+    try {
+      await _p?.open(mk.Media(url, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
+    } catch (e) {
+      AppLog.add('PLAYER', 'mpv: التشغيل المباشر ✗ $e');
+    }
   }
 
   Future<String> _prop(String k) async {
