@@ -851,6 +851,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             if (d.kind == 'link') unawaited(LinkAutoBlock.check(d, router!, list));
           }
         }
+        if (BlockStore.anyPending) unawaited(BlockStore.retryPending()); // 2026-12-05
         if (NoLinkAlert.active) {
           final apFresh = DateTime.now().millisecondsSinceEpoch - TotoStore.lastRead < 6 * 60000;
           unawaited(NoLinkAlert.check(list, apKeys: apFresh ? TotoStore.macs.map(normMac).toSet() : null, gw: router?.host ?? ''));
@@ -25940,17 +25941,21 @@ class LinkAutoBlock {
     var mac = normMac(Store.p.getString('link_ab_mac_$id') ?? '');
     if (mac.length != 17) mac = normMac(LinkCut.savedMac(id));
     if (mac.length != 17) mac = normMac(LinkCut.savedMacs(id).firstOrNull ?? '');
-    if (mac.length != 17) return; // منعرفش الجهاز بالظبط → مفيش تنبيه
-    if (DevAlias.me.contains(mac) || TotoStore.knownApMacs.contains(mac)) return;
-    final onZte = zte.any((s) => s.mac.isNotEmpty && normMac(s.mac) == mac);
-    final onToto = toto?.clients.any((c) => normMac(c.mac) == mac) ??
-        (now - TotoStore.lastRead < 6 * 60000 && TotoStore.macs.any((m) => normMac(m) == mac));
-    if (!onZte && !onToto) return; // مش على الواي فاي → خارج البيت، عادي
-    // يمكن Link شغال وده تأخير: نسحب منه، وبعدين على العنوان اللي الراوتر شايفه للـ MAC ده، وبعدين ندوّر عليه
+    // 2026-12-05: الـ MAC مش معروف أو MAC الأكسس (الجهاز ورا الأكسس) → مفيش تنبيه، بس لسه بندوّر عليه بالـ id
+    final macOk = mac.length == 17 && !DevAlias.me.contains(mac) && !TotoStore.knownApMacs.contains(mac);
+    var onZte = false;
+    if (macOk) {
+      onZte = zte.any((s) => s.mac.isNotEmpty && normMac(s.mac) == mac);
+      final onToto = toto?.clients.any((c) => normMac(c.mac) == mac) ??
+          (now - TotoStore.lastRead < 6 * 60000 && TotoStore.macs.any((m) => normMac(m) == mac));
+      if (!onZte && !onToto) return; // مش على الواي فاي → خارج البيت، عادي
+    }
+    // يمكن Link شغال وده تأخير: نسحب منه (السحب نفسه بيدوّر على العنوان الجديد بالـ id لو القديم مبيردش)
     try {
-      await LinkUsage.pull(d).timeout(const Duration(seconds: 8));
+      await LinkUsage.pull(d).timeout(const Duration(seconds: 30));
       return;
     } catch (_) {}
+    if (!macOk) return;
     final newIp = zte.where((s) => s.mac.isNotEmpty && normMac(s.mac) == mac).map((s) => s.ip.trim()).where((x) => x.isNotEmpty && x != '0.0.0.0').firstOrNull ?? '';
     final tries = <String>{if (newIp.isNotEmpty && newIp != d.host.trim()) newIp};
     try {
@@ -25974,6 +25979,44 @@ class LinkAutoBlock {
   }
 }
 
+/// 2026-12-05: جهاز Link ورا الأكسس بيظهر على الراوتر بـ MAC الأكسس، فمكانش بيتعرف إنه عليه Link («من غير Link» غلط).
+/// لو Link بيرد من عنوان الراوتر شايفه بـ MAC الأكسس، ومن عملاء الأكسس فيه MAC واحد بس من نفس شركة الجهاز
+/// (realme ↔ Realme Chongqing…) → ده الـ MAC بتاعه. (pure — عليه اختبارات)
+String? linkGuessApMac({required String model, required Iterable<String> apClientMacs, required Set<String> taken, required String Function(String) vendorOf}) {
+  final brand = model.trim().split(RegExp(r'\s+')).first.toLowerCase();
+  if (brand.length < 3) return null;
+  final hits = <String>{};
+  for (final m0 in apClientMacs) {
+    final m = normMac(m0);
+    if (m.length != 17 || taken.contains(m)) continue;
+    final b0 = int.tryParse(m.substring(0, 2), radix: 16) ?? 0;
+    if (b0 & 2 != 0) continue; // MAC عشوائي — مالوش شركة
+    if (vendorOf(m).toLowerCase().contains(brand)) hits.add(m);
+  }
+  return hits.length == 1 ? hits.first : null;
+}
+
+class LinkApLearn {
+  static Future<void> run(List<RouterStation> zte, Set<String>? apKeys) async {
+    if (apKeys == null || apKeys.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final ap = TotoStore.knownApMacs;
+    final taken = linkKnownMacs();
+    for (final d in LinkStore.devs) {
+      if (d.kind != 'link' || now - LinkStore.seen(d.id) >= LinkAutoBlock.silentMs) continue;
+      if (normMac(Store.p.getString('link_ab_mac_${d.id}') ?? '').length == 17) continue;
+      final hit = zte.where((s) => s.ip.trim() == d.host.trim() && s.mac.isNotEmpty).firstOrNull;
+      if (hit == null || !ap.contains(normMac(hit.mac))) continue; // مش ورا الأكسس
+      final snap = await LinkStore.snap(d.id);
+      final m = linkGuessApMac(model: '${snap?['model'] ?? ''}', apClientMacs: apKeys, taken: taken, vendorOf: Oui.vendorOf);
+      if (m == null) continue;
+      await Store.p.setString('link_ab_mac_${d.id}', m);
+      taken.add(m);
+      AppLog.add('LINKWATCH', '${d.name}: ورا الأكسس — اتحفظ الـ MAC بتاعه $m (من شركة الجهاز)');
+    }
+  }
+}
+
 /// تنبيه لما جهاز من غير A2R Link يدخل الشبكة (مرة لكل جهاز كل 12 ساعة). الرسيفر والكمبيوتر اللي عليه A2R PC
 /// والراوتر والأكسس والموبايل ده مستثنيين. الحظر بإيدك.
 class NoLinkAlert {
@@ -25992,6 +26035,7 @@ class NoLinkAlert {
     final now = DateTime.now().millisecondsSinceEpoch;
     final seen = _jsonMap('nolink_seen');
     final first = !Store.p.containsKey('nolink_seen');
+    await LinkApLearn.run(list, apKeys); // 2026-12-05: Link اللي ورا الأكسس — نعرف الـ MAC الحقيقي بتاعه
     final lm = linkKnownMacs();
     final ips = linkIpsNow();
     final shared = TotoStore.knownApMacs;
@@ -26036,7 +26080,7 @@ class NetWatch {
   static Future<String> rearm() async {
     final tl = TimeLimit.counting;
     final conn = ConnAlert.enabled;
-    final ab = LinkAutoBlock.anyCandidate || NoLinkAlert.active;
+    final ab = LinkAutoBlock.anyCandidate || NoLinkAlert.active || BlockStore.anyPending;
     if (!enabled && DeviceWatch.all.isEmpty && !NewDevAlert.enabled && !tl && !NextDns.on && !conn && !ab) {
       await Native4.cancelAlarm(1003);
       return 'off';
@@ -26058,6 +26102,8 @@ class NetWatch {
         final l = await NextDns.keepLinked(routerOk: true, routerIp: r.host, why: 'خلفية');
         if (l != 'wait') AppLog.add('NDNS', 'خلفية: $l');
       }
+      // 2026-12-05: قواعد حظر Link لسه متطبقتش → نبعت تاني (ولو العنوان اتغيّر بندوّر عليه)
+      if (BlockStore.anyPending) await BlockStore.retryPending();
       if (DeviceWatch.all.isNotEmpty || NewDevAlert.enabled || ConnAlert.enabled || LinkAutoBlock.anyCandidate || NoLinkAlert.active) {
         final list = await r.stations();
         await DeviceWatch.update(watchPresentKeys(list));
@@ -32102,7 +32148,9 @@ class LinkClient {
   void close() => _h.close(force: true);
 
   /// يدوّر على أجهزة A2R Link (broadcast) ولو محدش رد: فحص الشبكة كلها على 47810
-  static Future<List<({String host, String name, String id, int port})>> discover({Duration wait = const Duration(seconds: 3)}) async {
+  /// want = أجهزة Link المربوطة اللي بندوّر عليها: لو واحد منهم مردّش على الـ broadcast (الأكسس ممكن يمنعه)
+  /// بنفحص الشبكة كلها على 47810 برضه (مش بس لما محدش يرد خالص)
+  static Future<List<({String host, String name, String id, int port})>> discover({Duration wait = const Duration(seconds: 3), Set<String>? want}) async {
     final out = <String, ({String host, String name, String id, int port})>{};
     String prefix = '';
     await Native.multicastLock(true);
@@ -32154,9 +32202,9 @@ class LinkClient {
       s?.close();
       await Native.multicastLock(false);
     }
-    if (out.isEmpty && prefix.isNotEmpty) {
+    if (linkNeedSweep(out.values.map((f) => f.id), want) && prefix.isNotEmpty) {
       final hc = HttpClient()..connectionTimeout = const Duration(milliseconds: 500);
-      final hosts = [for (var i = 1; i <= 254; i++) '$prefix.$i'];
+      final hosts = [for (var i = 1; i <= 254; i++) '$prefix.$i'].where((h) => !out.containsKey(h)).toList();
       var next = 0;
       Future<void> worker() async {
         while (next < hosts.length) {
@@ -32174,6 +32222,102 @@ class LinkClient {
       hc.close(force: true);
     }
     return out.values.toList();
+  }
+}
+
+// ---------------- 2026-12-05: Link اتغيّر عنوانه ----------------
+// الراوتر بيدّي الجهاز عنوان جديد (DHCP) فـ Home كان بيفضل يبعت على القديم («No route to host») ومبيدوّرش عليه —
+// والأجهزة اللي ورا الأكسس كلها ليها MAC الأكسس فالدوران بالـ MAC مكانش بينفع. دلوقتي بندوّر بالـ id بتاع Link.
+
+/// نوع غلطة الاتصال بـ Link (pure — عليه اختبارات): unreach = الجهاز مش بيرد على العنوان ده • old = Link قديم • auth = لغى الربط • other
+String linkConnErrKind(Object e) {
+  final s = '$e';
+  if (s.contains(linkErrAr('no_route'))) return 'old';
+  if (s.contains(linkErrAr('need_pair'))) return 'auth';
+  if (e is SocketException || e is TimeoutException || e is HttpException) return 'unreach';
+  final l = s.toLowerCase();
+  const keys = [
+    'no route to host', 'errno = 113', 'connection refused', 'errno = 111', 'timed out', 'errno = 110', 'network is unreachable', 'errno = 101',
+    'host is unreachable', 'connection reset', 'errno = 104', 'connection closed', 'socketexception', 'timeoutexception',
+  ];
+  for (final k in keys) {
+    if (l.contains(k)) return 'unreach';
+  }
+  return 'other';
+}
+
+/// من نتيجة البحث: العنوان الجديد للجهاز ده (بالـ id) لو مختلف عن القديم (pure)
+({String host, String name, String id, int port})? linkPickNewHost(String id, String oldHost, Iterable<({String host, String name, String id, int port})> found) {
+  if (id.isEmpty) return null;
+  for (final f in found) {
+    if (f.id == id && f.host.trim().isNotEmpty && f.host.trim() != oldHost.trim()) return f;
+  }
+  return null;
+}
+
+/// نفحص الشبكة كلها؟ لو محدش رد، أو جهاز من اللي بندوّر عليهم مردّش (pure)
+bool linkNeedSweep(Iterable<String> foundIds, Set<String>? want) {
+  final got = foundIds.toSet();
+  if (got.isEmpty) return true;
+  if (want == null || want.isEmpty) return false;
+  return want.any((w) => w.isNotEmpty && !got.contains(w));
+}
+
+/// بحث واحد مشترك لكل الأجهزة (مرة كل دقيقتين على الأكتر) + لكل جهاز محاولة كل دقيقتين
+class LinkFind {
+  static const gapMs = 2 * 60000;
+  static int _at = 0;
+  static List<({String host, String name, String id, int port})> _last = const [];
+  static Future<List<({String host, String name, String id, int port})>>? _run;
+  static final Map<String, int> _tried = {};
+
+  /// للاختبارات بس
+  static Future<List<({String host, String name, String id, int port})>> Function()? debugFinder;
+  static void debugReset() {
+    _at = 0;
+    _last = const [];
+    _run = null;
+    _tried.clear();
+  }
+
+  static Future<List<({String host, String name, String id, int port})>> found() async {
+    final r = _run;
+    if (r != null) return r;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _at < gapMs) return _last;
+    _at = now;
+    final want = {for (final d in LinkStore.devs) if (d.kind == 'link') d.id};
+    final f = (debugFinder?.call() ?? LinkClient.discover(want: want)).timeout(const Duration(seconds: 20), onTimeout: () => const []);
+    _run = f;
+    try {
+      _last = await f;
+    } catch (_) {
+      _last = const [];
+    } finally {
+      _run = null;
+    }
+    return _last;
+  }
+
+  /// الجهاز مش بيرد على عنوانه → ندوّر عليه بالـ id. بيرجع الجهاز بعنوانه الجديد (واتحفظ) أو null
+  static Future<LinkDev?> relocate(LinkDev d) async {
+    if (d.kind != 'link') return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    List<({String host, String name, String id, int port})> list;
+    if (now - (_tried[d.id] ?? 0) < gapMs) {
+      list = _last; // حاولنا من قريب: نستخدم آخر نتيجة بس
+    } else {
+      _tried[d.id] = now;
+      list = await found();
+    }
+    final f = linkPickNewHost(d.id, d.host, list);
+    if (f == null) return null;
+    final cur = LinkStore.devs.where((x) => x.id == d.id).firstOrNull;
+    if (cur == null) return null; // اتشال من القايمة
+    final d2 = LinkDev(id: d.id, host: f.host.trim(), name: cur.name, token: cur.token, kind: cur.kind, port: f.port);
+    await LinkStore.upsert(d2);
+    AppLog.add('LINK', '${d.name}: عنوانه اتغيّر من ${d.host} لـ ${d2.host} — اتحدّث');
+    return d2;
   }
 }
 
@@ -32210,6 +32354,18 @@ class LinkUsage {
       final c = LinkClient(d.host, port: d.port, token: d.token);
       try {
         fresh = await c.usage(days: firstDays, since: linkSitesSince(old));
+      } catch (e) {
+        // 2026-12-05: مش بيرد على العنوان المحفوظ → ندوّر عليه بالـ id ونسحب من العنوان الجديد
+        if (linkConnErrKind(e) != 'unreach') rethrow;
+        final d2 = await LinkFind.relocate(d);
+        if (d2 == null) rethrow;
+        d = d2;
+        final c2 = LinkClient(d2.host, port: d2.port, token: d2.token);
+        try {
+          fresh = await c2.usage(days: firstDays, since: linkSitesSince(old));
+        } finally {
+          c2.close();
+        }
       } finally {
         c.close();
       }
@@ -34508,6 +34664,35 @@ class BlockStore {
     if (reported != null && reported.isNotEmpty) await setOkHash(d.id, reported);
     if ((reported ?? okHash(d.id)) == h) return 'ok';
     if (m.isEmpty && (reported ?? okHash(d.id)).isEmpty) return 'ok';
+    try {
+      return await _send(d, m, h);
+    } catch (e) {
+      final k = linkConnErrKind(e);
+      if (k == 'old') {
+        await setOldLink(d.id, true);
+        return 'old';
+      }
+      if (k == 'unreach') {
+        // 2026-12-05: العنوان اتغيّر (أو الجهاز ورا الأكسس) → ندوّر عليه بالـ id ونبعت على طول
+        final d2 = await LinkFind.relocate(d);
+        if (d2 != null) {
+          AppLog.add('BLOCK', '${d.name}: عنوانه اتغيّر من ${d.host} لـ ${d2.host} — بعتّ القواعد تاني');
+          try {
+            return await _send(d2, m, h);
+          } catch (e2) {
+            AppLog.add('BLOCK', '${d.name}: مقدرتش أبعت القواعد على العنوان الجديد — $e2');
+            return 'wait';
+          }
+        }
+        AppLog.add('BLOCK', '${d.name}: مش بيرد على ${d.host} ومش لاقيه على الشبكة — هيتبعتله أول ما يرد ($e)');
+        return 'wait';
+      }
+      AppLog.add('BLOCK', '${d.name}: مقدرتش أبعت القواعد — $e');
+      return 'wait';
+    }
+  }
+
+  static Future<String> _send(LinkDev d, BlockRules m, String h) async {
     final c = LinkClient(d.host, port: d.port, token: d.token);
     try {
       final r = await c.rules(blockPayload(m, DateTime.now().millisecondsSinceEpoch));
@@ -34519,16 +34704,33 @@ class BlockStore {
         return 'ok';
       }
       return 'wait';
-    } catch (e) {
-      final s = '$e';
-      if (s.contains(linkErrAr('no_route'))) {
-        await setOldLink(d.id, true);
-        return 'old';
-      }
-      AppLog.add('BLOCK', '${d.name}: مقدرتش أبعت القواعد — $e');
-      return 'wait';
     } finally {
       c.close();
+    }
+  }
+
+  /// 2026-12-05: قواعد لسه متطبقتش على الجهاز ده؟
+  static bool isPending(LinkDev d) {
+    if (d.kind != 'link') return false;
+    final m = merged(d.id);
+    final ok = okHash(d.id);
+    if (ok == blockHash(m)) return false;
+    if (m.isEmpty && ok.isEmpty) return false;
+    return true;
+  }
+
+  static bool get anyPending => LinkStore.devs.any(isPending);
+  static int _retryAt = 0;
+
+  /// بنحاول تاني (مع الدوران على العنوان الجديد) كل دورة مراقبة — كل 5 دقايق تقريبًا وإحنا على واي فاي البيت
+  static Future<void> retryPending() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _retryAt < 2 * 60000) return;
+    _retryAt = now;
+    for (final d in LinkStore.devs.where(isPending)) {
+      try {
+        await pushIfNeeded(d).timeout(const Duration(seconds: 30));
+      } catch (_) {}
     }
   }
 
@@ -34537,7 +34739,7 @@ class BlockStore {
     final out = <String, String>{};
     await Future.wait([
       for (final d in LinkStore.devs)
-        if (d.kind == 'link') pushIfNeeded(d).timeout(const Duration(seconds: 8), onTimeout: () => 'wait').then((v) => out[d.id] = v)
+        if (d.kind == 'link') pushIfNeeded(d).timeout(const Duration(seconds: 25), onTimeout: () => 'wait').then((v) => out[d.id] = v)
     ]);
     return out;
   }
@@ -35443,7 +35645,7 @@ class _SiteBlockPageState extends State<SiteBlockPage> {
       case 'ok':
         return 'اتطبّق ✓ (${m.sites.length} موقع • ${m.apps.length} تطبيق${m.fbVideos ? ' • فيديوهات فيسبوك' : ''})';
       case 'wait':
-        return 'مستني الجهاز يتصل بالواي فاي علشان ياخد القواعد';
+        return 'مستني الجهاز يرد — هيتطبق أول ما يرد (بحاول كل 5 دقايق وبدوّر عليه لو عنوانه اتغيّر)';
       case 'old':
         return 'A2R Link على الجهاز ده قديم — حدّثه لـ 1.4';
       case 'acc':
@@ -35473,6 +35675,7 @@ class _SiteBlockPageState extends State<SiteBlockPage> {
     if (!mounted) return;
     toast(context, 'اتحفظ — ببعته للأجهزة…');
     push = await BlockStore.pushAll();
+    if (push.values.any((v) => v != 'ok')) unawaited(NetWatch.rearm()); // 2026-12-05: نحاول تاني كل 5 دقايق
     if (!mounted) return;
     final ok = push.values.where((v) => v == 'ok').length;
     toast(context, push.isEmpty ? 'اتحفظ' : 'اتطبّق على $ok من ${push.length} — الباقي هياخده أول ما يتصل');
