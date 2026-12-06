@@ -30043,7 +30043,7 @@ abstract class ChEngine extends ChangeNotifier {
   /// [path] فاضي = وقّف التسجيل
   Future<void> recSet(String path) async => throw UnsupportedError('التسجيل بالمشغّل الجديد بس');
 
-  static ChEngine create(String kind, String url, {bool deep = false}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep);
+  static ChEngine create(String kind, String url, {bool deep = false, TsFixSpec? fix}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep, fix: fix);
 }
 
 /// القديم: video_player (ExoPlayer) — بيعتمد على decoder الموبايل
@@ -30128,8 +30128,25 @@ class TsInfo {
   int videoPesStarts = 0;
   bool get synced => offset >= 0;
 
-  /// الـ PID بتاع أول تراك صورة في الـ PMT (أو -1)
-  int get videoPid => streams.where((s) => tsStreamKind(s.type) == 'video').map((s) => s.pid).firstOrNull ?? -1;
+  /// hd2: الـ PMT وصل واتقرا (حتى لو فاضي) + أول 64 بايت منه hex
+  bool pmtSeen = false;
+  String pmtHex = '';
+
+  /// hd2: لكل PID: stream_id بتاع الـ PES، والنوع اللي باين من البيانات، وعدد مرات الـ PCR
+  final Map<int, int> pidSid = {};
+  final Map<int, int> pidType = {};
+  final Map<int, int> pcrCount = {};
+
+  /// hd2: PID الصورة اللي متوقعينه (من قايمة الريسيفر) — لو الـ PMT مفيهوش صورة
+  int videoHint = -1;
+
+  /// الـ PID بتاع أول تراك صورة في الـ PMT، وإلا (hd2) PID القايمة لو ليه باكتات، وإلا أول PID باين إنه صورة (أو -1)
+  int get videoPid {
+    final p = streams.where((s) => tsStreamKind(s.type) == 'video').map((s) => s.pid).firstOrNull;
+    if (p != null) return p;
+    if (videoHint > 0 && (pidCount[videoHint] ?? 0) > 0) return videoHint;
+    return pidType.entries.where((e) => tsStreamKind(e.value) == 'video').map((e) => e.key).firstOrNull ?? -1;
+  }
 
   /// البث متشفّر: أكتر من 20% من باكتات تراكات الـ PMT (أو كل الباكتات لو مفيش PMT) عليها بتات التشفير
   bool get isScrambled {
@@ -30204,8 +30221,8 @@ String tsStreamName(int t) {
   return (-1, 0);
 }
 
-TsInfo tsAnalyze(Uint8List a) {
-  final r = TsInfo();
+TsInfo tsAnalyze(Uint8List a, {int videoHint = -1}) {
+  final r = TsInfo()..videoHint = videoHint;
   final (off, size) = tsFindSync(a);
   if (off < 0) return r;
   r.offset = off;
@@ -30248,6 +30265,8 @@ TsInfo tsAnalyze(Uint8List a) {
       patDone = true;
     } else if (tid == 2 && pid == r.pmtPid && !pmtDone.contains(pid)) {
       pmtDone.add(pid);
+      r.pmtSeen = true;
+      r.pmtHex = s.take(64).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
       r.pcrPid = ((s[8] & 0x1f) << 8) | s[9];
       final pil = ((s[10] & 0x0f) << 8) | s[11];
       var i = 12 + pil;
@@ -30281,6 +30300,8 @@ TsInfo tsAnalyze(Uint8List a) {
       r.pidScrambled[pid] = (r.pidScrambled[pid] ?? 0) + 1;
     }
     var p = i + 4;
+    // hd2: الـ PCR في الـ adaptation field
+    if ((afc & 2) != 0 && a[i + 4] > 0 && (a[i + 5] & 0x10) != 0) r.pcrCount[pid] = (r.pcrCount[pid] ?? 0) + 1;
     if (afc == 2 || afc == 0) continue; // مفيش payload
     if (afc == 3) p += 1 + a[i + 4];
     final end = i + 188;
@@ -30306,6 +30327,15 @@ TsInfo tsAnalyze(Uint8List a) {
         }
       }
       continue;
+    }
+    // hd2: stream_id بتاع الـ PES ونوع البث من أول البيانات (لكل PID)
+    if (pusi && end - p >= 9 && a[p] == 0 && a[p + 1] == 0 && a[p + 2] == 1 && pid != 0x1FFF) {
+      final sid = a[p + 3];
+      r.pidSid.putIfAbsent(pid, () => sid);
+      if ((r.pidType[pid] ?? 0) == 0) {
+        final t = tsGuessType(sid, a, min(end, p + 9 + a[p + 8]), end);
+        if (t != 0) r.pidType[pid] = t;
+      }
     }
     final vp = r.videoPid;
     if (vp >= 0 && pid == vp) {
@@ -30335,8 +30365,31 @@ String tsSummary(TsInfo r, int bytes) {
       sb.write(' • ${tsStreamName(s.type)} PID ${s.pid}: ${r.pidCount[s.pid] ?? 0} باكت');
       if ((r.pidScrambled[s.pid] ?? 0) > 0) sb.write(' (${r.pidScrambled[s.pid]} متشفّر)');
     }
-    if (r.streams.isEmpty) sb.write(' • الـ PMT فاضي');
+    if (r.streams.isEmpty) {
+      // hd2: فاضي فعلًا ولا موصلش خالص؟
+      if (r.pmtSeen) {
+        sb.write(' • الـ PMT فاضي (${r.pmtHex})');
+      } else {
+        sb.write(' • الـ PMT مش موجود في البث (PID ${r.pmtPid}: ${r.pidCount[r.pmtPid] ?? 0} باكت)');
+      }
+    }
   }
+  // hd2: أكتر الـ PIDs دايمًا: عدد الباكتات + stream_id + النوع اللي باين + المتشفّر
+  final top = r.pidCount.entries.toList()..sort((x, y) => y.value.compareTo(x.value));
+  if (top.isNotEmpty) {
+    sb.write(' • PIDs: ');
+    sb.write(top.take(8).map((e) {
+      final sid = r.pidSid[e.key];
+      final t = r.pidType[e.key];
+      final sc = r.pidScrambled[e.key] ?? 0;
+      return '${e.key}×${e.value}${sid == null ? '' : ' sid=${sid.toRadixString(16).toUpperCase()}'}${t == null ? '' : ' ${tsCodecName(t)}'}${sc > 0 ? ' متشفّر $sc' : ''}';
+    }).join('، '));
+  }
+  if (r.pcrCount.isNotEmpty) {
+    final pc = r.pcrCount.entries.reduce((x, y) => x.value >= y.value ? x : y);
+    sb.write(' • PCR على ${pc.key}');
+  }
+  if (r.videoHint > 0 && (r.pidCount[r.videoHint] ?? 0) == 0) sb.write(' • PID الصورة ${r.videoHint} (من القايمة) مش موجود في البث');
   if (r.videoPid >= 0) {
     sb.write(' • الصورة: ${r.videoPesStarts} بداية PES، SPS ${r.videoSps ? 'موجود' : 'مش موجود'}، IDR ${r.videoIdr ? 'موجود' : 'مش موجود'}');
     if ((r.pidCount[r.videoPid] ?? 0) == 0) sb.write(' • الريسيفر مش باعت باكتات الصورة خالص');
@@ -30345,6 +30398,271 @@ String tsSummary(TsInfo r, int bytes) {
   }
   if (r.isScrambled) sb.write(' • البث متشفّر');
   return sb.toString();
+}
+
+/// hd2: نوع التراك من أول بيانات الـ PES (بعد هيدر الـ PES) → stream_type بتاع الـ PMT، أو 0 لو مش واضح
+/// sid = stream_id بتاع الـ PES (0xE0.. صورة، 0xC0.. صوت MPEG، 0xBD خاص — غالبًا AC-3)
+int tsGuessType(int sid, Uint8List p, int from, int to) {
+  if (from < 0) from = 0;
+  if (to > p.length) to = p.length;
+  if (sid >= 0xE0 && sid <= 0xEF) {
+    for (var i = from; i + 4 < to; i++) {
+      if (p[i] != 0 || p[i + 1] != 0 || p[i + 2] != 1) continue;
+      final b = p[i + 3], b2 = p[i + 4];
+      if (b == 0xB3) return 0x02; // MPEG-2 sequence header
+      if ((b == 0x40 || b == 0x42 || b == 0x46) && b2 == 0x01) return 0x24; // HEVC VPS/SPS/AUD
+      if (b == 0x09 || ((b & 0x80) == 0 && (b & 0x1f) == 7 && (b & 0x60) != 0)) return 0x1B; // H.264 AUD/SPS
+      if ((b & 0x80) == 0 && (b & 0x1f) == 5 && (b & 0x60) != 0) return 0x1B; // H.264 IDR
+    }
+    return 0;
+  }
+  if ((sid >= 0xC0 && sid <= 0xDF) || sid == 0xBD) {
+    for (var i = from; i + 6 < to && i < from + 64; i++) {
+      final a = p[i], b = p[i + 1];
+      if (a == 0x0B && b == 0x77) return (p[i + 5] >> 3) > 10 ? 0x87 : 0x81; // AC-3 / E-AC-3
+      if (a == 0x56 && (b & 0xE0) == 0xE0) return 0x11; // AAC-LATM
+      if (a == 0xFF && (b & 0xE0) == 0xE0) {
+        final layer = (b >> 1) & 3, ver = (b >> 3) & 3;
+        if (layer == 0 && (b & 0xF6) == 0xF0) return 0x0F; // AAC ADTS
+        if (layer != 0 && ver != 1) return ver == 3 ? 0x03 : 0x04; // MPEG-1 / MPEG-2 صوت
+      }
+    }
+  }
+  return 0;
+}
+
+String tsCodecName(int t) {
+  const m = {0x02: 'mpeg2', 0x1B: 'h264', 0x24: 'hevc', 0x03: 'mp2', 0x04: 'mp2', 0x0F: 'aac', 0x11: 'aac-latm', 0x81: 'ac3', 0x87: 'eac3'};
+  return m[t] ?? '?';
+}
+
+/// CRC32/MPEG-2 بتاع جداول PSI
+int tsCrc32(List<int> d) {
+  var crc = 0xFFFFFFFF;
+  for (final b in d) {
+    crc ^= (b & 0xff) << 24;
+    for (var k = 0; k < 8; k++) {
+      crc = (crc & 0x80000000) != 0 ? ((crc << 1) ^ 0x04C11DB7) : (crc << 1);
+      crc &= 0xFFFFFFFF;
+    }
+  }
+  return crc;
+}
+
+/// جدول PSI كامل (هيدر + body + CRC)
+Uint8List tsSection(int tid, int ext, List<int> body) {
+  final len = 5 + body.length + 4;
+  final s = <int>[tid, 0xB0 | ((len >> 8) & 0x0f), len & 0xff, (ext >> 8) & 0xff, ext & 0xff, 0xC1, 0, 0, ...body];
+  final c = tsCrc32(s);
+  s.addAll([(c >> 24) & 0xff, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff]);
+  return Uint8List.fromList(s);
+}
+
+/// باكت TS فيه جدول واحد (pointer_field = 0)
+Uint8List tsPsiPacket(int pid, int cc, Uint8List section) {
+  final p = Uint8List(188)..fillRange(0, 188, 0xFF);
+  p[0] = 0x47;
+  p[1] = 0x40 | ((pid >> 8) & 0x1f);
+  p[2] = pid & 0xff;
+  p[3] = 0x10 | (cc & 0x0f);
+  p[4] = 0;
+  p.setRange(5, 5 + section.length, section);
+  return p;
+}
+
+Uint8List tsBuildPat(int program, int pmtPid, {int tsId = 1}) =>
+    tsSection(0x00, tsId, [(program >> 8) & 0xff, program & 0xff, 0xE0 | ((pmtPid >> 8) & 0x1f), pmtPid & 0xff]);
+
+Uint8List tsBuildPmt(int program, int pcrPid, List<TsStream> es) => tsSection(0x02, program, [
+      0xE0 | ((pcrPid >> 8) & 0x1f), pcrPid & 0xff, 0xF0, 0x00,
+      for (final s in es) ...[s.type, 0xE0 | ((s.pid >> 8) & 0x1f), s.pid & 0xff, 0xF0, 0x00],
+    ]);
+
+/// hd2: PIDs القناة من قايمة الريسيفر (طلب 0): VideoPID / AudioArray[{PID}] / PMTPID
+class TsFixSpec {
+  final int videoPid, pmtPid;
+  final List<int> audioPids;
+  const TsFixSpec({this.videoPid = -1, this.audioPids = const [], this.pmtPid = -1});
+  static int _pid(dynamic v) {
+    final n = int.tryParse('${v ?? ''}'.trim()) ?? -1;
+    return n > 0 && n < 0x1FFF ? n : -1;
+  }
+
+  factory TsFixSpec.fromRaw(Map<String, dynamic> raw) {
+    final a = <int>[];
+    final aa = raw['AudioArray'];
+    if (aa is List) {
+      for (final e in aa) {
+        final p = _pid(e is Map ? e['PID'] : e);
+        if (p > 0 && !a.contains(p)) a.add(p);
+      }
+    }
+    return TsFixSpec(videoPid: _pid(raw['VideoPID']), audioPids: a, pmtPid: _pid(raw['PMTPID']));
+  }
+  @override
+  String toString() => 'صورة $videoPid • صوت ${audioPids.isEmpty ? '-' : audioPids.join('،')} • PMT $pmtPid';
+}
+
+/// hd2: لو الـ PMT اللي الريسيفر باعته فاضي/مش موجود، بنحط PAT/PMT صح (من PIDs القايمة + نوع البث اللي
+/// اتعرف من الـ PES) في البث اللي رايح لـ mpv والتسجيل. بيستخدم في «الفحص الأعمق» بس.
+/// hold: بنمسك أول البث (لحد ~1.5 MB) لحد ما نعرف نوع الصورة/الصوت → pass (زي ما هو) أو inject.
+class TsPmtFixer {
+  final TsFixSpec spec;
+  final void Function(String)? log;
+  static const int kHoldMax = 1536 * 1024, kStep = 128 * 1024, kTablesEvery = 300;
+  TsPmtFixer(this.spec, {this.log});
+
+  String state = 'hold';
+  final BytesBuilder _hold = BytesBuilder(copy: true);
+  int _nextCheck = kStep;
+  Uint8List _carry = Uint8List(0);
+  int program = 1, pmtPid = -1, rxPmtPid = -1, pcrPid = -1;
+  final List<TsStream> es = [];
+  int _patCc = 0, _pmtCc = 0, _since = 0, tablesOut = 0;
+  Uint8List? _pat, _pmt;
+  String reason = '';
+
+  /// بيرجع البايتات اللي تتبعت دلوقتي (ممكن فاضي وهو ماسك أول البث)
+  Uint8List feed(List<int> b) {
+    if (state == 'pass') return b is Uint8List ? b : Uint8List.fromList(b);
+    if (state == 'hold') {
+      _hold.add(b);
+      if (_hold.length < _nextCheck && _hold.length < kHoldMax) return Uint8List(0);
+      _nextCheck = _hold.length + kStep;
+      final data = _hold.toBytes();
+      if (!_decide(data, data.length >= kHoldMax)) return Uint8List(0);
+      _hold.clear();
+      return state == 'pass' ? data : _rewrite(data, first: true);
+    }
+    return _rewrite(b);
+  }
+
+  void _pass(String why) {
+    state = 'pass';
+    reason = why;
+    log?.call('proxy: $why');
+  }
+
+  bool _decide(Uint8List data, bool force) {
+    final r = tsAnalyze(data, videoHint: spec.videoPid);
+    if (!r.synced || r.pktSize != 188) {
+      if (force || data.length >= 256 * 1024) {
+        _pass('البث مش TS عادي (باكت ${r.pktSize}) — من غير تعديل');
+        return true;
+      }
+      return false;
+    }
+    if (r.streams.any((s) => tsStreamKind(s.type) == 'video')) {
+      _pass('الـ PMT بتاع الريسيفر فيه صورة — مش هغيّر حاجة');
+      return true;
+    }
+    if (r.isScrambled) {
+      _pass('البث متشفّر — تصليح الـ PMT مش هيفيد');
+      return true;
+    }
+    // الصورة: PID القايمة لو ليه باكتات، وإلا أول PID باين إنه صورة
+    var vp = spec.videoPid > 0 && (r.pidCount[spec.videoPid] ?? 0) > 0 ? spec.videoPid : -1;
+    if (vp < 0) {
+      vp = r.pidType.entries.where((e) => tsStreamKind(e.value) == 'video').map((e) => e.key).firstOrNull ?? -1;
+    }
+    if (vp < 0) {
+      if (!force && data.length < 768 * 1024) return false;
+      _pass(spec.videoPid > 0
+          ? 'الريسيفر مش باعت الصورة للقناة دي خالص (PID ${spec.videoPid} مش موجود في البث) — ${tsSummary(r, data.length)}'
+          : 'مفيش PID صورة في البث ولا في قايمة الريسيفر — ${tsSummary(r, data.length)}');
+      return true;
+    }
+    var vt = r.pidType[vp] ?? 0;
+    final aps = <int>[
+      for (final p in spec.audioPids)
+        if ((r.pidCount[p] ?? 0) > 0) p,
+    ];
+    if (aps.isEmpty) {
+      aps.addAll(r.pidType.entries.where((e) => tsStreamKind(e.value) == 'audio').map((e) => e.key));
+    }
+    final waiting = vt == 0 || aps.any((p) => (r.pidType[p] ?? 0) == 0);
+    if (waiting && !force) return false;
+    final notes = <String>[];
+    if (vt == 0) {
+      vt = 0x1B;
+      notes.add('نوع الصورة مش واضح — افترضت h264');
+    }
+    es
+      ..clear()
+      ..add(TsStream(vp, vt));
+    for (final p in aps) {
+      var t = r.pidType[p] ?? 0;
+      if (t == 0) {
+        t = 0x03;
+        notes.add('نوع صوت $p مش واضح — افترضت mp2');
+      }
+      es.add(TsStream(p, t));
+    }
+    program = r.program > 0 ? r.program : 1;
+    rxPmtPid = r.pmtPid;
+    final used = es.map((s) => s.pid).toSet();
+    pmtPid = r.pmtPid > 0 ? r.pmtPid : (spec.pmtPid > 0 && !used.contains(spec.pmtPid) ? spec.pmtPid : 0x100);
+    while (used.contains(pmtPid)) {
+      pmtPid++;
+    }
+    // الـ PCR: أكتر PID عليه PCR في البث، وإلا الصورة
+    pcrPid = vp;
+    var best = 0;
+    r.pcrCount.forEach((pid, n) {
+      if (n > best) {
+        best = n;
+        pcrPid = pid;
+      }
+    });
+    _pat = tsBuildPat(program, pmtPid);
+    _pmt = tsBuildPmt(program, pcrPid, es);
+    state = 'inject';
+    final auds = es.skip(1).map((s) => '${s.pid} ${tsCodecName(s.type)}').join('، ');
+    reason = 'الـ PMT بتاع الريسيفر ${r.pmtSeen ? 'فاضي' : 'مش موجود'} — حطّيت PMT صح: صورة PID $vp ${tsCodecName(vt)}${auds.isEmpty ? '' : '، صوت $auds'}'
+        '${pcrPid != vp ? ' • PCR $pcrPid' : ''}${notes.isEmpty ? '' : ' (${notes.join('، ')})'}';
+    log?.call('proxy: $reason');
+    log?.call('proxy: البث الخام قبل التصليح — ${tsSummary(r, data.length)}');
+    return true;
+  }
+
+  void _tables(BytesBuilder out) {
+    out.add(tsPsiPacket(0, _patCc++, _pat!));
+    out.add(tsPsiPacket(pmtPid, _pmtCc++, _pmt!));
+    _since = 0;
+    tablesOut++;
+  }
+
+  Uint8List _rewrite(List<int> b, {bool first = false}) {
+    final a = _carry.isEmpty ? (b is Uint8List ? b : Uint8List.fromList(b)) : (Uint8List(_carry.length + b.length)..setAll(0, _carry)..setAll(_carry.length, b));
+    final out = BytesBuilder(copy: false);
+    if (first) _tables(out);
+    var i = 0;
+    while (i + 188 <= a.length) {
+      if (a[i] != 0x47) {
+        // ندوّر على sync تاني (باكتين ورا بعض)
+        var j = i + 1;
+        while (j + 188 < a.length && !(a[j] == 0x47 && a[j + 188] == 0x47)) {
+          j++;
+        }
+        if (j + 188 >= a.length) break; // نستنى بيانات أكتر
+        i = j;
+        continue;
+      }
+      final pid = ((a[i + 1] & 0x1f) << 8) | a[i + 2];
+      if (pid == 0) {
+        _tables(out); // مكان الـ PAT بتاع الريسيفر
+      } else if (pid == pmtPid || pid == rxPmtPid) {
+        // الـ PMT بتاع الريسيفر — بيتشال
+      } else {
+        out.add(Uint8List.sublistView(a, i, i + 188));
+        if (++_since >= kTablesEvery) _tables(out);
+      }
+      i += 188;
+    }
+    _carry = i < a.length ? Uint8List.fromList(Uint8List.sublistView(a, i)) : Uint8List(0);
+    if (_carry.length > 64 * 1024) _carry = Uint8List(0); // متلخبط خالص — منحجزش رام
+    return out.takeBytes();
+  }
 }
 
 /// hd1: قرار الاتصال بالريسيفر — الريسيفر بيقبل اتصال واحد بس من الموبايل
@@ -30402,7 +30720,10 @@ class StreamTeeProxy {
 
   /// بيكمّل بالسبب لو البروكسي فشل قبل أول بايت (مااتوصلش للريسيفر / الريسيفر مبعتش حاجة)
   Future<String> get failed => _fail.future;
-  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log, this.firstByteTimeout = const Duration(seconds: 6)});
+  /// hd2: في الفحص الأعمق بس — لو الـ PMT بتاع الريسيفر فاضي بنحط PMT صح (null = البث زي ما هو بالظبط)
+  final TsFixSpec? fix;
+  TsPmtFixer? fixer; // بتاع آخر اتصال
+  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log, this.firstByteTimeout = const Duration(seconds: 6), this.fix});
 
   String get _path {
     final p = _up.path.isEmpty ? '/' : _up.path;
@@ -30530,6 +30851,21 @@ class StreamTeeProxy {
     final upHead = BytesBuilder(copy: true);
     var hdrDone = false;
     final ctl = StreamController<List<int>>();
+    // hd2: تصليح الـ PMT (الفحص الأعمق بس) — اتصال جديد = بداية بث جديدة
+    TsPmtFixer? fx = fix == null ? null : TsPmtFixer(fix!, log: opens <= 1 ? log : null);
+    fixer = fx;
+    void outBody(List<int> body) {
+      final f = fx;
+      if (f == null) {
+        _body(body);
+        return;
+      }
+      final o = f.feed(body);
+      if (o.isEmpty) return;
+      ctl.add(o);
+      _tee(o);
+    }
+
     final sub = up.listen((b) {
       if (!mine) {
         mine = true;
@@ -30538,9 +30874,9 @@ class StreamTeeProxy {
       served += b.length;
       _connBytes += b.length;
       _lastUpMs = DateTime.now().millisecondsSinceEpoch;
-      ctl.add(b);
+      if (fx == null) ctl.add(b);
       if (hdrDone) {
-        _body(b);
+        outBody(b);
         return;
       }
       upHead.add(b);
@@ -30549,7 +30885,7 @@ class StreamTeeProxy {
       if (all.length >= 4 && !isHttp) {
         hdrDone = true;
         log?.call('proxy: الريسيفر بيبعت البث من غير هيدر HTTP (خام)');
-        _body(all);
+        outBody(all);
         return;
       }
       if (all.length < 4) return;
@@ -30558,6 +30894,11 @@ class StreamTeeProxy {
         if (all.length > 16384) {
           hdrDone = true;
           log?.call('proxy: هيدر رد الريسيفر طويل/غريب — بعدّيه زي ما هو');
+          if (fx != null) {
+            fx = null; // من غير تصليح
+            fixer = null;
+            ctl.add(all);
+          }
         }
         return;
       }
@@ -30576,7 +30917,19 @@ class StreamTeeProxy {
       _ckLeft = -1;
       _ckLine.clear();
       if (opens <= 1) log?.call('proxy: رد الريسيفر: ${lines.isEmpty ? '-' : lines.first} • type=${hv('content-type')} • len=${hv('content-length')} • te=${hv('transfer-encoding')}');
-      if (k < all.length) _body(Uint8List.sublistView(all, k));
+      if (fx != null) {
+        if (chunked) {
+          // chunked: مش هنعدّل جوه علامات الـ chunk — البث زي ما هو
+          log?.call('proxy: الريسيفر باعت chunked — تصليح الـ PMT مش هيشتغل هنا');
+          fx = null;
+          fixer = null;
+          ctl.add(all);
+          if (k < all.length) _body(Uint8List.sublistView(all, k));
+          return;
+        }
+        ctl.add(Uint8List.sublistView(all, 0, k));
+      }
+      if (k < all.length) outBody(Uint8List.sublistView(all, k));
     }, onError: (Object e) {
       if (!ctl.isClosed) ctl.close();
     }, onDone: () {
@@ -30759,7 +31112,10 @@ class MpvChEngine extends ChEngine {
   final _sw = Stopwatch();
   /// hd1: محاولة «فحص أعمق» — بنفرض mpegts ونزوّد حجم/مدة الفحص (لقنوات HD اللي mpv ملقاش صورتها في الفحص العادي)
   final bool deep;
-  MpvChEngine(this.url, {String? hwdec, this.deep = false}) {
+
+  /// hd2: PIDs القناة من القايمة — بتتستخدم في الفحص الأعمق بس (تصليح الـ PMT في البروكسي)
+  final TsFixSpec? fix;
+  MpvChEngine(this.url, {String? hwdec, this.deep = false, this.fix}) {
     final m = hwdec ?? stbHwdecMode();
     mode = (m == 'hw' && directBroken) ? 'auto' : m;
   }
@@ -30923,7 +31279,8 @@ class MpvChEngine extends ChEngine {
     var openUrl = url;
     if (url.startsWith('http://') && p.platform is mk.NativePlayer && stbRelayOn() && !StreamTeeProxy.sessionBroken) {
       try {
-        final px = StreamTeeProxy(url, headers: const {'User-Agent': kGmStreamUA}, log: (t) => AppLog.add('PLAYER', t));
+        final px = StreamTeeProxy(url, headers: const {'User-Agent': kGmStreamUA}, log: (t) => AppLog.add('PLAYER', t), fix: deep && isStbStream(url) ? (fix ?? const TsFixSpec()) : null);
+        if (deep && isStbStream(url)) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT جاهز لو الريسيفر باعته فاضي (من القايمة: ${fix ?? 'مفيش PIDs'})');
         await px.start();
         _px = px;
         openUrl = px.localUrl;
@@ -30938,6 +31295,7 @@ class MpvChEngine extends ChEngine {
       noRecWhy = 'التسجيل للبث اللي جاي من الريسيفر بس';
     } else if (!stbRelayOn()) {
       noRecWhy = 'التسجيل محتاج «تشغيل عن طريق التطبيق» مفتوح في إعدادات مشغّل القنوات';
+      if (deep) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT محتاج «تشغيل عن طريق التطبيق» مفتوح — مش هيتعمل المرة دي');
       AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر (الإعداد مقفول) — من غير تسجيل');
     } else if (StreamTeeProxy.sessionBroken) {
       noRecWhy = 'التسجيل مش متاح على القناة دي دلوقتي';
@@ -31491,7 +31849,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       final deep = _deepNext && engine == 'mpv';
       if (deep) _deepTried = true;
       _deepNext = false;
-      final nc = ChEngine.create(engine, u, deep: deep);
+      final nc = ChEngine.create(engine, u, deep: deep, fix: deep ? TsFixSpec.fromRaw(ch.raw) : null);
       c = nc;
       _pending = nc;
       // v7: مهلة 40 ثانية (القمر ممكن ياخد وقت يظبط القناة) + محاولة تانية أوتوماتيك لو خلصت
@@ -31656,7 +32014,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       }
       final data = got.takeBytes();
       final head = data.take(16).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
-      final r = tsAnalyze(data);
+      final r = tsAnalyze(data, videoHint: TsFixSpec.fromRaw(ch.raw).videoPid);
       AppLog.add('PLAYER', 'DIAG وصل $total بايت في ${sw.elapsedMilliseconds}ms (${(total * 8 / max(1, sw.elapsedMilliseconds) / 1000).toStringAsFixed(1)} Mbps) • أول بايتات: ${head.isEmpty ? '-' : head} • شكل MPEG-TS: ${r.synced ? 'أيوه (من بايت ${r.offset}، باكت ${r.pktSize})' : 'لأ'}');
       AppLog.add('PLAYER', 'DIAG ${tsSummary(r, data.length)}');
     } catch (e) {
