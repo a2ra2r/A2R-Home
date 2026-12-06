@@ -6339,6 +6339,17 @@ class ChScrollWatch {
 bool chLiveJumpOk({required bool dragging, required bool dirty, required bool selecting, required bool filtered, required bool userScrolled, bool busy = false}) =>
     !dragging && !dirty && !selecting && !filtered && !userScrolled && !busy;
 
+/// chsearch: مفتاح البحث في صفحة الترتيب — من غير مسافات ولا نقط ولا شرط، العربي متوحّد (أإآ←ا، ة←ه، ى←ي)، والأرقام العربي = الإنجليزي
+String chSearchKey(String s) => normAr(s).replaceAll(RegExp(r'[\s._\-]+'), '');
+
+/// chsearch: القناة تطلع في البحث؟ [pos] = رقمها الظاهر في القايمة (من 1)
+bool chSearchHit(String name, int pos, String q) {
+  final k = chSearchKey(q);
+  if (k.isEmpty) return true;
+  if (RegExp(r'^\d+$').hasMatch(k) && '$pos' == k) return true;
+  return chSearchKey(name).contains(k);
+}
+
 /// chedit9: القفزة اللي بتحصل لما القايمة تفتح (مرة واحدة لكل فتحة):
 /// 'go' = روح دلوقتي • 'wait' = القناة لسه متحمّلتش (نجرب تاني مع الصفحة الجاية) • 'cancel' = حرّكت القايمة بإيدك بعد ما فتحت • 'skip' = مش عايزين
 String chOpenJump({required bool want, required int wantAt, required int userAt, required bool searching, required int index}) {
@@ -6665,6 +6676,19 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   // v-ch: اختيار أكتر من قناة
   bool selMode = false;
   final Set<String> sel = {};
+  // chsearch: دوّر وحدد، ودوّر تاني وحدد (التحديد بيفضل بالقناة نفسها)
+  final TextEditingController _q = TextEditingController();
+  String _qs = '';
+  bool _onlySel = false;
+  final GlobalKey _rowFocus = GlobalKey();
+  String? _focusId;
+  bool get _filterOn => _qs.trim().isNotEmpty || _onlySel;
+  void _clearSearch() {
+    _q.clear();
+    _qs = '';
+    _onlySel = false;
+  }
+
   /// الريسيفر بيعرف ينزّل قناة لتحت بحركة واحدة؟ ('' = لسه متجربش، ok، bad)
   String get _downState => Store.p.getString('stb_move_down_${widget.gm.info?.serial ?? widget.gm.host}') ?? '';
   Future<void> _setDown(String v) => Store.p.setString('stb_move_down_${widget.gm.info?.serial ?? widget.gm.host}', v);
@@ -6718,6 +6742,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     kStbPlaying.removeListener(_onLivePlaying);
     _sc.dispose();
     _hubSc.dispose();
+    _q.dispose();
     super.dispose();
   }
 
@@ -6730,7 +6755,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (!mounted || v == null || v == _playing) return;
     setState(() => _playing = v);
     if (!orig.any((c) => c.id == v)) return; // راديو والصفحة تلفزيون (أو العكس)
-    final ok = chLiveJumpOk(dragging: _dragging, dirty: movesCount > 0, selecting: selMode, filtered: false, userScrolled: view == null ? _hubW.recent : _scW.recent, busy: busy);
+    final ok = chLiveJumpOk(dragging: _dragging, dirty: movesCount > 0, selecting: selMode, filtered: _filterOn, userScrolled: view == null ? _hubW.recent : _scW.recent, busy: busy);
     if (!ok) return;
     if (view == null) {
       _jumpHub();
@@ -6778,6 +6803,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       viewName = name;
       sel.clear();
       selMode = false;
+      _clearSearch();
     });
     if (_sc.hasClients) _sc.jumpTo(0);
     _jumpPlaying();
@@ -6788,6 +6814,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       view = null;
       sel.clear();
       selMode = false;
+      _clearSearch();
     });
     _jumpHub();
   }
@@ -6805,7 +6832,11 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   }
 
   // ---------- v-ch: الاختيار + نقل/مسح المتحدد ----------
-  void _toggle(StbChannel c) => setState(() => sel.contains(c.id) ? sel.remove(c.id) : sel.add(c.id));
+  void _toggle(StbChannel c) => setState(() {
+        selMode = true; // chsearch: الضغط على نتيجة بحث بيفتح الاختيار لوحده
+        sel.contains(c.id) ? sel.remove(c.id) : sel.add(c.id);
+        if (sel.isEmpty && _onlySel) _onlySel = false;
+      });
 
   Future<void> _moveSelected() async {
     if (sel.isEmpty) return;
@@ -6836,8 +6867,23 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       toast(context, 'اكتب رقم من 1 لـ $maxN');
       return;
     }
-    setState(() => plan = _within((l) => chBlockMove(l, sel, v)));
+    setState(() {
+      plan = _within((l) => chBlockMove(l, sel, v));
+      _clearSearch(); // chsearch: يشوف النتيجة في مكانها
+    });
+    _jumpToFirstSel();
     await _apply();
+  }
+
+  /// chsearch: روح لأول قناة متحددة في القايمة الظاهرة
+  void _jumpToFirstSel() {
+    final vw = _view;
+    final i = vw.indexWhere((c) => sel.contains(c.id));
+    if (i < 0) return;
+    _focusId = vw[i].id;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) chJumpToRow(_sc, i == 0 ? _rowFocus : _row0, _rowFocus, i, guess: 58, count: vw.length);
+    });
   }
 
   Future<void> _deleteSelected() async {
@@ -7823,8 +7869,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
         child: Column(children: [
           Row(children: [
             Expanded(child: Text('متحدد: ${sel.length} من ${_view.length}', style: const TextStyle(fontWeight: FontWeight.w800, color: kGold))),
-            TextButton(onPressed: busy ? null : () => setState(() => sel.addAll(_view.map((c) => c.id))), child: const Text('الكل')),
-            TextButton(onPressed: busy || sel.isEmpty ? null : () => setState(sel.clear), child: const Text('ولا حاجة')),
+            TextButton(onPressed: busy ? null : () => setState(() => sel.addAll((_filterOn ? _shownRows().map((r) => r.$2) : _view).map((c) => c.id))), child: const Text('الكل')),
+            TextButton(onPressed: busy || sel.isEmpty ? null : () => setState(() { sel.clear(); _onlySel = false; }), child: const Text('ولا حاجة')),
             IconButton(tooltip: 'اختيار سريع', onPressed: busy ? null : _quickSelect, icon: const Icon(Icons.checklist_rounded, color: kGold)),
           ]),
           Row(children: [
@@ -8609,7 +8655,53 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     }
     final pid = _playing;
     final playAt = pid == null ? -1 : vw.indexWhere((c) => c.id == pid);
+    // chsearch: نفس الصف للقايمة العادية ولنتايج البحث (في البحث: مفيش سحب ولا ↑↓، والضغط = تحديد)
+    Widget row(int i, bool filtered) {
+      final ch = vw[i];
+      final g = _sub ? (glob[ch] ?? i) : i;
+      final was = origPos[ch] ?? g;
+      final on = i == playAt;
+  return Padding(
+                    key: ObjectKey(ch), // v-ch6: مش بالرقم — في قنوات بنفس الرقم
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    child: Material(
+                      key: on ? _rowPlay : (ch.id == _focusId ? _rowFocus : (i == 0 ? _row0 : null)),
+                      color: on ? kGold.withValues(alpha: 0.12) : kSurface,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: on ? kGold : was != g ? kGold.withValues(alpha: 0.6) : kLine, width: on ? 1.5 : 1)),
+                      clipBehavior: Clip.antiAlias,
+                      child: ListTile(
+                        dense: true,
+                        onTap: busy ? null : () => selMode || filtered ? _toggle(ch) : _askNumber(i),
+                        leading: Row(mainAxisSize: MainAxisSize.min, children: [
+                          if (selMode || filtered) Checkbox(value: sel.contains(ch.id), onChanged: busy ? null : (_) => _toggle(ch), visualDensity: VisualDensity.compact),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: SizedBox(
+                              width: 40,
+                              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Text('${i + 1}', style: const TextStyle(color: kGold, fontWeight: FontWeight.w800)),
+                                if (_sub) Text('${g + 1}', style: const TextStyle(color: kMuted, fontSize: 9)),
+                              ]),
+                            ),
+                          ),
+                        ]),
+                        title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text(ch.name, overflow: TextOverflow.ellipsis, style: TextStyle(color: on ? kGold : null, fontWeight: on ? FontWeight.w700 : null)))),
+                        subtitle: on ? const Text('شغالة دلوقتي', style: TextStyle(fontSize: 10.5, color: kGold)) : null,
+                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          if (was != g) Text('كان ${was + 1}', style: const TextStyle(color: kMuted, fontSize: 11)),
+                          if (!selMode && !filtered) ...[
+                            IconButton(tooltip: 'لفوق', visualDensity: VisualDensity.compact, padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 30, minHeight: 30), icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 20), onPressed: busy || i == 0 ? null : () => _moveTo(i, i - 1)),
+                            IconButton(tooltip: 'لتحت', visualDensity: VisualDensity.compact, padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 30, minHeight: 30), icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 20), onPressed: busy || i == vw.length - 1 ? null : () => _moveTo(i, i + 1)),
+                          ],
+                          if (!filtered) const Icon(Icons.drag_handle_rounded, color: kMuted),
+                        ]),
+                      ),
+                    ),
+                  );
+    }
+
     return Column(children: [
+      if (!_filterOn && !selMode) // chsearch: وقت البحث/الاختيار المساحة للقنوات (شريط الاختيار فيه الشرح)
       Container(
         margin: const EdgeInsets.all(10),
         padding: const EdgeInsets.all(10),
@@ -8627,9 +8719,9 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                   style: const TextStyle(fontSize: 12))),
         ]),
       ),
+      _searchBar(),
       if (selMode) _selBar(),
-      Expanded(
-        child: vw.isEmpty
+      Expanded(child: _filterOn ? _filteredList(row) : vw.isEmpty
             ? const Center(child: Text('مفيش قنوات هنا', style: TextStyle(color: kMuted)))
             : ReorderableListView.builder(
                 scrollController: _sc,
@@ -8641,52 +8733,89 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                   if (busy) return;
                   _moveTo(a, b > a ? b - 1 : b);
                 },
-                itemBuilder: (c, i) {
-                  final ch = vw[i];
-                  final g = _sub ? (glob[ch] ?? i) : i;
-                  final was = origPos[ch] ?? g;
-                  final on = i == playAt;
-                  return Padding(
-                    key: ObjectKey(ch), // v-ch6: مش بالرقم — في قنوات بنفس الرقم
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                    child: Material(
-                      key: on ? _rowPlay : (i == 0 ? _row0 : null),
-                      color: on ? kGold.withValues(alpha: 0.12) : kSurface,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: on ? kGold : was != g ? kGold.withValues(alpha: 0.6) : kLine, width: on ? 1.5 : 1)),
-                      clipBehavior: Clip.antiAlias,
-                      child: ListTile(
-                        dense: true,
-                        onTap: busy ? null : () => selMode ? _toggle(ch) : _askNumber(i),
-                        leading: Row(mainAxisSize: MainAxisSize.min, children: [
-                          if (selMode) Checkbox(value: sel.contains(ch.id), onChanged: busy ? null : (_) => _toggle(ch), visualDensity: VisualDensity.compact),
-                          Directionality(
-                            textDirection: TextDirection.ltr,
-                            child: SizedBox(
-                              width: 40,
-                              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                Text('${i + 1}', style: const TextStyle(color: kGold, fontWeight: FontWeight.w800)),
-                                if (_sub) Text('${g + 1}', style: const TextStyle(color: kMuted, fontSize: 9)),
-                              ]),
-                            ),
-                          ),
-                        ]),
-                        title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text(ch.name, overflow: TextOverflow.ellipsis, style: TextStyle(color: on ? kGold : null, fontWeight: on ? FontWeight.w700 : null)))),
-                        subtitle: on ? const Text('شغالة دلوقتي', style: TextStyle(fontSize: 10.5, color: kGold)) : null,
-                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                          if (was != g) Text('كان ${was + 1}', style: const TextStyle(color: kMuted, fontSize: 11)),
-                          if (!selMode) ...[
-                            IconButton(tooltip: 'لفوق', visualDensity: VisualDensity.compact, padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 30, minHeight: 30), icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 20), onPressed: busy || i == 0 ? null : () => _moveTo(i, i - 1)),
-                            IconButton(tooltip: 'لتحت', visualDensity: VisualDensity.compact, padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 30, minHeight: 30), icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 20), onPressed: busy || i == vw.length - 1 ? null : () => _moveTo(i, i + 1)),
-                          ],
-                          const Icon(Icons.drag_handle_rounded, color: kMuted),
-                        ]),
-                      ),
-                    ),
-                  );
-                },
+                itemBuilder: (c, i) => row(i, false),
               ),
       ),
     ]);
+  }
+
+  /// chsearch: الصفوف اللي طالعة في البحث / «المتحدد بس» — (مكانها في القايمة الظاهرة، القناة)
+  List<(int, StbChannel)> _shownRows() {
+    final vw = _view;
+    return [
+      for (var i = 0; i < vw.length; i++)
+        if ((!_onlySel || sel.contains(vw[i].id)) && chSearchHit(vw[i].name, i + 1, _qs)) (i, vw[i])
+    ];
+  }
+
+  Widget _filteredList(Widget Function(int, bool) row) {
+    final rows = _shownRows();
+    return Column(children: [
+      const Padding(
+        padding: EdgeInsets.fromLTRB(14, 0, 14, 4),
+        child: Row(children: [
+          Icon(Icons.info_outline_rounded, size: 14, color: kMuted),
+          SizedBox(width: 6),
+          Expanded(child: Text('دوس على القناة تحددها • امسح البحث علشان تسحب أو ↑↓', style: TextStyle(fontSize: 11, color: kMuted))),
+        ]),
+      ),
+      Expanded(
+        child: rows.isEmpty
+            ? Center(child: Text(_onlySel && _qs.trim().isEmpty ? 'مفيش قنوات متحددة' : 'مفيش قناة بالاسم ده', style: const TextStyle(color: kMuted)))
+            : ListView.builder(itemCount: rows.length, itemBuilder: (c, k) => row(rows[k].$1, true)),
+      ),
+    ]);
+  }
+
+  /// chsearch: خانة البحث + «متحدد N» (يعرض المتحدد بس) + «شيل التحديد»
+  Widget _searchBar() {
+    final n = sel.length;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(10, _filterOn || selMode ? 10 : 0, 10, 6),
+      child: Row(children: [
+        Expanded(
+          child: TextField(
+            controller: _q,
+            enabled: !busy,
+            textInputAction: TextInputAction.search,
+            onChanged: (v) => setState(() => _qs = v),
+            decoration: InputDecoration(
+              hintText: 'دوّر على قناة…',
+              isDense: true,
+              prefixIcon: const Icon(Icons.search_rounded, size: 20),
+              suffixIcon: _qs.isEmpty
+                  ? null
+                  : IconButton(tooltip: 'امسح البحث', icon: const Icon(Icons.close_rounded, size: 18), onPressed: () => setState(() {
+                        _q.clear();
+                        _qs = '';
+                      })),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          ),
+        ),
+        if (n > 0) ...[
+          const SizedBox(width: 6),
+          FilterChip(
+            selected: _onlySel,
+            showCheckmark: false,
+            selectedColor: kGold.withValues(alpha: 0.25),
+            side: BorderSide(color: kGold.withValues(alpha: 0.7)),
+            label: Text('متحدد $n', style: const TextStyle(color: kGold, fontWeight: FontWeight.w800)),
+            tooltip: _onlySel ? 'اعرض الكل' : 'اعرض المتحدد بس',
+            onSelected: busy ? null : (v) => setState(() => _onlySel = v),
+          ),
+          IconButton(
+            tooltip: 'شيل التحديد',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.deselect_rounded, color: kMuted),
+            onPressed: busy ? null : () => setState(() {
+                  sel.clear();
+                  _onlySel = false;
+                }),
+          ),
+        ],
+      ]),
+    );
   }
 
   @override
@@ -8728,7 +8857,10 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
                         ? null
                         : () => setState(() {
                               selMode = !selMode;
-                              if (!selMode) sel.clear();
+                              if (!selMode) {
+                                sel.clear();
+                                _onlySel = false;
+                              }
                             }),
                   ),
                   IconButton(tooltip: 'أدوات التحرير', icon: const Icon(Icons.auto_fix_high_rounded, color: kGold), onPressed: busy || plan.isEmpty ? null : _toolsSheet),
