@@ -30043,7 +30043,7 @@ abstract class ChEngine extends ChangeNotifier {
   /// [path] فاضي = وقّف التسجيل
   Future<void> recSet(String path) async => throw UnsupportedError('التسجيل بالمشغّل الجديد بس');
 
-  static ChEngine create(String kind, String url, {bool deep = false, TsFixSpec? fix}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep, fix: fix);
+  static ChEngine create(String kind, String url, {bool deep = false, TsFixSpec? fix, TsFixSpec? watch}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep, fix: fix, watch: watch);
 }
 
 /// القديم: video_player (ExoPlayer) — بيعتمد على decoder الموبايل
@@ -30665,6 +30665,99 @@ class TsPmtFixer {
   }
 }
 
+/// hd3: 'add' = التصليح اشتغل وجاب صورة → نسجّل القناة • 'remove' = الـ PMT بتاع الريسيفر بقى فيه صورة → نشيلها • '' = سيبها
+String pmtMemoAction({required String state, required String reason, required bool picture, required bool remembered}) {
+  if (state == 'inject' && picture && !remembered) return 'add';
+  if (state == 'pass' && reason.contains('فيه صورة') && remembered) return 'remove';
+  return '';
+}
+
+/// hd3: رسالة mpv مش عطل في بث مباشر (الريسيفر مش بيترجّع لورا)
+bool mpvNonFatal(String e) => e.contains('Cannot seek') || e.contains('force-seekable') || e.contains('force it with');
+
+/// hd3: المحاولة العادية اكتشفت إن الـ PMT مش موجود → نفتح تاني بالتصليح على طول
+class TsNeedFix implements Exception {
+  final String why;
+  const TsNeedFix(this.why);
+  @override
+  String toString() => 'الريسيفر مش باعت جدول القناة (PMT)';
+}
+
+/// hd3: 'need' = مفيش PMT خالص (ولا PAT بيشاور على PID ليه باكتات) والصورة موجودة • 'ok' = سيبه • 'wait' = لسه
+String tsNeedsPmtFix(TsInfo r, TsFixSpec spec) {
+  if (!r.synced || r.pktSize != 188) return 'ok';
+  if (r.isScrambled) return 'ok';
+  if (r.pmtSeen || r.streams.isNotEmpty) return 'ok'; // الريسيفر باعت PMT (حتى لو فاضي) → الفحص الأعمق بيتعامل معاه
+  if (r.pmtPid > 0 && (r.pidCount[r.pmtPid] ?? 0) > 0) return 'ok';
+  var vp = spec.videoPid > 0 && (r.pidCount[spec.videoPid] ?? 0) > 0 ? spec.videoPid : -1;
+  if (vp < 0) vp = r.pidType.entries.where((e) => tsStreamKind(e.value) == 'video').map((e) => e.key).firstOrNull ?? -1;
+  return vp < 0 ? 'wait' : 'need';
+}
+
+/// hd3: مراقبة أول البث في المحاولة العادية (من غير ما نمسك ولا نغيّر بايت) — من 512 KB لحد 1 MB
+class TsPmtWatch {
+  final TsFixSpec spec;
+  static const int kMin = 512 * 1024, kStep = 256 * 1024, kMax = 1024 * 1024;
+  final BytesBuilder _b = BytesBuilder(copy: true);
+  int _next = kMin;
+  String state = 'watch'; // watch • ok • need
+  String why = '';
+  TsPmtWatch(this.spec);
+
+  /// true أول مرة يقرر إن القناة محتاجة تصليح
+  bool feed(List<int> b) {
+    if (state != 'watch') return false;
+    _b.add(b);
+    if (_b.length < _next) return false;
+    _next = _b.length + kStep;
+    final data = _b.toBytes();
+    final r = tsAnalyze(data, videoHint: spec.videoPid);
+    final d = tsNeedsPmtFix(r, spec);
+    if (d == 'need') {
+      state = 'need';
+      why = tsSummary(r, data.length);
+      _b.clear();
+      return true;
+    }
+    if (d == 'ok' || data.length >= kMax) {
+      state = 'ok';
+      _b.clear();
+    }
+    return false;
+  }
+}
+
+/// hd3: القنوات اللي اشتغلت بتصليح الـ PMT (بالـ ServiceID) → بتتفتح بيه من أول محاولة
+class StbPmtFixMemo {
+  static const _k = 'stb_pmtfix_ids';
+  static Set<String>? _ids;
+  static Set<String> get _s {
+    final c = _ids;
+    if (c != null) return c;
+    Set<String> v;
+    try {
+      v = (Store.p.getStringList(_k) ?? const <String>[]).toSet();
+    } catch (_) {
+      v = <String>{};
+    }
+    return _ids = v;
+  }
+
+  static bool has(String id) => id.isNotEmpty && _s.contains(id);
+  static void set(String id, bool on) {
+    if (id.isEmpty) return;
+    final s = _s;
+    if (on ? s.add(id) : s.remove(id)) {
+      try {
+        Store.p.setStringList(_k, s.toList());
+      } catch (_) {}
+    }
+  }
+
+  /// للتجارب
+  static void resetForTest() => _ids = <String>{};
+}
+
 /// hd1: قرار الاتصال بالريسيفر — الريسيفر بيقبل اتصال واحد بس من الموبايل
 /// 'self' = الاتصال ده مفتوح • 'peer' = استخدم الاتصال المفتوح التاني (نفس الريسيفر) • 'connect' = افتح اتصال جديد
 String gmPickSession({required bool selfConnected, required bool activeIsOther, required bool activeConnected, required bool sameHost}) {
@@ -30723,7 +30816,14 @@ class StreamTeeProxy {
   /// hd2: في الفحص الأعمق بس — لو الـ PMT بتاع الريسيفر فاضي بنحط PMT صح (null = البث زي ما هو بالظبط)
   final TsFixSpec? fix;
   TsPmtFixer? fixer; // بتاع آخر اتصال
-  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log, this.firstByteTimeout = const Duration(seconds: 6), this.fix});
+
+  /// hd3: مراقبة بس (البث بيعدّي زي ما هو بالظبط) — بتنادي onNeedFix مرة لو الـ PMT مش موجود
+  final TsFixSpec? watch;
+  final void Function(String why)? onNeedFix;
+  TsPmtWatch? _watch;
+  StreamTeeProxy(this.upstream, {this.headers = const {}, this.log, this.firstByteTimeout = const Duration(seconds: 6), this.fix, this.watch, this.onNeedFix}) {
+    if (fix == null && watch != null) _watch = TsPmtWatch(watch!);
+  }
 
   String get _path {
     final p = _up.path.isEmpty ? '/' : _up.path;
@@ -31013,6 +31113,13 @@ class StreamTeeProxy {
 
   void _tee(List<int> b) {
     _probeAdd(b); // hd1: بعد شيل علامات الـ chunk
+    final w = _watch;
+    if (w != null && w.feed(b)) {
+      _watch = null;
+      onNeedFix?.call(w.why);
+    } else if (w != null && w.state != 'watch') {
+      _watch = null;
+    }
     final s = _rec;
     if (s == null) return;
     if (_recSynced) {
@@ -31115,7 +31222,14 @@ class MpvChEngine extends ChEngine {
 
   /// hd2: PIDs القناة من القايمة — بتتستخدم في الفحص الأعمق بس (تصليح الـ PMT في البروكسي)
   final TsFixSpec? fix;
-  MpvChEngine(this.url, {String? hwdec, this.deep = false, this.fix}) {
+
+  /// hd3: في المحاولة العادية: البروكسي بيتفرج على أول البث (من غير ما يمسكه) — لو الـ PMT مش موجود → نفتح تاني بالتصليح
+  final TsFixSpec? watch;
+
+  /// hd3: حالة تصليح الـ PMT في آخر اتصال: '-' • 'hold' • 'pass' • 'inject'
+  String get fixState => _px?.fixer?.state ?? '-';
+  String get fixReason => _px?.fixer?.reason ?? '';
+  MpvChEngine(this.url, {String? hwdec, this.deep = false, this.fix, this.watch}) {
     final m = hwdec ?? stbHwdecMode();
     mode = (m == 'hw' && directBroken) ? 'auto' : m;
   }
@@ -31247,6 +31361,11 @@ class MpvChEngine extends ChEngine {
     }));
     // أخطاء mpv: أخطاء الشبكة/الفتح بتوقف (ونعيد زي القديم) • أخطاء فك فريم (vd/ad) بتتسجل بس — عادي تحصل في بث الريسيفر
     void fatal(String e) {
+      // hd3: بث الريسيفر مباشر مش بيترجّع لورا — mpv بيقول «Cannot seek» وبيكمّل عادي → مش وقفة
+      if (mpvNonFatal(e)) {
+        AppLog.add('PLAYER', 'mpv (بث مباشر مش بيترجّع لورا — مش مشكلة، مكمّل): $e');
+        return;
+      }
       final ig = _ignoreErrUntil;
       if (e.contains('127.0.0.1') && _directUsed || (ig != null && DateTime.now().isBefore(ig))) {
         AppLog.add('PLAYER', 'mpv (من البروكسي اللي اتقفل — مش مهم): $e');
@@ -31279,7 +31398,16 @@ class MpvChEngine extends ChEngine {
     var openUrl = url;
     if (url.startsWith('http://') && p.platform is mk.NativePlayer && stbRelayOn() && !StreamTeeProxy.sessionBroken) {
       try {
-        final px = StreamTeeProxy(url, headers: const {'User-Agent': kGmStreamUA}, log: (t) => AppLog.add('PLAYER', t), fix: deep && isStbStream(url) ? (fix ?? const TsFixSpec()) : null);
+        final px = StreamTeeProxy(url,
+            headers: const {'User-Agent': kGmStreamUA},
+            log: (t) => AppLog.add('PLAYER', t),
+            fix: deep && isStbStream(url) ? (fix ?? const TsFixSpec()) : null,
+            watch: !deep && isStbStream(url) ? watch : null,
+            onNeedFix: (why) {
+              if (_closed || _w > 0 || ready.isCompleted) return;
+              AppLog.add('PLAYER', 'proxy: الريسيفر مش باعت جدول القناة (PMT) والصورة موجودة — ${why}');
+              ready.completeError(TsNeedFix(why));
+            });
         if (deep && isStbStream(url)) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT جاهز لو الريسيفر باعته فاضي (من القايمة: ${fix ?? 'مفيش PIDs'})');
         await px.start();
         _px = px;
@@ -31806,6 +31934,9 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   /// hd1: المحاولة الجاية بفحص أعمق (mpegts + فحص أكبر) — مرة واحدة لكل قناة
   bool _deepNext = false, _deepTried = false;
 
+  /// hd3: الافتح الجاي بتصليح الـ PMT على طول (المحاولة العادية اكتشفت إن الـ PMT مش موجود)
+  bool _fixNext = false;
+
   Future<void> _open({bool retry = false, int attempt = 0}) async {
     final gen = ++_gen;
     _audN = 0;
@@ -31813,6 +31944,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       retries = 0;
       _deepNext = false;
       _deepTried = false;
+      _fixNext = false;
     }
     _sameMs = 0;
     _goodMs = 0;
@@ -31846,10 +31978,16 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       if (u == null) throw StateError('الريسيفر مرجّعش رابط بث للقناة دي');
       url = u;
       AppLog.add('PLAYER', 'فتح ${ch.name} → ${u.split('?').first} • المشغّل: ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
-      final deep = _deepNext && engine == 'mpv';
+      // hd3: قناة اتسجّل إنها محتاجة تصليح الـ PMT (أو المحاولة العادية لسه مكتشفة ده) → بالتصليح من أول مرة،
+      // وأي فتح تاني بعد وقفة بيفضل بالتصليح
+      final memo = StbPmtFixMemo.has(ch.id);
+      final fixOn = engine == 'mpv' && !ch.radio && (_fixNext || memo);
+      if (fixOn && memo && !_fixNext && !retry) AppLog.add('PLAYER', '${ch.name}: محتاجة تصليح الـ PMT (اتسجّل قبل كده) — بفتحها بالتصليح على طول');
+      final deep = (_deepNext || fixOn) && engine == 'mpv';
       if (deep) _deepTried = true;
       _deepNext = false;
-      final nc = ChEngine.create(engine, u, deep: deep, fix: deep ? TsFixSpec.fromRaw(ch.raw) : null);
+      final spec = TsFixSpec.fromRaw(ch.raw);
+      final nc = ChEngine.create(engine, u, deep: deep, fix: deep ? spec : null, watch: !deep && !ch.radio ? spec : null);
       c = nc;
       _pending = nc;
       // v7: مهلة 40 ثانية (القمر ممكن ياخد وقت يظبط القناة) + محاولة تانية أوتوماتيك لو خلصت
@@ -31868,6 +32006,16 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         noPicture = nc.size.width == 0;
       });
       if (noPicture) AppLog.add('PLAYER', 'صوت من غير صورة (size=0) — المشغّل ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
+      if (nc is MpvChEngine && nc.deep) {
+        final m = pmtMemoAction(state: nc.fixState, reason: nc.fixReason, picture: !noPicture, remembered: StbPmtFixMemo.has(ch.id));
+        if (m == 'add') {
+          StbPmtFixMemo.set(ch.id, true);
+          AppLog.add('PLAYER', 'اتسجّل: ${ch.name} محتاجة تصليح الـ PMT — هتتفتح بيه من أول مرة بعد كده');
+        } else if (m == 'remove') {
+          StbPmtFixMemo.set(ch.id, false);
+          AppLog.add('PLAYER', 'الريسيفر بقى باعت PMT سليم لـ ${ch.name} — هترجع تتفتح عادي');
+        }
+      }
       if (noPicture && nc is MpvChEngine && !nc.deep && !_deepTried && !ch.radio && !(nc.mode == 'hw' && !MpvChEngine.directBroken)) {
         AppLog.add('PLAYER', 'صوت من غير صورة — هجرب تاني بفحص أعمق للبث');
         _deepNext = true;
@@ -31893,6 +32041,11 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       } catch (_) {}
       if (gen != _gen || !mounted) return;
       AppLog.add('PLAYER', 'خطأ ${ch.name} (محاولة ${attempt + 1}): $e');
+      if (e is TsNeedFix && !_fixNext) {
+        AppLog.add('PLAYER', '${ch.name}: هفتحها تاني بتصليح الـ PMT على طول (من غير ما أستنى المهلة)');
+        _fixNext = true;
+        return _open(retry: true, attempt: attempt);
+      }
       if (c is MpvChEngine && c.mode == 'hw' && !MpvChEngine.directBroken) {
         // chedit7: «كارت الشاشة مباشر» منفعش → تلقائي لحد ما التطبيق يتقفل (من غير ما نغيّر الإعداد)
         MpvChEngine.directBroken = true;
