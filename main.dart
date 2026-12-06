@@ -26878,6 +26878,15 @@ class _StbGroupsPageState extends State<StbGroupsPage> {
               setState(() {});
             },
           ),
+        ListTile(
+          leading: const Icon(Icons.library_music_outlined),
+          title: const Text('أصوات خارجية (من النت)'),
+          subtitle: Text('${ExtAudioStore.load().length} صوت — زي تعليق Anis: بتشتغل على الموبايل فوق صورة الريسيفر', style: const TextStyle(fontSize: 12, color: kMuted)),
+          onTap: () async {
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => const ExtAudioPage()));
+            if (mounted) setState(() {});
+          },
+        ),
         if (stbEngineKind() == 'mpv')
           ListTile(
             leading: const Icon(Icons.memory_rounded),
@@ -30042,6 +30051,9 @@ abstract class ChEngine extends ChangeNotifier {
   bool get canRecord => false;
   /// [path] فاضي = وقّف التسجيل
   Future<void> recSet(String path) async => throw UnsupportedError('التسجيل بالمشغّل الجديد بس');
+  /// extaudio: سرعة التشغيل (علشان الصورة تلحق لما التأخير يقل) — القديم مبيعرفش
+  bool get canSpeed => false;
+  Future<void> setSpeed(double s) async {}
 
   static ChEngine create(String kind, String url, {bool deep = false, TsFixSpec? fix, TsFixSpec? watch}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep, fix: fix, watch: watch);
 }
@@ -31547,6 +31559,10 @@ class MpvChEngine extends ChEngine {
   @override
   Future<void> setVolume(double v) async => _p?.setVolume((v * 100).clamp(0, 100).toDouble());
   @override
+  bool get canSpeed => true;
+  @override
+  Future<void> setSpeed(double s) async => _p?.setRate(s);
+  @override
   Future<void> play() async => _p?.play();
   @override
   Future<void> pause() async => _p?.pause();
@@ -31836,6 +31852,14 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   @override
   void dispose() {
     if (!widget.demo) GmClient.playerOpen--;
+    _gone = true;
+    final ex = _ext;
+    _ext = null;
+    _extOp++;
+    if (ex != null) {
+      AppLog.add('PLAYER', 'صوت خارجي: ${ex.a.name} وقف (المشغّل اتقفل)');
+      unawaited(ex.close());
+    }
     kPip.removeListener(_onPip);
     _hide?.cancel();
     _watch?.cancel();
@@ -31894,6 +31918,175 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
 
   int _audN = 0; // chedit9: عدد تراكات الصوت في القناة اللي شغالة (زرار الصوت بيظهر لو 2 أو أكتر)
 
+  // ---------- extaudio: صوت خارجي من النت فوق صورة الريسيفر ----------
+  ExtAudioPlayer? _ext;
+  int _extCount = ExtAudioStore.load().length;
+  double _extDelay = 0, _extBehind = 0, _vidBehind = 0; // التأخير المطلوب + قد إيه كل واحد متأخر فعلاً
+  int _extOp = 0;
+  bool _extRunning = false, _gone = false;
+
+  /// الصوت: لو في صوت خارجي → صوت القناة مكتوم والسلايدر بيتحكم في الخارجي
+  void _setVol(double v) {
+    final e = _ext;
+    if (e != null) {
+      e.setVolume(v);
+      vc?.setVolume(0);
+    } else {
+      vc?.setVolume(v);
+    }
+  }
+
+  Future<void> _extStart(ExtAudio a, {required double delay}) async {
+    await _extStop(log: false);
+    if (!mounted) return;
+    final p = ExtAudioPlayer(a);
+    p.onError = (m) {
+      if (mounted && identical(_ext, p)) _showHud('الصوت الخارجي وقف — شوف الرابط');
+    };
+    _ext = p;
+    _extBehind = 0;
+    _extDelay = extDelayClamp(delay);
+    await vc?.setVolume(0);
+    try {
+      await p.start(vol);
+    } catch (e) {
+      AppLog.add('PLAYER', 'صوت خارجي: ${a.name} ✗ مقدرش يبدأ: ${'$e'.replaceAll(a.url, extAudioSafe(a.url))}');
+      if (identical(_ext, p)) await _extStop(log: false);
+      if (mounted) toast(context, 'الصوت الخارجي مااشتغلش — صوت القناة رجع');
+      return;
+    }
+    if (!identical(_ext, p) || !mounted) return;
+    AppLog.add('PLAYER', 'صوت خارجي: ${a.name} شغال (${extAudioSafe(a.url)}) على ${ch.name} • ${extDelayLabel(_extDelay)}');
+    _showHud('صوت خارجي: ${a.name}');
+    setState(() {});
+    unawaited(_extApplyDelay(_extDelay));
+  }
+
+  Future<void> _extStop({bool log = true, String why = ''}) async {
+    final e = _ext;
+    if (e == null) return;
+    _ext = null;
+    _extOp++;
+    _extBehind = 0;
+    if (log) AppLog.add('PLAYER', 'صوت خارجي: ${e.a.name} وقف${why.isEmpty ? '' : ' ($why)'}');
+    await e.close();
+    if (!_gone) await vc?.setVolume(vol);
+    if (mounted) setState(() {});
+  }
+
+  /// التأخير: وقفة قصيرة للي لازم يتأخر (البث بيتخزن وهو واقف) أو تشغيل أسرع ×2 للي لازم يلحق — خطوة خطوة،
+  /// ولو غيّرت التأخير وسط خطوة: الخطوة بتقف وبنحسب من جديد من اللي اتعمل فعلاً
+  Future<void> _extApplyDelay(double target) async {
+    _extDelay = extDelayClamp(target);
+    if (_extRunning) {
+      _extOp++;
+      return;
+    }
+    _extRunning = true;
+    try {
+      for (var guard = 0; guard < 30; guard++) {
+        if (_ext == null || _gone) break;
+        final op = _extOp;
+        final steps = extDelayPlan(extBehind: _extBehind, vidBehind: _vidBehind, target: _extDelay);
+        if (steps.isEmpty) break;
+        final st = steps.first;
+        final got = await _extDoStep(st, () => op != _extOp || _gone || _ext == null);
+        final sign = st.kind == 'pause' ? 1 : -1;
+        if (st.who == 'ext') {
+          _extBehind = max(0, _extBehind + sign * got);
+        } else {
+          _vidBehind = max(0, _vidBehind + sign * got);
+        }
+        if (got <= 0 && op == _extOp) break; // مقدرش يعمل الخطوة دي
+      }
+      if (_ext != null && !_gone) AppLog.add('PLAYER', 'صوت خارجي: التأخير ${extDelayLabel(_extDelay)} (الصوت متأخر ${_extBehind.toStringAsFixed(1)} ث • الصورة ${_vidBehind.toStringAsFixed(1)} ث)');
+    } finally {
+      _extRunning = false;
+    }
+  }
+
+  /// بترجع قد إيه اتعمل فعلاً (ثواني)
+  Future<double> _extDoStep(ExtDelayStep st, bool Function() cancelled) async {
+    final ext = _ext, v = vc;
+    if (st.who == 'ext') {
+      if (ext == null) return 0;
+      if (!await ext.waitStarted()) return 0;
+      if (cancelled() || !identical(_ext, ext)) return 0;
+    } else {
+      if (v == null) return 0;
+      if (st.kind == 'fast' && !v.canSpeed) return 0;
+    }
+    final sw = Stopwatch()..start();
+    try {
+      if (st.who == 'ext') {
+        st.kind == 'pause' ? await ext!.pause() : await ext!.setSpeed(2);
+      } else {
+        st.kind == 'pause' ? await v!.pause() : await v!.setSpeed(2);
+      }
+      while (sw.elapsedMilliseconds < st.sec * 1000 && !cancelled()) {
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+    } finally {
+      try {
+        if (st.who == 'ext') {
+          st.kind == 'pause' ? await ext!.play() : await ext!.setSpeed(1);
+        } else if (identical(vc, v)) {
+          st.kind == 'pause' ? await v!.play() : await v!.setSpeed(1);
+        }
+      } catch (_) {}
+    }
+    return min(st.sec, sw.elapsedMilliseconds / 1000.0);
+  }
+
+  Future<void> _extNudge(double d) async {
+    final t = extDelayClamp(_extDelay + d);
+    if (t == _extDelay) {
+      toast(context, d > 0 ? 'ده أقصى تأخير للصوت (${kExtDelayMax.toStringAsFixed(0)} ث)' : 'ده أقصى تأخير للصورة (${(-kExtDelayMin).toStringAsFixed(0)} ث)');
+      return;
+    }
+    if (t < 0 && vc?.canSpeed != true) {
+      toast(context, 'تأخير الصورة محتاج المشغّل الجديد');
+      return;
+    }
+    await ExtAudioStore.chSet(ch.id, _ext?.a.url ?? '', t);
+    _showHud(extDelayLabel(t));
+    unawaited(_extApplyDelay(t));
+  }
+
+  /// بعد ما القناة تفتح: الصوت الخارجي شغال (نفس القناة اتفتحت تاني) → التأخير من جديد للصورة الجديدة؛
+  /// غير كده: الصوت المحفوظ للقناة دي لو لسه في القايمة
+  Future<void> _extAfterOpen() async {
+    if (_ext != null) {
+      unawaited(_extApplyDelay(_extDelay));
+      return;
+    }
+    final m = ExtAudioStore.chOf(ch.id);
+    _extDelay = m?.delay ?? 0;
+    if (m == null || m.url.isEmpty) return;
+    final l = ExtAudioStore.load();
+    final i = l.indexWhere((x) => x.url == m.url);
+    if (i < 0) return;
+    AppLog.add('PLAYER', 'صوت خارجي: ${l[i].name} محفوظ للقناة ${ch.name} — بشغّله');
+    await _extStart(l[i], delay: m.delay);
+  }
+
+  Future<void> _extManage() async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => const ExtAudioPage()));
+    if (!mounted) return;
+    final l = ExtAudioStore.load();
+    _extCount = l.length;
+    final e = _ext;
+    if (e != null) {
+      final i = l.indexWhere((x) => x.url == e.a.url);
+      if (i < 0) {
+        await _extStop(why: 'اتمسح من القايمة');
+      } else if (l[i].name != e.a.name) {
+        await _extStart(l[i], delay: _extDelay);
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
   /// chedit9: أول ما القناة تشتغل: نسجّل التراكات في السجل (علشان نعرف الريسيفر بيبعت كل الأصوات ولا لأ)،
   /// ونختار التراك اللي اخترته قبل كده للقناة دي (أو لغتك المفضلة). اختيار التراك ده على الموبايل بس — مفيش أمر معروف للريسيفر نفسه
   Future<void> _audioOnOpen(int gen, ChEngine nc) async {
@@ -31940,6 +32133,8 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   Future<void> _open({bool retry = false, int attempt = 0}) async {
     final gen = ++_gen;
     _audN = 0;
+    _vidBehind = 0; // extaudio: صورة جديدة = من غير تأخير
+    if (!retry) await _extStop(why: 'القناة اتغيرت');
     if (!retry) {
       retries = 0;
       _deepNext = false;
@@ -31997,7 +32192,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         await nc.close();
         return;
       }
-      await nc.setVolume(vol);
+      await nc.setVolume(_ext != null ? 0 : vol); // extaudio: الصوت الخارجي شغال → صوت القناة مكتوم
       await nc.play();
       nc.addListener(_onTick);
       setState(() {
@@ -32033,6 +32228,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       }
       _poke();
       unawaited(_audioOnOpen(gen, nc)); // chedit9
+      unawaited(_extAfterOpen()); // extaudio
     } catch (e) {
       if (identical(_pending, c)) _pending = null;
       final startFailed = c is MpvChEngine && c.startFailed;
@@ -32296,14 +32492,17 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   Future<void> _audioTracks() async {
     final c = vc;
     if (c == null) return;
-    if (!c.audioTracksSupported) {
-      toast(context, 'المشغل مش بيدعم اختيار الصوت على الموبايل ده');
-      return;
-    }
-    final tracks = await c.audioTracks();
+    final tracks = c.audioTracksSupported ? await c.audioTracks() : <ChAudio>[];
     if (!mounted) return;
-    if (tracks.length < 2) {
-      toast(context, tracks.isEmpty ? 'القناة مش باعتة معلومات الصوت' : 'القناة دي فيها صوت واحد بس');
+    final ext = ExtAudioStore.load();
+    _extCount = ext.length;
+    if (tracks.length < 2 && ext.isEmpty && _ext == null) {
+      final why = !c.audioTracksSupported
+          ? 'المشغل مش بيدعم اختيار الصوت على الموبايل ده'
+          : tracks.isEmpty
+              ? 'القناة مش باعتة معلومات الصوت'
+              : 'القناة دي فيها صوت واحد بس';
+      toast(context, '$why — تقدر تضيف أصوات من النت من ⋮ ← أصوات خارجية');
       return;
     }
     final fav = ChAudioPref.favLang;
@@ -32311,41 +32510,120 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       context: context,
       backgroundColor: kSurface,
       showDragHandle: true,
-      builder: (s) => SafeArea(
-        child: ListView(shrinkWrap: true, children: [
-          const ListTile(
-            title: Text('الصوت / اللغة', style: TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text('اختيارك بيتحفظ للقناة دي ويتختار لوحده المرة الجاية (على الموبايل بس — صوت التلفزيون زي ما هو)', style: TextStyle(fontSize: 11.5, color: kMuted)),
-          ),
-          for (var i = 0; i < tracks.length; i++)
-            ListTile(
-              leading: Icon(tracks[i].selected ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, color: kGold),
-              title: Text(chAudioName(tracks[i], i)),
-              subtitle: tracks[i].channels == null ? null : Text('${tracks[i].channels} قنوات صوت${tracks[i].codec == null ? '' : ' • ${tracks[i].codec}'}'),
-              trailing: (tracks[i].language ?? '').trim().isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: 'خليها لغة الصوت المفضلة لكل القنوات',
-                      icon: Icon(chLangSame(tracks[i].language, fav) ? Icons.star_rounded : Icons.star_outline_rounded, color: kGold),
-                      onPressed: () {
-                        final on = chLangSame(tracks[i].language, fav);
-                        ChAudioPref.setFavLang(on ? '' : tracks[i].language!.trim());
-                        Navigator.pop(s, tracks[i].id);
-                        toast(context, on ? 'اتشالت اللغة المفضلة' : 'لغة الصوت المفضلة: ${tracks[i].language} (لأي قناة مش مختار لها صوت)');
-                      },
+      isScrollControlled: true,
+      builder: (s) => StatefulBuilder(
+        builder: (s, ss) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(s).size.height * 0.85),
+            child: ListView(shrinkWrap: true, children: [
+              const ListTile(
+                title: Text('الصوت / اللغة', style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: Text('اختيارك بيتحفظ للقناة دي ويتختار لوحده المرة الجاية (على الموبايل بس — صوت التلفزيون زي ما هو)', style: TextStyle(fontSize: 11.5, color: kMuted)),
+              ),
+              for (var i = 0; i < tracks.length; i++)
+                ListTile(
+                  leading: Icon(tracks[i].selected && _ext == null ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, color: kGold),
+                  title: Text(chAudioName(tracks[i], i)),
+                  subtitle: tracks[i].channels == null ? null : Text('${tracks[i].channels} قنوات صوت${tracks[i].codec == null ? '' : ' • ${tracks[i].codec}'}'),
+                  trailing: (tracks[i].language ?? '').trim().isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'خليها لغة الصوت المفضلة لكل القنوات',
+                          icon: Icon(chLangSame(tracks[i].language, fav) ? Icons.star_rounded : Icons.star_outline_rounded, color: kGold),
+                          onPressed: () {
+                            final on = chLangSame(tracks[i].language, fav);
+                            ChAudioPref.setFavLang(on ? '' : tracks[i].language!.trim());
+                            Navigator.pop(s, tracks[i].id);
+                            toast(context, on ? 'اتشالت اللغة المفضلة' : 'لغة الصوت المفضلة: ${tracks[i].language} (لأي قناة مش مختار لها صوت)');
+                          },
+                        ),
+                  onTap: () => Navigator.pop(s, tracks[i].id),
+                ),
+              if (ext.isNotEmpty || _ext != null) ...[
+                const Divider(height: 1),
+                const ListTile(
+                  dense: true,
+                  title: Text('أصوات خارجية', style: TextStyle(fontWeight: FontWeight.w700, color: kGold)),
+                  subtitle: Text('من النت فوق صورة الريسيفر — صوت القناة بيتكتم', style: TextStyle(fontSize: 11.5, color: kMuted)),
+                ),
+                if (_ext != null) ...[
+                  ListTile(
+                    leading: const Icon(Icons.undo_rounded, color: kGold),
+                    title: const Text('صوت القناة الأصلي'),
+                    onTap: () => Navigator.pop(s, 'orig'),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.timer_outlined, color: kGold),
+                    title: Text('التأخير: ${extDelayLabel(_extDelay)}'),
+                    subtitle: const Text('التعليق سابق الصورة → زوّد (+) • متأخر عنها → قلّل (−)', style: TextStyle(fontSize: 11, color: kMuted)),
+                    trailing: Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                          tooltip: 'قلّل نص ثانية',
+                          icon: const Icon(Icons.remove_circle_outline_rounded),
+                          onPressed: () async {
+                            await _extNudge(-kExtDelayStep);
+                            ss(() {});
+                          },
+                        ),
+                        IconButton(
+                          tooltip: 'زوّد نص ثانية',
+                          icon: const Icon(Icons.add_circle_outline_rounded),
+                          onPressed: () async {
+                            await _extNudge(kExtDelayStep);
+                            ss(() {});
+                          },
+                        ),
+                      ]),
                     ),
-              onTap: () => Navigator.pop(s, tracks[i].id),
-            ),
-        ]),
+                  ),
+                ],
+                for (var i = 0; i < ext.length; i++)
+                  ListTile(
+                    leading: Icon(_ext?.a.url == ext[i].url ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, color: kGold),
+                    title: Text(ext[i].name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () => Navigator.pop(s, 'ext:$i'),
+                  ),
+              ],
+              ListTile(
+                leading: const Icon(Icons.library_music_outlined),
+                title: Text(ext.isEmpty ? 'ضيف أصوات خارجية (من النت)' : 'إدارة الأصوات الخارجية'),
+                onTap: () => Navigator.pop(s, 'mgr'),
+              ),
+            ]),
+          ),
+        ),
       ),
     );
-    if (id != null) {
-      await c.selectAudio(id);
-      final k = tracks.indexWhere((x) => x.id == id);
-      if (k >= 0) {
-        await ChAudioPref.set(ch.id, tracks[k], k);
-        AppLog.add('PLAYER', 'الصوت: اخترت ${chAudioName(tracks[k], k)} — اتحفظ للقناة ${ch.name}');
-      }
+    if (id == null || !mounted) return;
+    if (id == 'mgr') {
+      await _extManage();
+      return;
+    }
+    if (id == 'orig') {
+      await _extStop(why: 'رجعت لصوت القناة');
+      await ExtAudioStore.chSet(ch.id, '', _extDelay);
+      return;
+    }
+    if (id.startsWith('ext:')) {
+      final a = ext[int.parse(id.substring(4))];
+      if (_ext?.a.url == a.url) return;
+      final d = _ext != null ? _extDelay : (ExtAudioStore.chOf(ch.id)?.delay ?? 0);
+      await ExtAudioStore.chSet(ch.id, a.url, d);
+      await _extStart(a, delay: d);
+      return;
+    }
+    if (_ext != null) {
+      await _extStop(why: 'اخترت صوت من القناة');
+      await ExtAudioStore.chSet(ch.id, '', _extDelay);
+    }
+    if (!c.audioTracksSupported || !identical(vc, c)) return;
+    await c.selectAudio(id);
+    final k = tracks.indexWhere((x) => x.id == id);
+    if (k >= 0) {
+      await ChAudioPref.set(ch.id, tracks[k], k);
+      AppLog.add('PLAYER', 'الصوت: اخترت ${chAudioName(tracks[k], k)} — اتحفظ للقناة ${ch.name}');
     }
   }
 
@@ -32366,7 +32644,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     final dv = -d.delta.dy / (h * 0.7);
     if (x > w * 0.62) {
       vol = (vol + dv).clamp(0.0, 1.0);
-      vc?.setVolume(vol);
+      _setVol(vol);
       _showHud('الصوت ${(vol * 100).round()}%');
     } else if (x < w * 0.38) {
       final b = ((bright < 0 ? 0.5 : bright) + dv).clamp(0.02, 1.0);
@@ -32606,7 +32884,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                         Expanded(child: Text(ch.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 16))),
                         if (ch.hd) const Badge2('HD'),
                         if (_recPath != null) _recPill() else if (!widget.demo) _btn(Icons.fiber_manual_record_rounded, 'سجّل القناة دي (على الموبايل)', _recToggle, size: 24),
-                        if (_audN >= 2) _btn(Icons.audiotrack_rounded, 'الصوت / اللغة', _audioTracks, size: 24), // chedit9
+                        if (_audN >= 2 || _extCount > 0 || _ext != null) _btn(_ext != null ? Icons.headphones_rounded : Icons.audiotrack_rounded, 'الصوت / اللغة', _audioTracks, size: 24), // chedit9 + extaudio
                         _btn(Icons.picture_in_picture_alt_rounded, 'صورة جوه صورة', _pip, size: 24),
                         PopupMenuButton<String>(
                           icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
@@ -32619,6 +32897,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                               _open();
                             }
                             if (v == 'audio') await _audioTracks();
+                            if (v == 'extmgr') await _extManage();
                             if (v == 'num') await _numberEntry();
                             if (v == 'zoom') {
                               setState(() => zoom = (zoom + 1) % kZoomSteps.length);
@@ -32636,6 +32915,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                           itemBuilder: (_) => [
                             PopupMenuItem(value: 'zoom', child: Text('تكبير الصورة (دلوقتي ×${kZoomSteps[zoom]})')),
                             const PopupMenuItem(value: 'audio', child: Text('الصوت / اللغة')),
+                            const PopupMenuItem(value: 'extmgr', child: Text('أصوات خارجية (من النت)')),
                             const PopupMenuItem(value: 'num', child: Text('اكتب رقم القناة')),
                             const PopupMenuItem(value: 'tv', child: Text('شغّلها على التلفزيون كمان')),
                             PopupMenuItem(value: 'engine', child: Text(engine == 'mpv' ? 'المشغّل: الجديد ✓ (دوس للقديم)' : 'المشغّل: القديم ✓ (دوس للجديد)')),
@@ -32679,7 +32959,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                               activeColor: kGold,
                               onChanged: (v) {
                                 setState(() => vol = v);
-                                c?.setVolume(v);
+                                _setVol(v);
                                 _poke();
                               },
                               onChangeEnd: (v) => Store.p.setDouble('player_vol', v),
@@ -36822,4 +37102,428 @@ class _BlockRulesEditPageState extends State<BlockRulesEditPage> {
       ]),
     );
   }
+}
+
+
+// ======================= extaudio: «أصوات خارجية» =======================
+// أصوات من النت (زي تعليق Anis اللي الريسيفر بيجيبه من Mango) — الريسيفر مش بيبعتها في البث للموبايل،
+// فالموبايل بيشغّلها هو من الرابط فوق صورة الريسيفر. الروابط فيها توكن شخصي → محفوظة على الموبايل بس (SharedPreferences)،
+// ومفيش ولا رابط جوه الكود، وأي سجل بيكتب الرابط من غير الـ query.
+
+class ExtAudio {
+  final String name, url;
+  const ExtAudio(this.name, this.url);
+  Map<String, dynamic> toJson() => {'n': name, 'u': url};
+  static ExtAudio? fromJson(dynamic m) {
+    if (m is! Map) return null;
+    final u = '${m['u'] ?? ''}'.trim();
+    if (u.isEmpty) return null;
+    final n = '${m['n'] ?? ''}'.trim();
+    return ExtAudio(n.isEmpty ? extAudioNameFromUrl(u) : n, u);
+  }
+
+  @override
+  bool operator ==(Object o) => o is ExtAudio && o.name == name && o.url == url;
+  @override
+  int get hashCode => Object.hash(name, url);
+}
+
+/// الرابط من غير الـ query/fragment/اليوزر — ده اللي يتكتب في السجل أو يظهر تحت الاسم
+String extAudioSafe(String url) {
+  var s = url.trim();
+  final q = s.indexOf(RegExp(r'[?#]'));
+  if (q >= 0) s = s.substring(0, q);
+  s = s.replaceFirstMapped(RegExp(r'^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@'), (m) => m[1]!);
+  return s;
+}
+
+bool extAudioIsUrl(String s) => RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$').hasMatch(s.trim());
+
+/// اسم من الرابط لو الملف مافيهوش اسم: آخر جزء في المسار (من غير query)
+String extAudioNameFromUrl(String u) {
+  final s = extAudioSafe(u).replaceFirst(RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://'), '');
+  final parts = s.split('/').where((x) => x.isNotEmpty).toList();
+  if (parts.isEmpty) return 'صوت';
+  if (parts.length == 1) return parts.first;
+  return parts.sublist(max(1, parts.length - 2)).join(' ');
+}
+
+/// قراية ملف الأصوات: سطر اسم وسطر رابط (زي ملف Anis-FM-Playlist)، أو m3u (#EXTM3U / #EXTINF:...,الاسم)،
+/// أو «الاسم,الرابط» في سطر واحد. السطور الفاضية بتتشال، والرابط المكرر بيتاخد مرة واحدة.
+List<ExtAudio> extAudioParse(String text) {
+  final out = <ExtAudio>[];
+  final seen = <String>{};
+  String? pending;
+  var t = text;
+  if (t.startsWith('\uFEFF')) t = t.substring(1);
+  for (final raw in t.split(RegExp(r'\r\n|\r|\n'))) {
+    final line = raw.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#')) {
+      if (line.toUpperCase().startsWith('#EXTINF')) {
+        final c = line.indexOf(',');
+        final n = c >= 0 ? line.substring(c + 1).trim() : '';
+        pending = n.isEmpty ? null : n;
+      }
+      continue; // #EXTM3U وأي تعليق تاني
+    }
+    String? url;
+    String? name;
+    if (extAudioIsUrl(line)) {
+      url = line;
+      name = pending;
+    } else {
+      // «الاسم,الرابط» أو «الاسم | الرابط» في سطر واحد
+      final m = RegExp(r'^(.*?)[,|;\t]\s*([a-zA-Z][a-zA-Z0-9+.-]*://\S+)$').firstMatch(line);
+      if (m != null && m[1]!.trim().isNotEmpty) {
+        name = m[1]!.trim();
+        url = m[2]!;
+      } else {
+        pending = line;
+        continue;
+      }
+    }
+    pending = null;
+    if (!seen.add(url)) continue;
+    out.add(ExtAudio((name ?? '').trim().isEmpty ? extAudioNameFromUrl(url) : name!.trim(), url));
+  }
+  return out;
+}
+
+/// دمج المستورد مع القايمة: اللي رابطه موجود بيتساب (القديم بإسمه زي ما هو) → (القايمة الجديدة، عدد اللي اتضاف)
+(List<ExtAudio>, int) extAudioMerge(List<ExtAudio> cur, List<ExtAudio> add) {
+  final urls = {for (final e in cur) e.url};
+  final out = [...cur];
+  var n = 0;
+  for (final e in add) {
+    if (urls.add(e.url)) {
+      out.add(e);
+      n++;
+    }
+  }
+  return (out, n);
+}
+
+/// التأخير: موجب = الصوت الخارجي متأخر عن الصورة • سالب = الصورة متأخرة عن الصوت.
+/// التنفيذ الحقيقي على بث حي: مفيش «نرجع لورا» — بنعمل وقفة قصيرة للمشغّل اللي لازم يتأخر (والبث بيتخزن في الرام وهو واقف)،
+/// ولو عايز تقلل التأخير: المشغّل ده يشتغل أسرع (×2) لحد ما يلحق. الدالة دي بتحسب الخطوات بس (علشان الاختبار).
+const double kExtDelayStep = 0.5, kExtDelayMax = 30, kExtDelayMin = -8; // الصورة: الحجز بتاعها 8 ثواني بس
+
+class ExtDelayStep {
+  final String who; // 'ext' الصوت الخارجي • 'vid' صورة الريسيفر
+  final String kind; // 'pause' وقفة • 'fast' أسرع ×2
+  final double sec; // مدة الوقفة / مدة التشغيل الأسرع (×2 لمدة X ثانية = بيلحق X ثانية)
+  const ExtDelayStep(this.who, this.kind, this.sec);
+  @override
+  String toString() => '$who:$kind:${sec.toStringAsFixed(1)}';
+}
+
+double extDelayClamp(double d) => (((d.clamp(kExtDelayMin, kExtDelayMax)) / kExtDelayStep).round() * kExtDelayStep).toDouble();
+
+/// [extBehind]/[vidBehind] = قد إيه كل واحد متأخر دلوقتي (ثواني) • [target] التأخير المطلوب
+List<ExtDelayStep> extDelayPlan({required double extBehind, required double vidBehind, required double target}) {
+  final t = extDelayClamp(target);
+  final wantExt = t > 0 ? t : 0.0, wantVid = t < 0 ? -t : 0.0;
+  final out = <ExtDelayStep>[];
+  void one(String who, double cur, double want) {
+    final d = want - cur;
+    if (d.abs() < 0.05) return;
+    out.add(ExtDelayStep(who, d > 0 ? 'pause' : 'fast', d.abs()));
+  }
+
+  // الأول اللي هيلحق (أسرع) وبعدين اللي هيقف — علشان مايبقوش الاتنين متأخرين على الفاضي
+  one('ext', extBehind, wantExt);
+  one('vid', vidBehind, wantVid);
+  out.sort((a, b) => a.kind == b.kind ? 0 : (a.kind == 'fast' ? -1 : 1));
+  return out;
+}
+
+String extDelayLabel(double d) => d == 0 ? 'من غير تأخير' : d > 0 ? 'الصوت متأخر ${d.toStringAsFixed(1)} ث' : 'الصورة متأخرة ${(-d).toStringAsFixed(1)} ث';
+
+/// التخزين: القايمة + اختيار كل قناة (بالـ ServiceID): {u: الرابط، d: التأخير بالمللي}
+class ExtAudioStore {
+  static const kList = 'ext_audio_list';
+  static String chKey(String id) => 'ext_aud_ch_$id';
+
+  static List<ExtAudio> decodeList(String? s) {
+    if (s == null || s.isEmpty) return [];
+    try {
+      final j = jsonDecode(s);
+      if (j is! List) return [];
+      return j.map(ExtAudio.fromJson).whereType<ExtAudio>().toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static String encodeList(List<ExtAudio> l) => jsonEncode([for (final e in l) e.toJson()]);
+
+  static List<ExtAudio> load() => decodeList(_spGet(() => Store.p.getString(kList)));
+  static Future<void> save(List<ExtAudio> l) => l.isEmpty ? Store.p.remove(kList) : Store.p.setString(kList, encodeList(l));
+
+  static ({String url, double delay})? chOf(String id) {
+    try {
+      final m = jsonDecode(_spGet(() => Store.p.getString(chKey(id))) ?? '');
+      if (m is! Map) return null;
+      final u = '${m['u'] ?? ''}';
+      final d = m['d'] is num ? (m['d'] as num) / 1000.0 : 0.0;
+      return (url: u, delay: extDelayClamp(d.toDouble()));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// [url] فاضي = صوت القناة الأصلي (بس التأخير بيفضل محفوظ)
+  static Future<void> chSet(String id, String url, double delay) => url.isEmpty && delay == 0
+      ? Store.p.remove(chKey(id))
+      : Store.p.setString(chKey(id), jsonEncode({'u': url, 'd': (extDelayClamp(delay) * 1000).round()}));
+}
+
+/// مشغّل صوت بس (mpv تاني) للرابط الخارجي
+class ExtAudioPlayer {
+  final ExtAudio a;
+  mk.Player? _p;
+  final List<StreamSubscription> _subs = [];
+  bool _closed = false;
+  String? lastError;
+  void Function(String)? onError;
+  ExtAudioPlayer(this.a);
+
+  static Map<String, String> props() => {
+        'vid': 'no',
+        'cache': 'yes',
+        'cache-on-disk': 'no',
+        'cache-secs': '${(kExtDelayMax + 15).round()}', // الوقفة بتاعة التأخير محتاجة البث يفضل يتخزن
+        'demuxer-readahead-secs': '${(kExtDelayMax + 15).round()}',
+        'demuxer-max-bytes': '${16 * 1024 * 1024}',
+        'demuxer-max-back-bytes': '${1024 * 1024}',
+        'network-timeout': '20',
+        'stream-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+      };
+
+  Future<void> start(double volume) async {
+    if (!MpvChEngine._libReady) {
+      mk.MediaKit.ensureInitialized();
+      MpvChEngine._libReady = true;
+    }
+    final p = mk.Player(configuration: const mk.PlayerConfiguration(title: 'A2R Home صوت خارجي', bufferSize: 4 * 1024 * 1024, logLevel: mk.MPVLogLevel.warn));
+    _p = p;
+    final np = p.platform;
+    if (np is mk.NativePlayer) {
+      for (final e in props().entries) {
+        try {
+          await np.setProperty(e.key, e.value);
+        } catch (_) {}
+      }
+    }
+    _subs.add(p.stream.error.listen((e) {
+      if (_closed) return;
+      final m = '$e'.replaceAll(a.url, extAudioSafe(a.url));
+      lastError = m;
+      AppLog.add('PLAYER', 'صوت خارجي: ${a.name} ✗ $m');
+      onError?.call(m);
+    }));
+    await p.setVolume((volume * 100).clamp(0, 100).toDouble());
+    await p.open(mk.Media(a.url), play: true);
+  }
+
+  Future<void> setVolume(double v) async => _p?.setVolume((v * 100).clamp(0, 100).toDouble());
+  Future<void> pause() async => _p?.pause();
+  Future<void> play() async => _p?.play();
+  Future<void> setSpeed(double s) async => _p?.setRate(s);
+  bool get playing => _p?.state.playing ?? false;
+
+  /// الصوت بدأ فعلاً (مش لسه بيحمّل) — قبل وقفة التأخير
+  Future<bool> waitStarted({int ms = 15000}) async {
+    final sw = Stopwatch()..start();
+    while (!_closed && sw.elapsedMilliseconds < ms) {
+      final p = _p;
+      if (p != null && p.state.position > Duration.zero && !p.state.buffering) return true;
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    return false;
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    for (final s in _subs) {
+      await s.cancel();
+    }
+    final p = _p;
+    _p = null;
+    try {
+      await p?.dispose();
+    } catch (_) {}
+  }
+}
+
+/// شاشة إدارة الأصوات: استيراد من ملف، إضافة، تعديل الاسم والرابط، مسح، ترتيب بالسحب، امسح الكل
+class ExtAudioPage extends StatefulWidget {
+  const ExtAudioPage({super.key});
+  @override
+  State<ExtAudioPage> createState() => _ExtAudioPageState();
+}
+
+class _ExtAudioPageState extends State<ExtAudioPage> {
+  List<ExtAudio> list = ExtAudioStore.load();
+
+  Future<void> _save() async {
+    await ExtAudioStore.save(list);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _import() async {
+    final r = await FilePicker.pickFile(type: FileType.any);
+    if (r == null || !mounted) return;
+    final b = await r.readAsBytes();
+    if (!mounted) return;
+    final add = extAudioParse(utf8.decode(b, allowMalformed: true));
+    if (add.isEmpty) {
+      toast(context, 'ملقتش روابط في الملف ده (لازم سطر اسم وتحته سطر الرابط، أو ملف m3u)');
+      return;
+    }
+    final (nl, n) = extAudioMerge(list, add);
+    list = nl;
+    await _save();
+    AppLog.add('PLAYER', 'صوت خارجي: استيراد ${r.name} — اتضاف $n من ${add.length}');
+    if (mounted) toast(context, n == 0 ? 'كل الأصوات اللي في الملف موجودة أصلاً' : 'اتضاف $n صوت${add.length > n ? ' (و${add.length - n} كانوا موجودين)' : ''}');
+  }
+
+  Future<ExtAudio?> _edit({ExtAudio? e}) async {
+    final n = TextEditingController(text: e?.name ?? ''), u = TextEditingController(text: e?.url ?? '');
+    String? bad;
+    final r = await showDialog<ExtAudio>(
+      context: context,
+      builder: (d) => StatefulBuilder(
+        builder: (d, ss) => AlertDialog(
+          title: Text(e == null ? 'صوت جديد' : 'تعديل الصوت'),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(controller: n, autofocus: e == null, decoration: const InputDecoration(labelText: 'الاسم', hintText: 'مثلاً Anis Max 1')),
+              const SizedBox(height: 8),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: TextField(controller: u, keyboardType: TextInputType.url, maxLines: 3, minLines: 1, decoration: InputDecoration(labelText: 'الرابط', hintText: 'http://...', errorText: bad)),
+              ),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(d), child: const Text('إلغاء')),
+            FilledButton(
+              onPressed: () {
+                final url = u.text.trim();
+                if (!extAudioIsUrl(url)) {
+                  ss(() => bad = 'الرابط لازم يبدأ بـ http:// أو https://');
+                  return;
+                }
+                if (list.any((x) => x.url == url && !identical(x, e))) {
+                  ss(() => bad = 'الرابط ده موجود في القايمة');
+                  return;
+                }
+                Navigator.pop(d, ExtAudio(n.text.trim().isEmpty ? extAudioNameFromUrl(url) : n.text.trim(), url));
+              },
+              child: const Text('حفظ'),
+            ),
+          ],
+        ),
+      ),
+    );
+    return r;
+  }
+
+  Future<void> _rename(int i) async {
+    final old = list[i];
+    final r = await _edit(e: old);
+    if (r == null || !mounted) return;
+    list[i] = r;
+    await _save();
+    if (r.url != old.url) await _moveChoices(old.url, r.url);
+  }
+
+  /// القنوات اللي كانت مختارة الرابط القديم تاخد الجديد
+  Future<void> _moveChoices(String from, String to) async {
+    for (final k in Store.p.getKeys().where((k) => k.startsWith('ext_aud_ch_')).toList()) {
+      try {
+        final m = jsonDecode(Store.p.getString(k) ?? '');
+        if (m is Map && m['u'] == from) {
+          m['u'] = to;
+          await Store.p.setString(k, jsonEncode(m));
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _add() async {
+    final r = await _edit();
+    if (r == null || !mounted) return;
+    list.add(r);
+    await _save();
+  }
+
+  Future<void> _del(int i) async {
+    if (!await confirm(context, 'أمسح «${list[i].name}»؟')) return;
+    list.removeAt(i);
+    await _save();
+  }
+
+  Future<void> _clear() async {
+    if (list.isEmpty) return;
+    if (!await confirm(context, 'أمسح كل الأصوات الخارجية (${list.length})؟')) return;
+    list = [];
+    await _save();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('أصوات خارجية'), actions: [
+          IconButton(tooltip: 'استيراد من ملف', icon: const Icon(Icons.file_open_rounded), onPressed: _import),
+          IconButton(tooltip: 'ضيف صوت', icon: const Icon(Icons.add_rounded), onPressed: _add),
+          PopupMenuButton<String>(
+            onSelected: (v) {
+              if (v == 'clear') _clear();
+            },
+            itemBuilder: (_) => [PopupMenuItem(value: 'clear', enabled: list.isNotEmpty, child: const Text('امسح الكل'))],
+          ),
+        ]),
+        body: Column(children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 10, 16, 6),
+            child: Text('أصوات من النت (زي تعليق Anis) بتشتغل على الموبايل فوق صورة الريسيفر، من «الصوت / اللغة» في المشغّل. الروابط محفوظة على الموبايل ده بس. اسحب من ≡ علشان ترتّب.',
+                style: TextStyle(fontSize: 12, color: kMuted)),
+          ),
+          Expanded(
+            child: list.isEmpty
+                ? Center(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      const Text('مفيش أصوات لسه', style: TextStyle(color: kMuted)),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(onPressed: _import, icon: const Icon(Icons.file_open_rounded), label: const Text('استيراد من ملف')),
+                      const SizedBox(height: 6),
+                      TextButton.icon(onPressed: _add, icon: const Icon(Icons.add_rounded), label: const Text('ضيف صوت بإيدك')),
+                    ]),
+                  )
+                : ReorderableListView.builder(
+                    buildDefaultDragHandles: false,
+                    itemCount: list.length,
+                    onReorderItem: (a, b) async {
+                      final e = list.removeAt(a);
+                      list.insert(b, e);
+                      await _save();
+                    },
+                    itemBuilder: (_, i) => ListTile(
+                      key: ValueKey('ea_${list[i].url}'),
+                      leading: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle_rounded)),
+                      title: Text(list[i].name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(extAudioSafe(list[i].url), maxLines: 1, overflow: TextOverflow.ellipsis, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11, color: kMuted)),
+                      onTap: () => _rename(i),
+                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(tooltip: 'تعديل', icon: const Icon(Icons.edit_rounded, size: 20), onPressed: () => _rename(i)),
+                        IconButton(tooltip: 'مسح', icon: const Icon(Icons.delete_outline_rounded, size: 20), onPressed: () => _del(i)),
+                      ]),
+                    ),
+                  ),
+          ),
+        ]),
+      );
 }
