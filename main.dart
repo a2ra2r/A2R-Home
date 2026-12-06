@@ -67,18 +67,87 @@ const Color kMuted = Color(0xFFBFC5D0);
 const Color kOk = Color(0xFF4CD08A);
 const Color kBad = Color(0xFFFF6B6B);
 
+/// sortfix: الثيم في دالة لوحده (علشان صور الشاشة في الاختبار تطلع زي التطبيق بالظبط)
+ThemeData a2rTheme() {
+  final scheme = ColorScheme.fromSeed(
+    seedColor: kGold,
+    brightness: Brightness.dark,
+    primary: kGold,
+    onPrimary: const Color(0xFF1A1405),
+    surface: kSurface,
+  );
+  final round = RoundedRectangleBorder(borderRadius: BorderRadius.circular(14));
+  return ThemeData(
+      colorScheme: scheme,
+      useMaterial3: true,
+      scaffoldBackgroundColor: kBg,
+      appBarTheme: const AppBarTheme(
+        backgroundColor: kBg,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        centerTitle: false,
+        titleTextStyle: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: Colors.white),
+      ),
+      cardTheme: CardThemeData(
+        color: kSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18), side: const BorderSide(color: kLine)),
+      ),
+      listTileTheme: const ListTileThemeData(iconColor: kGold, contentPadding: EdgeInsets.symmetric(horizontal: 14)),
+      filledButtonTheme: FilledButtonThemeData(style: FilledButton.styleFrom(shape: round, padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12))),
+      outlinedButtonTheme: OutlinedButtonThemeData(style: OutlinedButton.styleFrom(shape: round, foregroundColor: const Color(0xFFF2D28C), side: BorderSide(color: kGold.withValues(alpha: 0.55), width: 1))),
+      textButtonTheme: TextButtonThemeData(style: TextButton.styleFrom(shape: round)),
+      chipTheme: ChipThemeData(
+        backgroundColor: kSurface2,
+        selectedColor: kGold.withValues(alpha: 0.22),
+        side: const BorderSide(color: kLine),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          shape: WidgetStatePropertyAll(round),
+          side: const WidgetStatePropertyAll(BorderSide(color: kLine)),
+          backgroundColor: WidgetStateProperty.resolveWith((s) => s.contains(WidgetState.selected) ? kGold.withValues(alpha: 0.20) : kSurface),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        isDense: true,
+        filled: true,
+        fillColor: kSurface2,
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: kLine)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: kGold)),
+      ),
+      dialogTheme: DialogThemeData(backgroundColor: kSurface, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22))),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: kSurface2,
+        contentTextStyle: const TextStyle(color: Colors.white),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: kSurface,
+        surfaceTintColor: Colors.transparent,
+        indicatorColor: kGold.withValues(alpha: 0.22),
+        height: 66,
+        labelTextStyle: WidgetStateProperty.resolveWith((s) => TextStyle(
+              fontSize: 12.5,
+              fontWeight: s.contains(WidgetState.selected) ? FontWeight.w700 : FontWeight.w500,
+              color: s.contains(WidgetState.selected) ? kGold : kMuted,
+            )),
+        iconTheme: WidgetStateProperty.resolveWith((s) => IconThemeData(color: s.contains(WidgetState.selected) ? kGold : kMuted)),
+      ),
+      dividerTheme: const DividerThemeData(color: kLine, space: 1),
+      progressIndicatorTheme: const ProgressIndicatorThemeData(color: kGold),
+    );
+}
+
 class A2RHome extends StatelessWidget {
   const A2RHome({super.key});
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: kGold,
-      brightness: Brightness.dark,
-      primary: kGold,
-      onPrimary: const Color(0xFF1A1405),
-      surface: kSurface,
-    );
-    final round = RoundedRectangleBorder(borderRadius: BorderRadius.circular(14));
     return MaterialApp(
       title: 'A2R Home',
       debugShowCheckedModeBanner: false,
@@ -86,71 +155,7 @@ class A2RHome extends StatelessWidget {
       supportedLocales: const [Locale('ar', 'EG')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       builder: (c, w) => Directionality(textDirection: TextDirection.rtl, child: AppLockGate(child: w!)),
-      theme: ThemeData(
-        colorScheme: scheme,
-        useMaterial3: true,
-        scaffoldBackgroundColor: kBg,
-        appBarTheme: const AppBarTheme(
-          backgroundColor: kBg,
-          surfaceTintColor: Colors.transparent,
-          elevation: 0,
-          centerTitle: false,
-          titleTextStyle: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: Colors.white),
-        ),
-        cardTheme: CardThemeData(
-          color: kSurface,
-          surfaceTintColor: Colors.transparent,
-          elevation: 0,
-          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18), side: const BorderSide(color: kLine)),
-        ),
-        listTileTheme: const ListTileThemeData(iconColor: kGold, contentPadding: EdgeInsets.symmetric(horizontal: 14)),
-        filledButtonTheme: FilledButtonThemeData(style: FilledButton.styleFrom(shape: round, padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12))),
-        outlinedButtonTheme: OutlinedButtonThemeData(style: OutlinedButton.styleFrom(shape: round, foregroundColor: const Color(0xFFF2D28C), side: BorderSide(color: kGold.withValues(alpha: 0.55), width: 1))),
-        textButtonTheme: TextButtonThemeData(style: TextButton.styleFrom(shape: round)),
-        chipTheme: ChipThemeData(
-          backgroundColor: kSurface2,
-          selectedColor: kGold.withValues(alpha: 0.22),
-          side: const BorderSide(color: kLine),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        ),
-        segmentedButtonTheme: SegmentedButtonThemeData(
-          style: ButtonStyle(
-            shape: WidgetStatePropertyAll(round),
-            side: const WidgetStatePropertyAll(BorderSide(color: kLine)),
-            backgroundColor: WidgetStateProperty.resolveWith((s) => s.contains(WidgetState.selected) ? kGold.withValues(alpha: 0.20) : kSurface),
-          ),
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          isDense: true,
-          filled: true,
-          fillColor: kSurface2,
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: kLine)),
-          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: kGold)),
-        ),
-        dialogTheme: DialogThemeData(backgroundColor: kSurface, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22))),
-        snackBarTheme: SnackBarThemeData(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: kSurface2,
-          contentTextStyle: const TextStyle(color: Colors.white),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        ),
-        navigationBarTheme: NavigationBarThemeData(
-          backgroundColor: kSurface,
-          surfaceTintColor: Colors.transparent,
-          indicatorColor: kGold.withValues(alpha: 0.22),
-          height: 66,
-          labelTextStyle: WidgetStateProperty.resolveWith((s) => TextStyle(
-                fontSize: 12.5,
-                fontWeight: s.contains(WidgetState.selected) ? FontWeight.w700 : FontWeight.w500,
-                color: s.contains(WidgetState.selected) ? kGold : kMuted,
-              )),
-          iconTheme: WidgetStateProperty.resolveWith((s) => IconThemeData(color: s.contains(WidgetState.selected) ? kGold : kMuted)),
-        ),
-        dividerTheme: const DividerThemeData(color: kLine, space: 1),
-        progressIndicatorTheme: const ProgressIndicatorThemeData(color: kGold),
-      ),
+      theme: a2rTheme(),
       home: const Shell(),
     );
   }
@@ -335,15 +340,28 @@ class _StatusStripState extends State<StatusStrip> {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-      decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(14), border: Border.all(color: kLine)),
-      child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الراوتر', Live.router))),
-        Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الريسيفر', GmClient.active?.connected ?? false))),
-        Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الكمبيوتر', Live.pc))),
-      ]),
+    return ListenableBuilder(
+      listenable: Listenable.merge([kAppTab, kChChromeHidden]),
+      builder: (c, _) {
+        // sortfix P3: شريط الحالة بيختفي مع هيدر القنوات لما تسكرول لتحت (تبويب الريسيفر بس)
+        final hide = kChChromeHidden.value && kAppTab.value == 2;
+        return AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          clipBehavior: Clip.hardEdge,
+          child: hide
+              ? const SizedBox.shrink()
+              : Container(
+                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                  decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(14), border: Border.all(color: kLine)),
+                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الراوتر', Live.router))),
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الريسيفر', GmClient.active?.connected ?? false))),
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الكمبيوتر', Live.pc))),
+                  ]),
+                ),
+        );
+      },
     );
   }
 }
@@ -541,6 +559,7 @@ class _ShellState extends State<Shell> {
         onDestinationSelected: (i) {
           HapticFeedback.selectionClick();
           setState(() => tab = i);
+          if (i == 2) kRxTabOpened.value++; // chapply: فتح تبويب الريسيفر → محاولة اتصال هادية بآخر ريسيفر
         },
         destinations: const [
           NavigationDestination(icon: Icon(Icons.router_outlined), selectedIcon: Icon(Icons.router_rounded), label: 'الشبكة'),
@@ -3544,6 +3563,39 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   /// v5: مجموعة مفضلة مختارة كفلتر
   String? group;
   StbSat? satF; // v-ch: فلتر القمر
+  /// sortfix: أقمار مفضلة (stb_satfav_<sn> بالترتيب اللي اتحفظ بيه) + أسامي التطبيق (كاش حسب _sn)
+  List<int> get _satFavIdx => satFavsRead(_sn);
+  Future<void> _toggleSatFav(int idx) async {
+    final f = _satFavIdx;
+    f.contains(idx) ? f.remove(idx) : f.add(idx);
+    await satFavsSave(_sn, f);
+    if (mounted) setState(() {});
+  }
+
+  String _satNamesK = '';
+  Map<int, String> _satNamesC = {};
+  Map<int, String> get _satNames {
+    if (_satNamesK != _sn) {
+      _satNamesK = _sn;
+      _satNamesC = satNamesRead(_sn);
+    }
+    return _satNamesC;
+  }
+
+  String _satLabel(StbSat s) => satDisplay(_satNames, s);
+  Future<bool> _renameSat(StbSat s) async {
+    final res = await satRenameDialog(context, s, _satLabel(s));
+    if (res == null || !mounted) return false;
+    final names = satNamesRead(_sn);
+    if (res.isEmpty) {
+      names.remove(s.index);
+    } else {
+      names[s.index] = res;
+    }
+    await satNamesSave(_sn, names);
+    _satNamesK = '';
+    return true;
+  }
   /// v5: كنا متصلين قبل ما التطبيق يروح الخلفية → نرجع نتصل لوحدنا
   bool _wasConnected = false;
   String msg = '';
@@ -3587,6 +3639,21 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
 
   bool get connected => gm?.connected == true;
 
+  /// sortfix: للاختبار بس (صور الشاشة) — ريسيفر وهمي وقنوات من غير شبكة
+  @visibleForTesting
+  void debugSetup(GmClient g, List<StbChannel> l, List<StbSat> sats, {String? playing}) {
+    setState(() {
+      gm = g;
+      channels = l;
+      _sats = sats;
+      _satsAsked = true;
+      view = 1;
+      playingId = playing;
+      _listAt = DateTime.now().millisecondsSinceEpoch;
+      _fromSaved = true;
+    });
+  }
+
   Set<String> get favs => (Store.p.getStringList('stb_favs') ?? []).toSet();
   Future<void> toggleFav(String id) async {
     final f = favs;
@@ -3608,11 +3675,67 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     });
     if (notifRemote) Native4.remoteNotif(true);
     if (kOpenChannel.value != null) WidgetsBinding.instance.addPostFrameCallback((_) => _openFromShortcut());
+    // chapply: أول ما التطبيق يفتح → اتصال هادي بآخر ريسيفر (ولو مش موجود منعملش حاجة)
+    kRxTabOpened.addListener(_onRxTab);
+    if (kOpenChannel.value == null) WidgetsBinding.instance.addPostFrameCallback((_) => autoConnect('فتح التطبيق'));
   }
+
+  bool _autoBusy = false;
+  int _autoAt = 0;
+  /// «مش متصل» صغيرة لو آخر ريسيفر مش لاقيه
+  String autoNote = '';
+
+  void _onRxTab() {
+    // مرة واحدة بس كل ما تفتح التبويب، ومش أكتر من مرة كل 20 ثانية
+    if (DateTime.now().millisecondsSinceEpoch - _autoAt > 20000) autoConnect('فتح تبويب الريسيفر');
+  }
+
+  @visibleForTesting
+  Future<bool> Function(String ip) probeFn = stbProbe;
+  @visibleForTesting
+  Future<Map<String, StbInfo>> Function() discoverFn = () => discoverReceivers(wait: const Duration(seconds: 4));
+  @visibleForTesting
+  Future<void> Function(String ip, String expectSn)? connectFn;
+
+  /// اتصال تلقائي بآخر ريسيفر: من غير رسايل خطأ، ومن غير ما يختار ريسيفر تاني، ومن غير إعادة محاولات ورا بعض
+  Future<void> autoConnect(String why) async {
+    if (_autoBusy || busy || connected || !mounted) return;
+    if (!StbPrefs.autoReconnect) return;
+    final last = stbLastRead();
+    if (last == null) return;
+    _autoBusy = true;
+    _autoAt = DateTime.now().millisecondsSinceEpoch;
+    AppLog.add('STB', 'اتصال تلقائي ($why): آخر ريسيفر ${last.model.isEmpty ? '' : '${last.model} '}${last.ip}');
+    try {
+      var ip = await stbAutoFind(last, probe: probeFn, discover: discoverFn);
+      for (var round = 0; ip != null && round < 2 && mounted && !connected; round++) {
+        _snMismatch = false;
+        await (connectFn ?? (a, b) => connect(a, quiet: true, expectSn: b))(ip, last.sn);
+        if (connected || !_snMismatch) break;
+        // العنوان ده بقى ريسيفر تاني → ندوّر بالـS/N
+        final again = await stbAutoFind(last, probe: probeFn, discover: discoverFn, skipProbe: true);
+        ip = again == ip ? null : again;
+      }
+      if (!connected && mounted) {
+        setState(() {
+          autoNote = 'مش متصل';
+          msg = '';
+        });
+        AppLog.add('STB', 'اتصال تلقائي: مش متصل — هجرب تاني لما تفتح تبويب الريسيفر');
+      }
+    } catch (e) {
+      AppLog.add('STB', 'اتصال تلقائي ✗ $e');
+    } finally {
+      _autoBusy = false;
+    }
+  }
+
+  bool _snMismatch = false;
 
   @override
   void dispose() {
     kOpenChannel.removeListener(_openFromShortcut);
+    kRxTabOpened.removeListener(_onRxTab);
     WidgetsBinding.instance.removeObserver(this);
     _livePoll?.cancel();
     gm?.disconnect();
@@ -3879,7 +4002,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     });
   }
 
-  Future<void> connect(String ip) async {
+  Future<void> connect(String ip, {bool quiet = false, String expectSn = ''}) async {
     setState(() {
       busy = true;
       msg = 'بتصل بـ $ip…';
@@ -3892,6 +4015,10 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       AppLog.add('STB', 'notify $t');
       if (t == 2001) _refreshPlaying();
       if (t == 2002) {
+        if (DateTime.now().millisecondsSinceEpoch < c.ownUntil) {
+          AppLog.add('STB', 'notify 2002 من الترتيب اللي لسه خالص — القايمة اتحدّثت خلاص، مش هقراها تاني');
+          return;
+        }
         _rxFresh = false; // chedit9: القايمة اتغيرت على الريسيفر — أي تعديل لازم يقرا الأول
         _last2002 = DateTime.now().millisecondsSinceEpoch;
         if (c.quiet > 0) {
@@ -3908,8 +4035,18 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     });
     try {
       final i = await c.connect();
+      if (quiet && expectSn.isNotEmpty && i.serial.isNotEmpty && i.serial != expectSn) {
+        // chapply: العنوان ده عليه ريسيفر تاني — منتصلش بيه من نفسنا
+        AppLog.add('STB', 'اتصال تلقائي: $ip عليه ريسيفر تاني (${i.model}) — مش هتصل بيه');
+        _snMismatch = true;
+        await c.disconnect();
+        if (mounted) setState(() => busy = false);
+        return;
+      }
       gm = c;
       Store.receiverIp = ip;
+      autoNote = '';
+      unawaited(stbLastSave(ip, i.serial, i.model));
       unawaited(KnownStb.put(ip, i.model)); // v7: علشان صفحة الشبكة تعرضه «رسيفر» مش «أندرويد»
       found.clear();
       final before = cur;
@@ -3931,8 +4068,9 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       if (view == 1) _armJump();
       if (view != 0) _maybeRefresh();
     } catch (e) {
-      msg = 'فشل الاتصال: $e';
-      AppLog.add('STB', 'connect fail $e');
+      msg = quiet ? '' : 'فشل الاتصال: $e';
+      AppLog.add('STB', '${quiet ? 'اتصال تلقائي: ' : ''}connect fail $e');
+      if (quiet) unawaited(c.disconnect().catchError((_) {}));
     }
     if (mounted) setState(() => busy = false);
   }
@@ -3955,7 +4093,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
           final i = _shown().indexWhere((c) => c.id == got);
           if (i >= 0) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) chJumpToRow(_chSc, i == 0 ? _chRowPlay : _chRow0, _chRowPlay, i, guess: 58, count: _shown().length);
+              if (mounted) chJumpToRow(_chSc, i == 0 ? _chRowPlay : _chRow0, _chRowPlay, i, guess: 56, count: _shown().length);
             });
           }
         }
@@ -4045,7 +4183,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       return;
     }
     final old = channels.isEmpty ? const <StbChannel>[] : _shown();
-    final h = chRowHeightOf(_chSc) ?? 58;
+    final h = chRowHeightOf(_chSc) ?? 56;
     final px = _chSc.hasClients ? _chSc.position.pixels : 0.0;
     setState(() {
       channels = got;
@@ -4171,7 +4309,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     AppLog.add('STB', 'بروح للقناة الشغالة: صف ${i + 1}'); // chsearch2
     AppLog.flush(sync: true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) chJumpToRow(_chSc, i == 0 ? _chRowPlay : _chRow0, _chRowPlay, i, guess: 58, count: _shown().length);
+      if (mounted) chJumpToRow(_chSc, i == 0 ? _chRowPlay : _chRow0, _chRowPlay, i, guess: 56, count: _shown().length);
     });
   }
 
@@ -4231,6 +4369,15 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   }
 
   bool _onListNote(ScrollNotification n) {
+    // sortfix P3: سكرول القايمة لتحت بيطيّ الهيدر (فوق 48)، والرجوع لفوق بيرجّعه (تحت 4)
+    if (view == 1) {
+      final px = n.metrics.pixels;
+      if (px > 48 && !kChChromeHidden.value) {
+        kChChromeHidden.value = true;
+      } else if (px <= 4 && kChChromeHidden.value) {
+        kChChromeHidden.value = false;
+      }
+    }
     _chWatch.note(n);
     if (n is ScrollStartNotification) _scrolling = true;
     if (n is ScrollEndNotification) {
@@ -4245,9 +4392,16 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     return false;
   }
 
+  /// sortfix: صفحة الترتيب بتسلّم القايمة اللي اتأكدت منها (من غير قراية كاملة تانية من الريسيفر)
+  void _gotList(List<StbChannel> full) {
+    if (!mounted || full.isEmpty) return;
+    AppLog.add('STB', 'القنوات: خدت القايمة من صفحة الترتيب (${full.length} قناة) — من غير ما أقرا الريسيفر تاني');
+    _applyFresh(full);
+  }
+
   void _openOrganizer() async {
     if (gm == null || !await _ensureFresh() || !mounted) return;
-    Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, playingId: playingId, onChanged: loadChannels)));
+    Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, playingId: playingId, onChanged: loadChannels, onList: _gotList)));
   }
 
   Future<void> key(int k) async {
@@ -4420,6 +4574,14 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   Widget build(BuildContext context) {
     super.build(context);
     return Column(children: [
+      ValueListenableBuilder<bool>(
+        valueListenable: kChChromeHidden,
+        builder: (c, hide, _) => AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          clipBehavior: Clip.hardEdge,
+          child: (hide && view == 1)
+              ? const SizedBox.shrink()
+              : Column(mainAxisSize: MainAxisSize.min, children: [
       _header(),
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
@@ -4436,6 +4598,14 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             onSelectionChanged: (s) {
               HapticFeedback.selectionClick();
               setState(() => view = s.first);
+              // sortfix P3: الهيدر بيظهر تاني لما تسيب تبويب القنوات، ولو رجعتله والقايمة فوق بيظهر
+              if (s.first != 1) {
+                kChChromeHidden.value = false;
+              } else {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && _chSc.hasClients && _chSc.position.pixels <= 4) kChChromeHidden.value = false;
+                });
+              }
               if (view == 1) {
                 AppLog.add('STB', 'فتحت «القنوات» (${channels.length} قناة)');
                 AppLog.flush(sync: true); // chsearch2
@@ -4453,6 +4623,9 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
               }
             },
           ),
+        ),
+      ),
+              ]),
         ),
       ),
       Expanded(
@@ -4515,7 +4688,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
                   textDirection: TextDirection.ltr,
                   child: Text('${gm?.host}${(gm?.info?.serial ?? '').isEmpty ? '' : ' • S/N ${gm!.info!.serial}'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: kGold)),
                 ),
-              if (!on || msg.isNotEmpty) Text(msg.isEmpty ? 'Qmax • بروتوكول G-MScreen' : msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted)),
+              if (!on || msg.isNotEmpty) Text(msg.isEmpty ? (autoNote.isNotEmpty ? '$autoNote${stbLastRead()?.model.isNotEmpty == true ? ' • ${stbLastRead()!.model}' : ''}' : 'Qmax • بروتوكول G-MScreen') : msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted)),
             ]),
           ),
           if (busy) const Padding(padding: EdgeInsets.all(8), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
@@ -4663,10 +4836,125 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       );
 
   /// chedit9: الأقمار فوق القايمة — كل قمر بعدد قنواته (التلفزيون أو الراديو حسب اللي فاتح). ضغطة طويلة = الترددات
-  Widget _satRow() {
+  /// sortfix: قايمة الأقمار المنسدلة — كل الأقمار + المفضلة (☆) + «سمّي الأقمار»
+  Future<void> _satSheet(List<(StbSat, int)> rows, int total) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kSurface,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (c) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.6,
+        builder: (c, sc) => StatefulBuilder(
+          builder: (c, setS) => ListView(controller: sc, children: [
+            SectionTitle('الأقمار (${rows.length})', icon: Icons.satellite_alt_rounded),
+            ListTile(
+              leading: const Icon(Icons.public_rounded, color: kGold),
+              title: const Text('كل الأقمار'),
+              trailing: Text('$total قناة', style: const TextStyle(fontSize: 12, color: kMuted)),
+              selected: satF == null,
+              selectedTileColor: kGold.withValues(alpha: 0.12),
+              onTap: () {
+                Navigator.pop(c);
+                _pickSat(null);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_rounded, color: kGold),
+              title: const Text('سمّي الأقمار'),
+              subtitle: const Text('غيّر أسامي الأقمار في التطبيق بس', style: TextStyle(fontSize: 11, color: kMuted)),
+              onTap: () {
+                Navigator.pop(c);
+                _renameAllSats(rows);
+              },
+            ),
+            for (final r in rows)
+              ListTile(
+                leading: IconButton(
+                  tooltip: _satFavIdx.contains(r.$1.index) ? 'شيل من المفضلة' : 'حط في المفضلة',
+                  icon: Icon(_satFavIdx.contains(r.$1.index) ? Icons.star_rounded : Icons.star_outline_rounded, color: kGold),
+                  onPressed: () async {
+                    await _toggleSatFav(r.$1.index);
+                    setS(() {});
+                  },
+                ),
+                title: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Align(alignment: Alignment.centerLeft, child: Text('${_satLabel(r.$1)}${r.$1.pos.isEmpty ? '' : '  ${r.$1.pos}'}'))),
+                subtitle: _satNames.containsKey(r.$1.index) ? Text('الأصلي: ${r.$1.name}', style: const TextStyle(fontSize: 11, color: kMuted)) : null,
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Text(r.$2 == 0 ? 'مفيش قنوات' : '${r.$2} قناة', style: TextStyle(color: r.$2 == 0 ? kMuted : null, fontSize: 12)),
+                  if (gm != null)
+                    IconButton(tooltip: 'الترددات', icon: const Icon(Icons.info_outline_rounded, size: 20), onPressed: () => showTpsSheet(c, gm!, channels, r.$1)),
+                ]),
+                selected: satF?.index == r.$1.index,
+                selectedTileColor: kGold.withValues(alpha: 0.12),
+                onTap: r.$2 == 0 && satF?.index != r.$1.index
+                    ? null
+                    : () {
+                        Navigator.pop(c);
+                        _pickSat(r.$1);
+                      },
+                onLongPress: () async {
+                  if (await _renameSat(r.$1)) setS(() {});
+                },
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// sortfix: تسمية كل الأقمار ورا بعض (✎ جنب كل قمر)
+  Future<void> _renameAllSats(List<(StbSat, int)> rows) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kSurface,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (c) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.7,
+        builder: (c, sc) => StatefulBuilder(
+          builder: (c, setS) => ListView(controller: sc, children: [
+            SectionTitle('سمّي الأقمار', icon: Icons.edit_rounded),
+            const Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Text('الاسم ده في التطبيق بس — على التلفزيون هيفضل القديم', style: TextStyle(fontSize: 12, color: kMuted))),
+            for (final r in rows)
+              ListTile(
+                leading: const Icon(Icons.satellite_alt_rounded, color: kGold),
+                title: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Align(alignment: Alignment.centerLeft, child: Text('${_satLabel(r.$1)}${r.$1.pos.isEmpty ? '' : '  ${r.$1.pos}'}'))),
+                subtitle: _satNames.containsKey(r.$1.index) ? Text('الأصلي: ${r.$1.name}', style: const TextStyle(fontSize: 11, color: kMuted)) : null,
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Text('${r.$2} قناة', style: const TextStyle(fontSize: 12, color: kMuted)),
+                  IconButton(
+                      tooltip: 'غيّر الاسم',
+                      icon: const Icon(Icons.edit_rounded, size: 20, color: kGold),
+                      onPressed: () async {
+                        if (await _renameSat(r.$1)) setS(() {});
+                      }),
+                ]),
+                onLongPress: () async {
+                  if (await _renameSat(r.$1)) setS(() {});
+                },
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// sortfix P3: شرائح الأقمار بس (من غير الـListView) — بتتركب مع الفلاتر في صف واحد
+  List<Widget> _satChips() {
     final list = channels.where((c) => c.radio == radio).toList();
     final rows = chSatCounts(list, _sats).where((r) => r.$2 > 0 || satF?.index == r.$1.index).toList();
-    if (rows.length < 2 && satF == null) return const SizedBox.shrink();
+    if (rows.length < 2 && satF == null) return [];
+    final favs = _satFavIdx;
+    final byIdx = {for (final r in rows) r.$1.index: r};
     Widget chip(String t, int n, bool on, VoidCallback tap, {VoidCallback? long}) => Padding(
           padding: const EdgeInsetsDirectional.only(end: 6),
           child: GestureDetector(
@@ -4681,12 +4969,93 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             ),
           ),
         );
+    // sortfix: الصف فيه المختار + المفضلة بس — الباقي من المنسدلة (ضغطة طويلة على قمر = تسميته)
+    final shown = <Widget>[
+      Padding(
+        padding: const EdgeInsetsDirectional.only(end: 6),
+        child: ChoiceChip(
+          avatar: const Icon(Icons.satellite_alt_rounded, size: 16, color: kGold),
+          label: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text('كل الأقمار (${list.length})', style: TextStyle(fontSize: 12.5, color: satF == null ? Colors.black : null, fontWeight: satF == null ? FontWeight.w700 : null)),
+            Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: satF == null ? Colors.black : kGold),
+          ]),
+          selected: satF == null,
+          selectedColor: kGold,
+          showCheckmark: false,
+          onSelected: (_) => _satSheet(rows, list.length),
+        ),
+      ),
+    ];
+    if (satF != null && !favs.contains(satF!.index) && byIdx[satF!.index] != null) {
+      final r = byIdx[satF!.index]!;
+      shown.add(chip(_satLabel(r.$1), r.$2, true, () {}, long: () async {
+        if (await _renameSat(r.$1)) setState(() {});
+      }));
+    }
+    for (final fi in favs) {
+      final r = byIdx[fi];
+      if (r == null) continue;
+      shown.add(chip(_satLabel(r.$1), r.$2, satF?.index == fi, () => _pickSat(r.$1), long: () async {
+        if (await _renameSat(r.$1)) setState(() {});
+      }));
+    }
+    return shown;
+  }
+
+  /// sortfix P3: شرائح الفلاتر (تلفزيون/المفضلة/HD/مفتوحة/مجموعات) — بتتركب بعد الأقمار في نفس الصف
+  List<Widget> _filterChips() => [
+        _filterChip(radio ? 'راديو' : 'تلفزيون', true, (_) => setState(() => radio = !radio), icon: radio ? Icons.radio_rounded : Icons.tv_rounded),
+        _filterChip('المفضلة', favOnly, (v) => setState(() => favOnly = v), icon: Icons.star_rounded),
+        _filterChip('HD', hdOnly, (v) => setState(() => hdOnly = v)),
+        _filterChip('مفتوحة', ftaOnly, (v) => setState(() => ftaOnly = v), icon: Icons.lock_open_rounded),
+        if (gm != null && channels.isNotEmpty)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 6),
+            child: ActionChip(
+              avatar: const Icon(Icons.checklist_rounded, size: 18, color: kGold),
+              label: const Text('اختار / نقل / مسح'),
+              onPressed: () async {
+                if (!await _ensureFresh() || !mounted) return;
+                final sh = _shown();
+                Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => ChannelOrganizerPage(
+                              gm: gm!,
+                              channels: channels,
+                              radio: radio,
+                              onChanged: loadChannels,
+                              onList: _gotList,
+                              playingId: playingId,
+                              select: true,
+                              preselect: (q.trim().isEmpty && !favOnly && group == null && !hdOnly && !ftaOnly) ? const {} : {for (final c in sh) c.id},
+                            )));
+              },
+            ),
+          ),
+        for (final g in StbPrefs.groups) _filterChip(g.name, group == g.name, (v) => setState(() => group = v ? g.name : null), icon: Icons.folder_special_rounded),
+        ActionChip(
+          avatar: const Icon(Icons.create_new_folder_rounded, size: 18),
+          label: const Text('المجموعات'),
+          onPressed: () async {
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => StbGroupsPage(channels: channels)));
+            if (group != null && !StbPrefs.groups.any((g) => g.name == group)) group = null;
+            if (mounted) setState(() {});
+          },
+        ),
+      ];
+
+  /// sortfix P3: صف واحد فيه الأقمار + الفلاتر (بدل صفين)
+  Widget _chipBar() {
+    if (channels.isEmpty) return const SizedBox.shrink();
+    final sats = _satChips();
+    final filters = _filterChips();
     return SizedBox(
       height: 44,
       child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 12), children: [
-        chip('كل الأقمار', list.length, satF == null, () => _pickSat(null)),
-        for (final r in rows)
-          chip(r.$1.name, r.$2, satF?.index == r.$1.index, () => _pickSat(r.$1), long: gm == null ? null : () => showTpsSheet(context, gm!, channels, r.$1)),
+        ...sats,
+        if (sats.isNotEmpty && filters.isNotEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 12, horizontal: 2), child: VerticalDivider(width: 1)),
+        ...filters,
       ]),
     );
   }
@@ -4700,10 +5069,10 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             : (_listAt > 0 ? 'آخر تحديث من الريسيفر: ${chStamp(_listAt)}' : '');
     if (t.isEmpty) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 8, 2),
+      padding: const EdgeInsets.fromLTRB(16, 2, 8, 0),
       child: Row(children: [
         if (_bgLoad) const Padding(padding: EdgeInsetsDirectional.only(end: 6), child: SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: kGold))),
-        Expanded(child: Text(t, style: TextStyle(fontSize: 11, color: _fromSaved || _bgLoad ? kGold : kMuted))),
+        Expanded(child: Text(t, style: TextStyle(fontSize: 10.5, color: _fromSaved || _bgLoad ? kGold : kMuted))),
         if (!_bgLoad && !busy && connected)
           IconButton(
             visualDensity: VisualDensity.compact,
@@ -4712,6 +5081,57 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             icon: const Icon(Icons.refresh_rounded, color: kMuted),
             onPressed: () => loadChannels(quiet: true),
           ),
+      ]),
+    );
+  }
+
+  /// sortfix P3: «آخر قنوات» + «كمّل على الموبايل» في صف واحد (كمّل أول شريحة)
+  Widget _recentRow() {
+    final lp = _lastPlay();
+    final recents = [for (final r in StbPrefs.recent.where((r) => r.radio == radio)) r];
+    if (lp == null && recents.isEmpty) return const SizedBox.shrink();
+    return SizedBox(
+      height: 44,
+      child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 12), children: [
+        if (recents.isNotEmpty) const Padding(padding: EdgeInsets.only(top: 12, left: 6, right: 6), child: Text('آخر قنوات:', style: TextStyle(fontSize: 12, color: kMuted))),
+        if (lp != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 6),
+            child: ActionChip(
+              avatar: const Icon(Icons.play_circle_fill_rounded, size: 18, color: kGold),
+              label: Text('كمّل: ${lp.name}', style: const TextStyle(fontSize: 12)),
+              onPressed: () => watch(channels.where((c) => c.id == lp.id && c.radio == lp.radio).firstOrNull ?? StbChannel(lp.id, lp.name, lp.radio, 0, const {})),
+            ),
+          ),
+        for (final r in recents)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 6),
+            child: ActionChip(
+              label: Text(r.name, style: TextStyle(fontSize: 12, color: r.id == playingId ? kGold : null)),
+              onPressed: () => _zapTo(channels.where((c) => c.id == r.id && c.radio == r.radio).firstOrNull ?? StbChannel(r.id, r.name, r.radio, 0, const {})),
+            ),
+          ),
+      ]),
+    );
+  }
+
+  /// sortfix P3: سطر التلميح بيظهر أول مرة بس (× بتخفيه على طول)
+  Widget _hintLine() {
+    if (Store.p.getBool('stb_ch_hint') ?? false) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 8, 4),
+      child: Row(children: [
+        const Expanded(child: Text('دوسة = على التلفزيون • ▶ = على الموبايل • ضغطة طويلة = خيارات ومجموعات', style: TextStyle(fontSize: 11, color: kMuted))),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          iconSize: 16,
+          tooltip: 'إخفاء التلميح',
+          icon: const Icon(Icons.close_rounded, color: kMuted),
+          onPressed: () async {
+            await Store.p.setBool('stb_ch_hint', true);
+            if (mounted) setState(() {});
+          },
+        ),
       ]),
     );
   }
@@ -4741,88 +5161,21 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
           onChanged: (v) => setState(() => q = v),
         ),
       ),
-      if (channels.isNotEmpty) _satRow(),
-      SizedBox(
-        height: 40,
-        child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 12), children: [
-          _filterChip(radio ? 'راديو' : 'تلفزيون', true, (_) => setState(() => radio = !radio), icon: radio ? Icons.radio_rounded : Icons.tv_rounded),
-          _filterChip('المفضلة', favOnly, (v) => setState(() => favOnly = v), icon: Icons.star_rounded),
-          _filterChip('HD', hdOnly, (v) => setState(() => hdOnly = v)),
-          _filterChip('مفتوحة', ftaOnly, (v) => setState(() => ftaOnly = v), icon: Icons.lock_open_rounded),
-          if (gm != null && channels.isNotEmpty)
-            Padding(
-              padding: const EdgeInsetsDirectional.only(end: 6),
-              child: ActionChip(
-                avatar: const Icon(Icons.checklist_rounded, size: 18, color: kGold),
-                label: const Text('اختار / نقل / مسح'),
-                onPressed: () async {
-                  if (!await _ensureFresh() || !mounted) return;
-                  final sh = _shown();
-                  Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                          builder: (_) => ChannelOrganizerPage(
-                                gm: gm!,
-                                channels: channels,
-                                radio: radio,
-                                onChanged: loadChannels,
-                                playingId: playingId,
-                                select: true,
-                                // v-ch2: لو في بحث أو فلتر شغال (HD، مفتوحة…)، القنوات الظاهرة بتبقى متحددة على طول
-                                // chedit9: القمر بقى طريقة عرض (مش فلتر) فمش بيحدد قنواته لوحده
-                                preselect: (q.trim().isEmpty && !favOnly && group == null && !hdOnly && !ftaOnly) ? const {} : {for (final c in sh) c.id},
-                              )));
-                },
-              ),
-            ),
-          for (final g in StbPrefs.groups) _filterChip(g.name, group == g.name, (v) => setState(() => group = v ? g.name : null), icon: Icons.folder_special_rounded),
-          ActionChip(
-            avatar: const Icon(Icons.create_new_folder_rounded, size: 18),
-            label: const Text('المجموعات'),
-            onPressed: () async {
-              await Navigator.push(context, MaterialPageRoute(builder: (_) => StbGroupsPage(channels: channels)));
-              if (group != null && !StbPrefs.groups.any((g) => g.name == group)) group = null;
-              if (mounted) setState(() {});
-            },
-          ),
-        ]),
+      if (channels.isNotEmpty) _chipBar(),
+      ValueListenableBuilder<bool>(
+        valueListenable: kChChromeHidden,
+        builder: (c, hide, _) => AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          clipBehavior: Clip.hardEdge,
+          child: hide
+              ? const SizedBox.shrink()
+              : Column(mainAxisSize: MainAxisSize.min, children: [
+                  if (q.isEmpty && connected) _recentRow(),
+                  if (channels.isNotEmpty) _listStamp(),
+                  if (channels.isNotEmpty) _hintLine(),
+                ]),
+        ),
       ),
-      if (q.isEmpty && connected && _lastPlay() != null)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-          child: Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: ActionChip(
-              avatar: const Icon(Icons.play_circle_fill_rounded, size: 18, color: kGold),
-              label: Text('كمّل على الموبايل: ${_lastPlay()!.name}', style: const TextStyle(fontSize: 12)),
-              onPressed: () {
-                final r = _lastPlay()!;
-                watch(channels.where((c) => c.id == r.id && c.radio == r.radio).firstOrNull ?? StbChannel(r.id, r.name, r.radio, 0, const {}));
-              },
-            ),
-          ),
-        ),
-      if (q.isEmpty && StbPrefs.recent.isNotEmpty && connected)
-        SizedBox(
-          height: 44,
-          child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 12), children: [
-            const Padding(padding: EdgeInsets.only(top: 12, left: 6, right: 6), child: Text('آخر قنوات:', style: TextStyle(fontSize: 12, color: kMuted))),
-            for (final r in StbPrefs.recent.where((r) => r.radio == radio))
-              Padding(
-                padding: const EdgeInsetsDirectional.only(end: 6),
-                child: ActionChip(
-                  label: Text(r.name, style: TextStyle(fontSize: 12, color: r.id == playingId ? kGold : null)),
-                  onPressed: () => _zapTo(channels.where((c) => c.id == r.id && c.radio == r.radio).firstOrNull ?? StbChannel(r.id, r.name, r.radio, 0, const {})),
-                ),
-              ),
-          ]),
-        ),
-      if (channels.isNotEmpty) _listStamp(),
-      if (channels.isNotEmpty)
-        const Padding(
-          padding: EdgeInsets.fromLTRB(16, 0, 16, 4),
-          child: Text('دوسة = على التلفزيون • ▶ = على الموبايل • ضغطة طويلة = خيارات ومجموعات', style: TextStyle(fontSize: 11, color: kMuted)),
-        ),
       Expanded(
         child: channels.isEmpty
             ? EmptyState(
@@ -4831,7 +5184,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
                 action: busy ? null : FilledButton.icon(onPressed: loadChannels, icon: const Icon(Icons.download_rounded), label: const Text('حمّل القنوات')),
               )
             : shown.isEmpty
-                ? EmptyState(icon: (busy || _bgLoad) ? Icons.downloading_rounded : Icons.search_off_rounded, title: (busy || _bgLoad) ? 'بحمّل قنوات ${satF?.name ?? ''}…' : 'مفيش قنوات بالفلتر ده')
+                ? EmptyState(icon: (busy || _bgLoad) ? Icons.downloading_rounded : Icons.search_off_rounded, title: (busy || _bgLoad) ? 'بحمّل قنوات ${satF == null ? '' : _satLabel(satF!)}…' : 'مفيش قنوات بالفلتر ده')
                 : NotificationListener<ScrollNotification>(
                   onNotification: _onListNote,
                   child: ListView.builder(
@@ -4849,50 +5202,58 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
 
   /// صف قناة في قايمة القنوات — [proto] = الصف النموذجي (من غير keys) اللي بيحدد طول كل الصفوف
   Widget _chRowW(StbChannel ch, int i, Set<String> f, {bool proto = false}) {
-                      final on = !proto && ch.id == playingId;
-                      final isFav = f.contains(ch.id) || ch.fav;
-                      return Container(
-                        key: proto ? null : on ? _chRowPlay : (i == 0 ? _chRow0 : null),
-                        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: on ? kGold.withValues(alpha: 0.12) : kSurface,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: on ? kGold : kLine, width: on ? 1.5 : 1),
-                        ),
-                        child: ListTile(
-                          dense: true,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                          leading: Container(
-                            width: 44,
-                            alignment: Alignment.center,
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(10)),
-                            child: Text('${ch.index + 1}', style: TextStyle(fontWeight: FontWeight.w700, color: on ? kGold : Colors.white70, fontSize: 12)),
-                          ),
-                          title: Row(children: [
-                            Flexible(child: Text(ch.name, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: on ? kGold : null, fontWeight: on ? FontWeight.w700 : FontWeight.w500))),
-                            if (ch.hd) const Badge2('HD'),
-                            if (ch.scrambled) const Badge2('مشفرة', color: kBad),
-                            if (ch.locked) const Padding(padding: EdgeInsetsDirectional.only(start: 4), child: Icon(Icons.lock_rounded, size: 14, color: kMuted)),
-                            if (on) const Badge2('شغالة'), // chsearch2: جوه السطر (مش سطر تاني) علشان كل الصفوف بنفس الطول
-                          ]),
-                          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              icon: Icon(isFav ? Icons.star_rounded : Icons.star_outline_rounded, color: kGold),
-                              onPressed: () => toggleFav(ch.id),
-                            ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.play_circle_outline_rounded, color: kMuted),
-                              tooltip: 'اتفرج على الموبايل',
-                              onPressed: () => watch(ch),
-                            ),
-                          ]),
-                          onLongPress: () => _details(ch),
-                          onTap: () => _zapTo(ch),
-                        ),
-                      );
+    final on = !proto && ch.id == playingId;
+    final isFav = f.contains(ch.id) || ch.fav;
+    // sortfix P3: صف ثابت 56 (كان ~76) — رقم أصغر + نفس النجمة و ▶ والشارات
+    return SizedBox(
+      height: 56,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        child: Material(
+          key: proto ? null : on ? _chRowPlay : (i == 0 ? _chRow0 : null),
+          color: on ? kGold.withValues(alpha: 0.12) : kSurface,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: on ? kGold : kLine, width: on ? 1.5 : 1)),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => _zapTo(ch),
+            onLongPress: () => _details(ch),
+            child: Row(children: [
+              Container(
+                width: 32,
+                margin: const EdgeInsetsDirectional.only(start: 8),
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(8)),
+                child: Text('${ch.index + 1}', style: TextStyle(fontWeight: FontWeight.w700, color: on ? kGold : Colors.white70, fontSize: 12)),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Row(children: [
+                  Flexible(child: Text(ch.name, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: on ? kGold : null, fontWeight: on ? FontWeight.w700 : FontWeight.w500))),
+                  if (ch.hd) const Badge2('HD'),
+                  if (ch.scrambled) const Badge2('مشفرة', color: kBad),
+                  if (ch.locked) const Padding(padding: EdgeInsetsDirectional.only(start: 4), child: Icon(Icons.lock_rounded, size: 14, color: kMuted)),
+                  if (on) const Badge2('شغالة'),
+                ]),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 20,
+                icon: Icon(isFav ? Icons.star_rounded : Icons.star_outline_rounded, color: kGold),
+                onPressed: () => toggleFav(ch.id),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 20,
+                icon: const Icon(Icons.play_circle_outline_rounded, color: kMuted),
+                tooltip: 'اتفرج على الموبايل',
+                onPressed: () => watch(ch),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
   }
 
   void _details(StbChannel ch) {
@@ -5036,7 +5397,19 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     );
     if (target == null || !mounted) return;
     try {
-      await gm!.moveChannel(ch, target);
+      // sortfix: حركة واحدة زي الأول — إلا النقل لأول القايمة (الحالة الوحيدة اللي اتأكد فشلها): حركات لتحت
+      final cur = channels.where((c) => c.radio == ch.radio).toList();
+      final steps = (chIdx(cur, target) == 0 && chIdx(cur, ch) > 0) ? chDownStepsForUp(cur, ch, target) : [(ch, target)];
+      if (steps.length > 200) {
+        if (mounted) toast(context, 'دي نقلة كبيرة (${steps.length} حركة لتحت) — استخدم صفحة «الترتيب» أحسن، فيها تقدّم وإلغاء');
+        return;
+      }
+      if (steps.length > 20 && mounted && !await confirm(context, 'هنقل «${ch.name}» لأول القايمة بـ ${steps.length} حركة لتحت (${chMovesEta(steps.length)}). تكمل؟')) return;
+      AppLog.add('SORT', 'نقل من القنوات: «${ch.name}» لمكان «${target.name}» • ${steps.length} أمر${steps.length > 1 ? ' (لأول القايمة: لتحت بس)' : ''}');
+      for (var k = 0; k < steps.length; k++) {
+        if (k > 0) await Future.delayed(const Duration(milliseconds: 300));
+        await gm!.moveChannel(steps[k].$1, steps[k].$2);
+      }
       if (mounted) toast(context, 'اتبعت — بحدّث القايمة وبص على الترتيب');
       await Future.delayed(const Duration(milliseconds: 900));
       await loadChannels();
@@ -5054,7 +5427,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
         if (!mounted) return;
         if (channels.isEmpty) return toast(context, 'الريسيفر ده مبيرجّعش أنواع ترتيب. حدّث القنوات الأول وبعدين رتّب بالتطبيق');
         toast(context, 'الريسيفر ده مبيرجّعش أنواع ترتيب — فتحتلك ترتيب التطبيق (أبجدي / تصنيفات / قمر قمر)');
-        await Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, playingId: playingId, onChanged: loadChannels)));
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: gm!, channels: channels, radio: radio, playingId: playingId, onChanged: loadChannels, onList: _gotList)));
         return;
       }
       if (!mounted) return;
@@ -5716,6 +6089,73 @@ bool chMoveLanded(List<StbChannel> got, StbChannel moved, StbChannel target, {re
 
 List<StbChannel> chReorderLike(List<StbChannel> got, List<StbChannel> want) => chOrderByIds(got, [for (final w in want) w.id]);
 
+// ---------- sortfix: الحركات زي الأول (1005 بـ MoveToPosition = القناة الهدف) ----------
+// الدليل النهائي 6 ديسمبر: الطلوع خطوة بيشتغل (zc5j: 241→240 «مطابقة بالظبط»)، والنزول بيشتغل (jake: 236→237).
+// الفشل الوحيد المؤكد: نقل قناة لأول القايمة (fl2a: Al-Majd3 من 200 لمكان أول قناة — متغيرتش).
+// → أي حركة هدفها index 0 بتتخطط لتحت بس (القنوات اللي فوقها بتنزل لمكانها واحدة ورا التانية).
+// → لو أول حركة مااتطبقتش، منوقفش: نعيد التخطيط لتحت بس من القايمة الحقيقية ونكمل.
+// → لو ده حصل مرتين للريسيفر ده، كل خططه بعد كده بتبقى لتحت بس (الطلوع مش موثوق فيه هنا).
+/// عبّر عن طلوع [m] لمكان [t] بحركات لتحت بس: كل قناة بينهم بتنزل لمكان [m] الحالي، من الأقرب لـ[m] للأبعد
+/// (بالترتيب ده القنوات اللي في النص بتحافظ على ترتيبها — العكس كان هيقلبها)
+List<(StbChannel, StbChannel)> chDownStepsForUp(List<StbChannel> cur, StbChannel m, StbChannel t) {
+  final j = chIdx(cur, m), i = chIdx(cur, t);
+  if (i < 0 || j < 0 || j <= i) return [(m, t)];
+  final sim = [...cur];
+  final steps = <(StbChannel, StbChannel)>[];
+  for (var k = j - 1; k >= i; k--) {
+    final mid = cur[k];
+    steps.add((mid, m));
+    final c = sim.removeAt(chIdx(sim, mid));
+    sim.insert(chIdx(sim, m) + 1, c); // بتنزل لمكان m: m بتطلع خطوة
+  }
+  return steps;
+}
+
+/// كام مرة احتاج الريسيفر ده خطة لتحت بس بعد ما أول حركة مااتطبقتش
+String chUpBadKey(GmClient g) => 'stb_upbad_${g.info?.serial ?? g.host}';
+int chUpBadCount(GmClient g) => int.tryParse(Store.p.getString(chUpBadKey(g)) ?? '') ?? 0;
+
+/// التخطيط الآمن: الأقصر (لفوق/لتحت زي الأول)، بس النقل لأول القايمة لتحت بس، ولو الطلوع خذلنا مرتين → كله لتحت بس
+List<(StbChannel, StbChannel)> chPlanMovesSafe(GmClient g, List<StbChannel> orig, List<StbChannel> plan) {
+  if (chUpBadCount(g) >= 2) return chPlanMovesDown(orig, plan);
+  final up = chPlanMoves(orig, plan);
+  if (up.any((m) => chIdx(orig, m.$2) == 0)) return chPlanMovesDown(orig, plan); // هدفها أول القايمة
+  final down = chPlanMovesDown(orig, plan);
+  return down.length < up.length ? down : up;
+}
+
+/// الصفحات (100 قناة لكل صفحة FromIndex/ToIndex) اللي بتغطي الأماكن من [lo] لـ[hi] — [total] = عدد القنوات كله
+List<(int, int)> chPagesFor(int lo, int hi, int total, {int page = 100}) {
+  if (total <= 0 || hi < lo) return [];
+  lo = lo.clamp(0, total - 1);
+  hi = hi.clamp(0, total - 1);
+  return [for (var f = (lo ~/ page) * page; f <= hi; f += page) (f, min(f + page - 1, total - 1))];
+}
+
+/// دمج الصفحات اللي اتقرت في القايمة كلها. null = حاجة مش منطقية (عدد غلط / القنوات نفسها اختلفت) → قراية كاملة
+List<StbChannel>? chMergePages(List<StbChannel> full, List<((int, int), List<StbChannel>)> pages) {
+  if (pages.isEmpty) return null;
+  final out = [...full];
+  final before = <String, int>{}, after = <String, int>{};
+  for (final ((from, to), pg) in pages) {
+    if (from < 0 || to >= out.length || pg.length != to - from + 1) return null;
+    for (var k = from; k <= to; k++) {
+      final key = '${out[k].id}|${out[k].name}';
+      before[key] = (before[key] ?? 0) + 1;
+    }
+    for (final c in pg) {
+      final key = '${c.id}|${c.name}';
+      after[key] = (after[key] ?? 0) + 1;
+    }
+  }
+  if (!mapEquals(before, after)) return null; // الحركة جوه المدى: نفس القنوات بترتيب تاني
+  for (final ((from, to), pg) in pages) {
+    out.replaceRange(from, to + 1, pg);
+  }
+  return out;
+}
+
+
 // ---------- v-ch3: أدوات تحرير القنوات (تنظيف / تعريب / تنسيق / تصنيفات / وصفة) — حسابات بس، كله على الموبايل ----------
 // مفيش أي اتصال بالنت هنا: الشغل كله بين الموبايل والريسيفر على شبكة البيت، بالأوامر المعروفة (1001 / 1002 / 1005).
 
@@ -6190,7 +6630,10 @@ class ChApplyPlan {
   final List<String> wantTv, wantRadio; // الترتيب المطلوب (أرقام الريسيفر)
   final List<String> missing; // في الملف ومش لاقيها على الريسيفر
   final int matched, byName, extra, origCount;
-  const ChApplyPlan(this.del, this.ren, this.lockOn, this.lockOff, this.wantTv, this.wantRadio, this.missing, this.matched, this.byName, this.extra, this.origCount);
+  /// chapply: قنوات الريسيفر المتطابقة (من غير اللي هتتمسح) بترتيب الملف — الزيادة على الريسيفر مش فيها (بتفضل مكانها)
+  final List<StbChannel> orderTv, orderRadio;
+  const ChApplyPlan(this.del, this.ren, this.lockOn, this.lockOff, this.wantTv, this.wantRadio, this.missing, this.matched, this.byName, this.extra, this.origCount,
+      {this.orderTv = const [], this.orderRadio = const []});
   bool get empty => del.isEmpty && ren.isEmpty && lockOn.isEmpty && lockOff.isEmpty;
 }
 
@@ -6212,6 +6655,20 @@ ChApplyPlan chApplyFilePlan({required List<ChApplyCh> orig, required List<ChAppl
   for (final p in orig) {
     for (final c in rxBy['${p.radio ? 1 : 0}|${base(p.id)}'] ?? const <StbChannel>[]) {
       if (!used.contains(c) && _chApplyKey(c.name) == _chApplyKey(p.name)) {
+        m[p.uid] = c;
+        used.add(c);
+        break;
+      }
+    }
+  }
+  // chapply: نفس الرقم واسمها على الريسيفر = الاسم الجديد في الملف (اتسمّت قبل كده — «كمّل» بعد ما اتقطع)
+  final nowName = {for (final p in now) p.uid: _chApplyKey(p.name)};
+  for (final p in orig) {
+    if (m.containsKey(p.uid)) continue;
+    final nn = nowName[p.uid];
+    if (nn == null || nn.isEmpty) continue;
+    for (final c in rxBy['${p.radio ? 1 : 0}|${base(p.id)}'] ?? const <StbChannel>[]) {
+      if (!used.contains(c) && _chApplyKey(c.name) == nn) {
         m[p.uid] = c;
         used.add(c);
         break;
@@ -6246,6 +6703,7 @@ ChApplyPlan chApplyFilePlan({required List<ChApplyCh> orig, required List<ChAppl
   final delSet = del.toSet();
   final ren = <(StbChannel, String)>[], lockOn = <StbChannel>[], lockOff = <StbChannel>[], missing = <String>[];
   final wTv = <String>[], wRa = <String>[];
+  final oTv = <StbChannel>[], oRa = <StbChannel>[];
   for (final p in now) {
     final c = m[p.uid];
     if (c == null) {
@@ -6255,6 +6713,7 @@ ChApplyPlan chApplyFilePlan({required List<ChApplyCh> orig, required List<ChAppl
     if (p.name.trim().isNotEmpty && p.name.trim() != c.name.trim()) ren.add((c, p.name));
     if (p.lock != c.locked) (p.lock ? lockOn : lockOff).add(c);
     (p.radio ? wRa : wTv).add(c.id);
+    if (c.radio == p.radio) (p.radio ? oRa : oTv).add(c);
   }
   var extra = 0;
   for (final c in rx) {
@@ -6262,8 +6721,276 @@ ChApplyPlan chApplyFilePlan({required List<ChApplyCh> orig, required List<ChAppl
     extra++;
     (c.radio ? wRa : wTv).add(c.id);
   }
-  return ChApplyPlan(del, ren, lockOn, lockOff, wTv, wRa, missing, m.length, byName, extra, orig.length);
+  return ChApplyPlan(del, ren, lockOn, lockOff, wTv, wRa, missing, m.length, byName, extra, orig.length, orderTv: oTv, orderRadio: oRa);
 }
+
+// ---------------- chapply: «طبّق الملف على الريسيفر» — أقل حركات + مقارنة صح + ملخص ----------------
+
+/// حركة على الريسيفر بنفس طريقته: بيدوّر على أول قناة بالرقم ده (الناقلة والهدف)، يشيلها ويحطها مكان الهدف
+void chRxSimMove(List<StbChannel> sim, StbChannel m, StbChannel t) {
+  final from = sim.indexWhere((x) => x.id == m.id), to = sim.indexWhere((x) => x.id == t.id);
+  if (from < 0 || to < 0 || from == to) return;
+  final c = sim.removeAt(from);
+  sim.insert(to, c);
+}
+
+/// الريسيفر هيلاقي القناة دي نفسها بالرقم؟ (لو في قناة قبلها بنفس الرقم، الحركة هتروح للتانية)
+bool chRxUnique(List<StbChannel> sim, StbChannel c) => identical(sim.firstWhere((x) => x.id == c.id, orElse: () => c), c);
+
+/// الترتيب المطلوب للقايمة كلها: القنوات المتطابقة بترتيب الملف في نفس «الأماكن» اللي هي فيها دلوقتي،
+/// والقنوات الزيادة على الريسيفر (مش في الملف) بتفضل في مكانها بالظبط
+List<StbChannel> chTargetKeepExtras(List<StbChannel> cur, List<StbChannel> order) {
+  final inCur = Set<StbChannel>.identity()..addAll(cur);
+  final ord = [for (final c in order) if (inCur.contains(c)) c];
+  final s = Set<StbChannel>.identity()..addAll(ord);
+  final out = [...cur];
+  var k = 0;
+  for (var i = 0; i < out.length; i++) {
+    if (s.contains(cur[i])) out[i] = ord[k++];
+  }
+  return out;
+}
+
+/// أطول تسلسل متزايد (بالمكان في الترتيب المطلوب) — القنوات دي مش هتتحرك خالص
+Set<StbChannel> chLisKeep(List<StbChannel> cur, List<StbChannel> target) {
+  final rank = Map<StbChannel, int>.identity();
+  for (var i = 0; i < target.length; i++) {
+    rank[target[i]] = i;
+  }
+  final seq = [for (final c in cur) rank[c] ?? -1];
+  final tails = <int>[], tailIdx = <int>[], prev = List<int>.filled(seq.length, -1);
+  for (var i = 0; i < seq.length; i++) {
+    final v = seq[i];
+    if (v < 0) continue;
+    var lo = 0, hi = tails.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (tails[mid] < v) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo > 0) prev[i] = tailIdx[lo - 1];
+    if (lo == tails.length) {
+      tails.add(v);
+      tailIdx.add(i);
+    } else {
+      tails[lo] = v;
+      tailIdx[lo] = i;
+    }
+  }
+  final keep = Set<StbChannel>.identity();
+  var i = tailIdx.isEmpty ? -1 : tailIdx.last;
+  while (i >= 0) {
+    keep.add(cur[i]);
+    i = prev[i];
+  }
+  return keep;
+}
+
+class ChMinPlan {
+  final List<(StbChannel, StbChannel)> moves;
+  final List<StbChannel> skipped; // قنوات رقمها مكرر — الريسيفر ممكن يحرك التانية، فسيبناها مكانها
+  const ChMinPlan(this.moves, this.skipped);
+}
+
+/// أقل حركات: القنوات اللي في مكانها النسبي صح (LIS) مبتتحركش، وكل قناة تانية بحركة واحدة لجنب جارتها في الترتيب.
+/// طالعة لفوق → MoveToPosition = اللي المفروض بعدها • نازلة لتحت → MoveToPosition = اللي المفروض قبلها.
+/// [topGuard]: الحركة اللي هدفها أول القايمة (index 0) مبتتطبقش على H8 → بتتعمل بحركات لتحت بس.
+ChMinPlan chPlanMovesMin(List<StbChannel> cur, List<StbChannel> target, {bool topGuard = true}) {
+  final sim = [...cur];
+  final settled = chLisKeep(cur, target);
+  final moves = <(StbChannel, StbChannel)>[];
+  final skipped = <StbChannel>[];
+  int at(StbChannel c) => sim.indexWhere((x) => identical(x, c));
+  for (var r = 0; r < target.length; r++) {
+    final w = target[r];
+    if (settled.contains(w)) continue;
+    StbChannel? pred, succ;
+    for (var k = r - 1; k >= 0; k--) {
+      if (settled.contains(target[k])) {
+        pred = target[k];
+        break;
+      }
+    }
+    for (var k = r + 1; k < target.length; k++) {
+      if (settled.contains(target[k])) {
+        succ = target[k];
+        break;
+      }
+    }
+    final iw = at(w), ip = pred == null ? -1 : at(pred), iS = succ == null ? sim.length : at(succ);
+    if (iw > ip && iw < iS) {
+      settled.add(w); // في مكانها النسبي خلاص
+      continue;
+    }
+    if (!chRxUnique(sim, w)) {
+      skipped.add(w);
+      continue;
+    }
+    final step = <(StbChannel, StbChannel)>[];
+    if (iw > iS) {
+      // لازم تطلع لفوق قبل succ
+      StbChannel? t = succ;
+      if (!chRxUnique(sim, t!)) {
+        final alt = iS - 1;
+        t = alt > ip && alt >= 0 && !identical(sim[alt], w) && chRxUnique(sim, sim[alt]) ? sim[alt] : null;
+      }
+      if (t != null && topGuard && at(t) == 0) {
+        final ds = chDownStepsForUp(sim, w, t);
+        if (ds.every((m) => chRxUnique(sim, m.$1))) step.addAll(ds);
+      } else if (t != null) {
+        step.add((w, t));
+      }
+    } else {
+      // لازم تنزل لتحت بعد pred
+      StbChannel? t = pred;
+      if (!chRxUnique(sim, t!)) {
+        final alt = ip + 1;
+        t = alt < iS && alt < sim.length && !identical(sim[alt], w) && chRxUnique(sim, sim[alt]) ? sim[alt] : null;
+      }
+      if (t != null) step.add((w, t));
+    }
+    if (step.isEmpty) {
+      skipped.add(w);
+      continue;
+    }
+    for (final m in step) {
+      chRxSimMove(sim, m.$1, m.$2);
+      moves.add(m);
+    }
+    settled.add(w);
+  }
+  return ChMinPlan(moves, skipped);
+}
+
+/// المقارنة النهائية: ترتيب القنوات المتطابقة بس (بالرقم + الاسم). الزيادة على الريسيفر واللي مش لاقيينها مبتتحسبش.
+/// بيرجع (عدد الأماكن المختلفة، أول 5 «المكان X: المتوقع A، لقيت B»، كام قناة مش لاقيها)
+(int, List<String>, int) chOrderCheck(List<StbChannel> got, List<StbChannel> order, {Set<String> ignore = const {}}) {
+  String k(StbChannel c) => '${c.radio ? 1 : 0}|${c.id}|${c.name.trim()}';
+  final want = <String, int>{};
+  for (final c in order) {
+    if (ignore.contains(k(c))) continue;
+    want[k(c)] = (want[k(c)] ?? 0) + 1;
+  }
+  final left = Map<String, int>.from(want);
+  final sub = <(int, StbChannel)>[];
+  for (var i = 0; i < got.length; i++) {
+    final x = k(got[i]);
+    if ((left[x] ?? 0) > 0) {
+      left[x] = left[x]! - 1;
+      sub.add((i, got[i]));
+    }
+  }
+  final found = Map<String, int>.from(want);
+  for (final e in left.entries) {
+    found[e.key] = found[e.key]! - e.value;
+  }
+  final exp = <StbChannel>[];
+  for (final c in order) {
+    final x = k(c);
+    if ((found[x] ?? 0) > 0) {
+      found[x] = found[x]! - 1;
+      exp.add(c);
+    }
+  }
+  var bad = 0;
+  final first = <String>[];
+  for (var j = 0; j < sub.length && j < exp.length; j++) {
+    if (k(sub[j].$2) == k(exp[j])) continue;
+    bad++;
+    if (first.length < 5) first.add('المكان ${sub[j].$1 + 1}: المتوقع «${exp[j].name}»، لقيت «${sub[j].$2.name}»');
+  }
+  final missing = left.values.fold<int>(0, (a, b) => a + b);
+  return (bad, first, missing);
+}
+
+/// تقدير الوقت بالثواني (من السجلات: كل طلب ~0.7–1.3 ثانية، وقراية 4,764 قناة ~20 ثانية)
+int chApplyEtaSec({required int del, required int ren, required int lock, required int moves, required int total, bool sends = true}) {
+  final reads = (total / 240).ceil(); // قراية كاملة
+  var s = (del / 50).ceil() * 2 + ren * 1 + (lock / 50).ceil() * 2 + (moves * 1.1).ceil();
+  if (sends && del + ren + lock > 0) s += reads; // قراية بعد الإرسال
+  if (moves > 0) s += 4 + reads; // أول حركة + قراية نهائية
+  return s;
+}
+
+String chEtaText(int sec) => sec < 60 ? 'أقل من دقيقة' : 'حوالي ${(sec / 60).ceil()} دقيقة';
+
+/// الحاجات اللي اتغيرت في الملف ومينفعش تتبعت بالشبكة (بالفلاشة بس)
+List<String> chfNonNetworkChanges(ChFDoc orig, ChFDoc now) {
+  final out = <String>[];
+  final a = orig.satList(), b = now.satList();
+  if (a.length != b.length) {
+    out.add('عدد الأقمار اتغير (${a.length} ← ${b.length})');
+  }
+  var ren = 0, ord = 0;
+  final aBy = {for (final s in a) '${s.angle}|${s.dir}': s};
+  for (var i = 0; i < b.length; i++) {
+    final s = b[i];
+    if (i < a.length && a[i].name != s.name && '${a[i].angle}|${a[i].dir}' == '${s.angle}|${s.dir}') ren++;
+    if (i < a.length && '${a[i].angle}|${a[i].dir}' != '${s.angle}|${s.dir}' && aBy.containsKey('${s.angle}|${s.dir}')) ord++;
+  }
+  if (ren > 0) out.add('أسامي الأقمار ($ren)');
+  if (ord > 0) out.add('ترتيب الأقمار');
+  if (orig.tps.length != now.tps.length) {
+    out.add('الترددات (${orig.tps.length} ← ${now.tps.length})');
+  } else {
+    var t = 0;
+    for (var i = 0; i < now.tps.length; i++) {
+      if (now.tps[i].dirty || !listEquals(now.tps[i].raw, orig.tps[i].raw)) t++;
+    }
+    if (t > 0) out.add('الترددات ($t)');
+  }
+  final ob = <int, ChFProg>{for (final p in [...orig.tv, ...orig.radio]) p.uid: p};
+  var skip = 0, hide = 0;
+  for (final p in [...now.tv, ...now.radio]) {
+    final o = ob[p.uid];
+    if (o == null) continue;
+    if (orig.flagOf(o, 'Skip') != now.flagOf(p, 'Skip')) skip++;
+    if (orig.flagOf(o, 'Hide') != now.flagOf(p, 'Hide')) hide++;
+  }
+  if (skip > 0) out.add('التخطي ($skip قناة)');
+  if (hide > 0) out.add('الإخفاء ($hide قناة)');
+  return out;
+}
+
+/// أسامي الأقمار من الملف → أسامي في التطبيق للريسيفر ده (رقم قمر الريسيفر ← الاسم).
+/// المطابقة بالزاوية والاتجاه (لو مش متكررة)، ولو مفيش زاوية بالاسم الأصلي في الملف
+Map<int, String> chSatNamesFromFile(List<StbSat> rx, List<StbSat> fileOrig, List<StbSat> fileNow) {
+  final out = <int, String>{};
+  String pos(StbSat s) => '${s.angle}|${s.dir}';
+  final rxByPos = <String, List<StbSat>>{};
+  for (final s in rx) {
+    if (s.angle > 0) (rxByPos[pos(s)] ??= []).add(s);
+  }
+  final used = <int>{};
+  for (var i = 0; i < fileNow.length; i++) {
+    final n = fileNow[i];
+    final o = i < fileOrig.length ? fileOrig[i] : n;
+    StbSat? hit;
+    final l = n.angle > 0 ? rxByPos[pos(n)] : null;
+    if (l != null && l.length == 1) hit = l.first;
+    hit ??= rx.where((s) => !used.contains(s.index) && s.name.trim().toLowerCase() == o.name.trim().toLowerCase()).firstOrNull;
+    if (hit == null || used.contains(hit.index)) continue;
+    used.add(hit.index);
+    if (n.name.trim().isNotEmpty && n.name.trim() != hit.name.trim()) out[hit.index] = n.name.trim();
+  }
+  return out;
+}
+
+/// سجل التطبيق اللي اتقطع (علشان «كمّل» بعد ما التطبيق يتقفل) — بالريسيفر واسم الملف
+String chApplyRunKey(String sn) => 'stb_apply_run_$sn';
+Map<String, dynamic>? chApplyRunRead(String sn) {
+  try {
+    final m = jsonDecode(Store.p.getString(chApplyRunKey(sn)) ?? '') as Map;
+    return Map<String, dynamic>.from(m);
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<void> chApplyRunSave(String sn, Map<String, dynamic>? r) => r == null ? Store.p.remove(chApplyRunKey(sn)) : Store.p.setString(chApplyRunKey(sn), jsonEncode(r));
 
 /// v-ch5: «قفل تعديل القنوات» على الريسيفر (طلب 20 → EditChannelLock). null = مش معروف (ملف، مش متصل، أو مردّش).
 /// بنعرّف بس — مش بنفترض إنه بيمنع التعديل (ريسيفر أحمد H8 رجّع 1 والتعديل كان شغال قبل كده)
@@ -6601,7 +7328,7 @@ Future<StbSat?> pickSatSheet(BuildContext context, GmClient gm, List<StbChannel>
         for (final r in rows)
           ListTile(
             leading: const Icon(Icons.satellite_alt_rounded, color: kGold),
-            title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text('${r.$1.name}${r.$1.pos.isEmpty ? '' : '  ${r.$1.pos}'}'))),
+            title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text('${satDisplay(satNamesRead(stbSnKey(gm)), r.$1)}${r.$1.pos.isEmpty ? '' : '  ${r.$1.pos}'}'))),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               Text(r.$2 == 0 ? 'مفيش قنوات' : '${r.$2} قناة', style: TextStyle(color: r.$2 == 0 ? kMuted : null, fontSize: 12)),
               IconButton(tooltip: 'الترددات', icon: const Icon(Icons.info_outline_rounded, size: 20), onPressed: () => showTpsSheet(c, gm, list, r.$1)),
@@ -6649,7 +7376,7 @@ Future<void> showTpsSheet(BuildContext context, GmClient gm, List<StbChannel> li
       expand: false,
       initialChildSize: 0.6,
       builder: (c, sc) => ListView(controller: sc, children: [
-        SectionTitle('ترددات ${sat.name}${sat.pos.isEmpty ? '' : ' ${sat.pos}'} (${tps.length})', icon: Icons.settings_input_antenna_rounded),
+        SectionTitle('ترددات ${satDisplay(satNamesRead(stbSnKey(gm)), sat)}${sat.pos.isEmpty ? '' : ' ${sat.pos}'} (${tps.length})', icon: Icons.settings_input_antenna_rounded),
         if (note.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text(note, style: const TextStyle(fontSize: 12, color: kGold))),
         const Padding(padding: EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('التردد • الاستقطاب • معدل الترميز', style: TextStyle(fontSize: 11, color: kMuted))),
         for (final t in tps)
@@ -6669,6 +7396,8 @@ class ChannelOrganizerPage extends StatefulWidget {
   final List<StbChannel> channels;
   final bool radio;
   final Future<void> Function() onChanged;
+  /// sortfix: بعد الترتيب على الريسيفر: القايمة كلها (اللي اتأكدنا منها) بتتسلم هنا بدل قراية كاملة تانية
+  final void Function(List<StbChannel> full)? onList;
   /// v-ch: يفتح على وضع الاختيار، ولو [preselect] فيها قنوات بتبقى متعلّم عليها
   final bool select;
   final Set<String> preselect;
@@ -6684,6 +7413,7 @@ class ChannelOrganizerPage extends StatefulWidget {
       required this.channels,
       required this.radio,
       required this.onChanged,
+      this.onList,
       this.select = false,
       this.preselect = const {},
       this.hub = true,
@@ -6719,10 +7449,35 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     _onlySel = false;
   }
 
-  /// الريسيفر بيعرف ينزّل قناة لتحت بحركة واحدة؟ ('' = لسه متجربش، ok، bad)
-  String get _downState => Store.p.getString('stb_move_down_${widget.gm.info?.serial ?? widget.gm.host}') ?? '';
-  Future<void> _setDown(String v) => Store.p.setString('stb_move_down_${widget.gm.info?.serial ?? widget.gm.host}', v);
-  List<(StbChannel, StbChannel)> _moves(List<StbChannel> o, List<StbChannel> p) => chBestMoves(o, p, allowDown: _downState != 'bad');
+  /// satname: أسامي الأقمار في التطبيق بس (كاش حسب الريسيفر)
+  String _satNamesK = '';
+  Map<int, String> _satNamesC = {};
+  Map<int, String> get _satNames {
+    final k = stbSnKey(widget.gm);
+    if (_satNamesK != k) {
+      _satNamesK = k;
+      _satNamesC = satNamesRead(k);
+    }
+    return _satNamesC;
+  }
+
+  String _satLabel(StbSat s) => satDisplay(_satNames, s);
+  Future<bool> _renameSatApp(StbSat s) async {
+    final res = await satRenameDialog(context, s, _satLabel(s));
+    if (res == null || !mounted) return false;
+    final names = satNamesRead(stbSnKey(widget.gm));
+    if (res.isEmpty) {
+      names.remove(s.index);
+    } else {
+      names[s.index] = res;
+    }
+    await satNamesSave(stbSnKey(widget.gm), names);
+    _satNamesK = '';
+    return true;
+  }
+
+  /// sortfix: التخطيط الآمن (الأقصر، والنقل لأول القايمة لتحت بس — شوف chPlanMovesSafe)
+  List<(StbChannel, StbChannel)> _moves(List<StbChannel> o, List<StbChannel> p) => chPlanMovesSafe(widget.gm, o, p);
 
   // ---------- v-ch5: كل قمر لوحده ----------
   /// null = صفحة الأقمار، -1 = كل القنوات، -2 = من غير قمر، غير كده = رقم القمر
@@ -6857,7 +7612,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   Object? _mcKey;
   int _mc = 0;
   int get movesCount {
-    final k = Object.hash(identityHashCode(orig), identityHashCode(plan), plan.length, _downState);
+    final k = Object.hash(identityHashCode(orig), identityHashCode(plan), plan.length, chUpBadCount(widget.gm));
     if (k != _mcKey) {
       _mcKey = k;
       _mc = _moves(orig, plan).length;
@@ -6969,7 +7724,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       selMode = true;
       sel.addAll(ids);
     });
-    toast(context, 'اتحدد ${ids.length} قناة من ${s.name}');
+    toast(context, 'اتحدد ${ids.length} قناة من ${_satLabel(s)}');
   }
 
   // ---------- v-ch2: اختيار سريع ----------
@@ -7657,7 +8412,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (r == 'sel') return (true, {...sel}, 'المتحدد');
     final s = await pickSatSheet(context, widget.gm, plan, hint: 'دوس على القمر اللي عايز ترتّب قنواته');
     if (s == null) return (false, null, '');
-    return (true, {for (final c in plan) if (gmSatOf(c.id) == s.index) c.id}, s.name);
+    return (true, {for (final c in plan) if (gmSatOf(c.id) == s.index) c.id}, _satLabel(s));
   }
 
   /// يعرض عدد الحركات والوقت التقريبي، ولو وافق يحط الخطة ويطبّق
@@ -7787,7 +8542,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     final afterDel = [for (final c in plan) if (!del.contains(c.id)) c];
     final sortScope = (selMode && sel.isNotEmpty) || _sub ? scopeIds.difference(del) : null;
     final sorted = doCat ? chReorderScope(afterDel, sortScope, (l) => chSortByCats(l, cats, names: names)) : afterDel;
-    final mv = doCat ? chBestMoves(afterDel, sorted, allowDown: _downState != 'bad').length : 0;
+    final mv = doCat ? _moves(afterDel, sorted).length : 0;
     if (del.isEmpty && renames.isEmpty && mv == 0) {
       toast(context, 'مفيش حاجة تتغير ✓');
       return;
@@ -8272,7 +9027,60 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
 
   Future<List<StbChannel>> _fresh() async {
     await _wait(900);
-    return (await widget.gm.channels()).where((c) => c.radio == widget.radio).toList();
+    final all = await widget.gm.channels();
+    _full = all;
+    return all.where((c) => c.radio == widget.radio).toList();
+  }
+
+  /// sortfix: القايمة كلها بترتيب الريسيفر (تلفزيون + راديو) — بنحدّثها بالصفحات اللي بنقراها
+  late List<StbChannel> _full = [...widget.channels];
+
+  /// القراية الجزئية تنفع؟ (التلفزيون أول القايمة بنفس ترتيب orig، والراديو بعده) — غير كده قراية كاملة زي الأول
+  bool _partialOk(int n) {
+    if (_file || widget.radio || _full.length < n || orig.length != n) return false;
+    for (var k = 0; k < _full.length; k++) {
+      if (_full[k].radio != (k >= n)) return false;
+      if (k < n && _full[k].id != orig[k].id) return false;
+    }
+    return true;
+  }
+
+  /// sortfix: بعد الحركة نقرا الصفحات اللي اتأثرت بس (lo..hi = الأماكن قبل الحركة) — كان بيقرا الـ4,700 قناة كلهم
+  Future<List<StbChannel>> _readBack(int lo, int hi, int n) async {
+    if (!_partialOk(n) || hi < 0) {
+      AppLog.add('SORT', 'بقرا القايمة كلها (القراية الجزئية مش متاحة هنا)');
+      return _freshSane(n);
+    }
+    await _wait(900);
+    final pages = chPagesFor(lo, hi, _full.length);
+    final got = <((int, int), List<StbChannel>)>[];
+    try {
+      for (final pg in pages) {
+        got.add((pg, await widget.gm.channelsRange(pg.$1, pg.$2)));
+      }
+    } catch (e) {
+      AppLog.add('SORT', 'قراية الصفحات ✗ $e — بقرا القايمة كلها');
+      return _freshSane(n);
+    }
+    final m = chMergePages(_full, got);
+    if (m == null) {
+      AppLog.add('SORT', 'الصفحات اللي اتقرت مش متطابقة مع اللي معايا — بقرا القايمة كلها مرة واحدة');
+      return _freshSane(n);
+    }
+    _full = m;
+    AppLog.add('SORT', 'قريت ${pages.length} صفحة بس (${pages.first.$1}–${pages.last.$2}) بدل القايمة كلها');
+    return m.where((c) => c.radio == widget.radio).toList();
+  }
+
+  /// sortfix: بعد الترتيب: القايمة اللي معانا بتتسلم لصفحة القنوات (ونتجاهل notify 2002 الجاية من حركاتنا)
+  Future<void> _handOver() async {
+    if (!_file) widget.gm.ownUntil = DateTime.now().millisecondsSinceEpoch + 6000;
+    if (widget.onList != null && !_file && _full.isNotEmpty) {
+      widget.onList!(_full);
+      AppLog.add('SORT', 'القايمة الجديدة اتسلمت لصفحة القنوات (من غير قراية تانية)');
+      return;
+    }
+    await widget.onChanged();
   }
 
   /// chedit8: قراية بعد الحركة — لو العدد مش زي الأول (قراية ناقصة/متلخبطة) نقرا تاني (لحد مرتين)
@@ -8310,6 +9118,34 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       progress = 'بحفظ نسخة احتياطي…';
     });
     final sim = [...orig];
+    // sortfix: المدى اللي اتأثر علشان نقرا صفحاته بس (مش القايمة كلها)
+    var spanLo = 1 << 30, spanHi = -1;
+    Future<void> send((StbChannel, StbChannel) m) async {
+      final from = chIdx(sim, m.$1), to = chIdx(sim, m.$2);
+      if (from >= 0 && to >= 0) {
+        spanLo = min(spanLo, min(from, to));
+        spanHi = max(spanHi, max(from, to));
+      }
+      await widget.gm.moveChannel(m.$1, m.$2); // 1005 زي الأول: MoveToPosition = القناة الهدف
+    }
+
+    /// sortfix: أول حركة مااتطبقتش → منوقفش: نعيد التخطيط لتحت بس من القايمة الحقيقية ونكمل بيها
+    Future<List<(StbChannel, StbChannel)>> replanDown(List<StbChannel> real) async {
+      if (!_file) {
+        final n = chUpBadCount(widget.gm) + 1;
+        await Store.p.setString(chUpBadKey(widget.gm), '$n');
+        AppLog.add('SORT', 'أول حركة مااتطبقتش — هعيد التخطيط لتحت بس من القايمة الحقيقية (مرة رقم $n للريسيفر ده${n >= 2 ? ' — من هنا ورايح كل الترتيب لتحت بس' : ''})');
+      } else {
+        AppLog.add('SORT', 'أول حركة مااتطبقتش في الملف — هعيد التخطيط لتحت بس ونكمل');
+      }
+      orig = real;
+      plan = chReorderLike(real, want);
+      sim
+        ..clear()
+        ..addAll(real);
+      return chPlanMovesDown(real, plan);
+    }
+
     void simMove((StbChannel, StbChannel) m) {
       final from = chIdx(sim, m.$1), to = chIdx(sim, m.$2);
       final c = sim.removeAt(from);
@@ -8329,80 +9165,64 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       AppLog.add('STB', 'ترتيب: نسخة احتياطي ${f.first.path}');
       // أول حركة لوحدها
       setState(() => progress = 'بجرّب أول حركة…');
-      AppLog.add('SORT', 'أول حركة: «${moves.first.$1.name}» (${moves.first.$1.id}) لمكان «${moves.first.$2.name}» (${moves.first.$2.id})');
+      AppLog.add('SORT', 'أول حركة: «${moves.first.$1.name}» (${moves.first.$1.id}) لمكان «${moves.first.$2.name}» (${moves.first.$2.id}) • ${firstDown ? 'لتحت' : 'لفوق'}');
       widget.gm.quiet++;
       q8 = true;
-      await widget.gm.moveChannel(moves.first.$1, moves.first.$2);
+      await send(moves.first);
       simMove(moves.first);
-      var got = await _freshSane(orig.length);
+      var got = await _readBack(spanLo, spanHi, orig.length);
       final exact = listEquals(_ids(got), _ids(sim));
       final landed = exact || chMoveLanded(got, moves.first.$1, moves.first.$2, down: firstDown);
       AppLog.add('SORT', 'أول حركة: ${exact ? 'مطابقة بالظبط' : landed ? 'القناة اتنقلت لمكانها ✓ (فيه اختلاف في باقي القايمة — هكمل من القايمة الحقيقية)' : 'القناة مااتنقلتش للمكان المتوقع'}');
-      if (firstDown && _downState != 'ok') {
-        final good = landed;
-        AppLog.add('STB', 'ترتيب: أول حركة لتحت ${good ? 'نجحت' : 'مطابقتش'}');
-        await _setDown(good ? 'ok' : 'bad');
-        if (!good) {
-          // الريسيفر مبينزلش بالطريقة دي → نكمل بالحركات لفوق بس (المجرّبة)، من القايمة الحقيقية
-          orig = got;
-          plan = chReorderLike(got, want);
-          unq8();
-          setState(() => busy = false);
-          if (_moves(orig, plan).isNotEmpty) return await _apply(again: true);
-          await widget.onChanged();
-          msg('تم ✓');
-          return;
-        }
-      }
-      if (!landed) {
-        AppLog.add('STB', 'ترتيب: أول حركة مطابقتش. المتوقع ${_ids(sim).take(15).join(',')} | اللي حصل ${_ids(got).take(15).join(',')}');
-        orig = got;
-        plan = [...got];
-        unq8();
-        msg('وقفت: أول حركة ما اتطبقتش زي المتوقع (الريسيفر ينقل بطريقة تانية أو مردّش). مفيش حركات تانية اتبعتت. ابعتلي السجل. القايمة اتحدّثت من الريسيفر.$_lockHint');
-        await widget.onChanged();
-        setState(() => busy = false);
-        return;
-      }
       var rest = moves.sublist(1);
-      if (!exact) {
+      if (!landed) {
+        // sortfix: أول حركة مااتطبقتش — منوقفش: خطة لتحت بس من القايمة الحقيقية ونكمل
+        AppLog.add('STB', 'ترتيب: أول حركة مطابقتش. المتوقع ${_ids(sim).take(15).join(',')} | اللي حصل ${_ids(got).take(15).join(',')}');
+        rest = await replanDown(got);
+        AppLog.add('SORT', 'خطة جديدة لتحت بس: ${rest.length} حركة — مكمل من غير ما أوقف');
+      } else if (!exact) {
         // القناة وصلت مكانها بس القايمة فيها فرق تاني → نقرا تاني نتأكد (ممكن القراية نفسها كانت متلخبطة)، ونخطط الباقي من اللي الريسيفر قاله فعلاً
         final again = await _freshSane(orig.length);
         AppLog.add('SORT', 'قراية تانية للتأكيد: ${listEquals(_ids(again), _ids(got)) ? 'نفس القايمة' : 'مختلفة عن الأولى — بعتمد التانية'}${listEquals(_ids(again), _ids(sim)) ? ' • ومطابقة للمتوقع ✓' : ''}');
         got = again;
         if (!listEquals(_ids(got), _ids(sim)) && !chMoveLanded(got, moves.first.$1, moves.first.$2, down: firstDown)) {
           AppLog.add('STB', 'ترتيب: أول حركة مطابقتش في القراية التانية. اللي حصل ${_ids(got).take(15).join(',')}');
+          rest = await replanDown(got);
+          AppLog.add('SORT', 'خطة جديدة لتحت بس: ${rest.length} حركة — مكمل من غير ما أوقف');
+        } else {
           orig = got;
-          plan = [...got];
-          unq8();
-          msg('وقفت: أول حركة ما اتطبقتش زي المتوقع. مفيش حركات تانية اتبعتت. ابعتلي السجل. القايمة اتحدّثت من الريسيفر.$_lockHint');
-          await widget.onChanged();
-          setState(() => busy = false);
-          return;
+          sim
+            ..clear()
+            ..addAll(got);
+          rest = _moves(got, chReorderLike(got, want));
+          AppLog.add('SORT', 'خطة جديدة من القايمة الحقيقية: ${rest.length} حركة');
         }
-        orig = got;
-        sim
-          ..clear()
-          ..addAll(got);
-        rest = _moves(got, chReorderLike(got, want));
-        AppLog.add('SORT', 'خطة جديدة من القايمة الحقيقية: ${rest.length} حركة');
+      } else {
+        orig = got; // sortfix: القايمة الحقيقية بعد أول حركة (علشان القراية الجزئية اللي بعدها تبقى صح)
       }
       final total = rest.length + 1;
+      spanLo = 1 << 30;
+      spanHi = -1;
       for (var k = 0; k < rest.length; k++) {
         if (cancel) break;
         setState(() => progress = 'حركة ${k + 2} من $total');
         if ((k + 1) % 50 == 0 || k == rest.length - 1) AppLog.add('SORT', 'حركة ${k + 2} من $total');
-        await widget.gm.moveChannel(rest[k].$1, rest[k].$2);
+        await send(rest[k]);
         simMove(rest[k]);
         await _wait(300);
       }
-      got = await _freshSane(orig.length);
+      // sortfix: قراية نهائية بس لو اتبعت حركات بعد الأولى (الأولى اتأكدنا منها خلاص) — والصفحات اللي اتأثرت بس
+      if (spanHi >= 0) {
+        got = await _readBack(spanLo, spanHi, orig.length);
+      } else {
+        AppLog.add('SORT', 'مفيش حركات تانية — مش هقرا القايمة تاني (الأولى اتأكدت)');
+      }
       unq8();
       final ok = listEquals(_ids(got), _ids(sim));
       AppLog.add('STB', 'ترتيب: خلص ${cancel ? '(اتوقف)' : ''} مطابق=$ok');
       orig = got;
       plan = [...got];
-      await widget.onChanged();
+      await _handOver();
       msg(cancel
           ? 'وقفت بإيدك. اللي اتبعت اتطبق، والباقي لأ. القايمة دي من الريسيفر.'
           : ok
@@ -8553,7 +9373,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   Widget _hubTile(int i, ChSatRow r, {required bool drag}) {
     final pid = _playing;
     final here = pid != null && _pidHere && (r.sat == null ? gmSatOf(pid) == null : gmSatOf(pid) == r.sat!.index);
-    final name = r.sat?.name ?? 'من غير قمر';
+    final name = r.sat == null ? 'من غير قمر' : _satLabel(r.sat!);
     final canEdit = _doc != null && r.pos >= 0;
     final kind = widget.radio ? 'راديو' : 'قناة';
     return Padding(
@@ -8576,15 +9396,23 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
               '${r.n == 0 ? 'مفيش $kind' : '${r.n} $kind'}${r.other > 0 ? ' • ${r.other} ${widget.radio ? 'تلفزيون' : 'راديو'}' : ''}${here ? ' • فيه القناة الشغالة دلوقتي' : ''}',
               style: TextStyle(fontSize: 11, color: here ? kGold : kMuted)),
           onTap: busy || r.n == 0 ? null : () => _openView(r.sat?.index ?? -2, name),
-          onLongPress: canEdit && !busy ? () => _renameSat(r) : null,
+          onLongPress: !busy && r.sat != null ? () async {
+            if (_doc != null) {
+              if (canEdit) await _renameSat(r);
+            } else if (await _renameSatApp(r.sat!)) setState(() {});
+          } : null,
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             if (canEdit) IconButton(tooltip: 'غيّر اسم القمر', visualDensity: VisualDensity.compact, icon: const Icon(Icons.edit_rounded, size: 18, color: kGold), onPressed: busy ? null : () => _renameSat(r)),
-            if (_doc == null && r.pos >= 0)
+            if (_doc == null && r.pos >= 0 && r.sat != null)
               IconButton(
-                  tooltip: 'اسم القمر — بالملف بس',
+                  tooltip: 'سمّي القمر (في التطبيق بس)',
                   visualDensity: VisualDensity.compact,
-                  icon: Icon(Icons.edit_off_rounded, size: 18, color: kMuted.withValues(alpha: 0.55)),
-                  onPressed: busy ? null : () => chFileOnlyDialog(context, 'تغيير اسم «$name»')),
+                  icon: const Icon(Icons.edit_rounded, size: 18, color: kGold),
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          if (await _renameSatApp(r.sat!)) setState(() {});
+                        }),
             if (drag) ReorderableDragStartListener(index: i, enabled: !busy, child: const Padding(padding: EdgeInsets.all(6), child: Icon(Icons.drag_handle_rounded, color: kMuted))),
             if (!drag) const Icon(Icons.chevron_left_rounded, color: kMuted),
           ]),
@@ -11162,6 +11990,17 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
   ChApplyPlan? plan;
   bool _editLock = false;
   final List<String> report = [];
+  // chapply
+  List<String> nonNet = [];
+  Map<int, String> satFromFile = {};
+  List<StbSat> rxSats = [];
+  Map<String, dynamic>? runRec;
+  int pDone = 0, pTotal = 0;
+  final Stopwatch _stepSw = Stopwatch();
+  int sortRound = 0;
+  List<StbChannel>? _lastFull;
+  bool canContinue = false;
+  int mTvC = 0, mRaC = 0;
 
   @override
   void initState() {
@@ -11177,12 +12016,22 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
   }
 
   void _log(String m) => AppLog.add('FILE→STB', m);
+  void _alog(String m) => AppLog.add('APPLY', m);
+  String get _sn => gm == null ? '' : stbSnKey(gm!);
+
+  List<ChApplyCh> get _origList => chfApplyList(ChFDoc.parse(widget.doc.fileName, widget.doc.orig));
+
+  Future<void> _saveRec(String stage, [Map<String, dynamic> extra = const {}]) async {
+    if (gm == null) return;
+    await chApplyRunSave(_sn, {'file': widget.doc.fileName, 'at': DateTime.now().millisecondsSinceEpoch, 'stage': stage, ...extra});
+  }
 
   Future<void> _load() async {
     setState(() {
       busy = true;
       err = '';
       step = 'بتصل بالريسيفر…';
+      canContinue = false;
     });
     try {
       var g = gm;
@@ -11202,21 +12051,46 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
       }
       _log('اتصال ${g.host}${mine ? ' (اتصال جديد من الصفحة دي)' : ' (نفس اتصال تبويب الريسيفر)'}');
       setState(() => step = 'بحمّل قنوات الريسيفر…');
+      final sw = Stopwatch()..start();
       final l = await g.channels(progress: (n) {
         if (mounted) setState(() => step = 'بحمّل قنوات الريسيفر… $n');
       });
+      _alog('قراية القايمة: ${l.length} قناة في ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
       if (!mounted) return;
       final d = widget.doc;
-      final orig = chfApplyList(ChFDoc.parse(d.fileName, d.orig));
+      final od = ChFDoc.parse(d.fileName, d.orig);
+      final orig = chfApplyList(od);
       final now = chfApplyList(d);
       final pl = chApplyFilePlan(orig: orig, now: now, rx: l);
       _log('مقارنة: الملف الأصلي ${orig.length} • دلوقتي ${now.length} • الريسيفر ${l.length} • اتطابق ${pl.matched} (بالاسم ${pl.byName}) • مسح ${pl.del.length} • أسامي ${pl.ren.length} • قفل +${pl.lockOn.length}/-${pl.lockOff.length} • مش على الريسيفر ${pl.missing.length} • زيادة على الريسيفر ${pl.extra}');
+      var nn = <String>[];
+      try {
+        nn = chfNonNetworkChanges(od, d);
+      } catch (_) {}
+      var rs = <StbSat>[];
+      var sf = <int, String>{};
+      if (d.sats.isNotEmpty) {
+        try {
+          rs = await g.satellites();
+          sf = chSatNamesFromFile(rs, od.satList(), d.satList());
+        } catch (e) {
+          _alog('الأقمار من الريسيفر ✗ $e');
+        }
+      }
+      if (nn.isNotEmpty) _alog('مش هيتبعت بالشبكة (فلاشة بس): ${nn.join('، ')}');
       final lk = await gmEditLockOn(g);
+      final rec = chApplyRunRead(stbSnKey(g));
       if (!mounted) return;
       setState(() {
         rx = l;
         plan = pl;
+        nonNet = nn;
+        rxSats = rs;
+        satFromFile = sf;
+        runRec = rec != null && rec['file'] == d.fileName && rec['stage'] != 'done' ? rec : null;
         _editLock = lk == true;
+        mTvC = _movesFor(l, pl, false);
+        mRaC = _movesFor(l, pl, true);
         busy = false;
       });
     } catch (e) {
@@ -11230,23 +12104,55 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
     }
   }
 
-  int _moves(List<String> want, bool radio) {
-    final o = [for (final c in rx) if (c.radio == radio) c];
-    final p = chOrderByIds(o, want);
-    var n = 0;
-    for (var i = 0; i < o.length; i++) {
-      if (o[i].id != p[i].id) n++;
-    }
-    return n;
+  /// خطة الترتيب لنوع واحد (تلفزيون/راديو) من القايمة [full]: أقل حركات، والزيادة على الريسيفر في مكانها
+  (List<StbChannel>, List<StbChannel>, ChMinPlan) _sortPlan(List<StbChannel> full, ChApplyPlan pl, bool radio) {
+    final cur = [for (final c in full) if (c.radio == radio) c];
+    final order = radio ? pl.orderRadio : pl.orderTv;
+    final target = chTargetKeepExtras(cur, order);
+    final g = gm;
+    final mp = g != null && !(g is FileGm) && chUpBadCount(g) >= 2 ? ChMinPlan(chPlanMovesDown(cur, target), const []) : chPlanMovesMin(cur, target);
+    return (cur, order, mp);
   }
 
-  Future<void> _run() async {
+  int _movesFor(List<StbChannel> full, ChApplyPlan pl, bool radio) {
+    try {
+      return _sortPlan(full, pl, radio).$3.moves.length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  int get _eta {
+    final pl = plan;
+    if (pl == null) return 0;
+    return chApplyEtaSec(del: pl.del.length, ren: pl.ren.length, lock: pl.lockOn.length + pl.lockOff.length, moves: mTvC + mRaC, total: rx.length);
+  }
+
+  void _prog(String s, int d, int t) {
+    if (!mounted) return;
+    setState(() {
+      step = s;
+      pDone = d;
+      pTotal = t;
+    });
+  }
+
+  String get _etaLeft {
+    if (pTotal <= 0 || pDone <= 0) return '';
+    final per = _stepSw.elapsedMilliseconds / pDone;
+    final left = ((pTotal - pDone) * per / 1000).round();
+    return ' • فاضل ${left < 60 ? '$left ثانية' : 'حوالي ${(left / 60).ceil()} دقيقة'}';
+  }
+
+  Future<void> _run({bool namesOnly = false, bool resume = false}) async {
     final g = gm, pl = plan;
     if (g == null || pl == null) return;
     final lockN = pl.lockOn.length + pl.lockOff.length;
+    final mv = namesOnly ? 0 : mTvC + mRaC;
+    final eta = chApplyEtaSec(del: pl.del.length, ren: pl.ren.length, lock: lockN, moves: mv, total: rx.length);
     if (!await confirm(
         context,
-        'هبعت للريسيفر:\n• مسح ${pl.del.length} قناة\n• تغيير ${pl.ren.length} اسم\n• قفل/فتح $lockN قناة (تجريبي — بالباسورد)\n• وبعدين الترتيب (هتشوف الحركات وتأكد قبلها)\n\nهحفظ نسخة احتياطي الأول. المسح مالوش رجوع غير بالنسخة. تكمل؟')) {
+        '${resume ? 'هكمّل من حالة الريسيفر دلوقتي (اللي اتعمل قبل كده مش هيتبعت تاني).\n\n' : ''}هيتعمل: ${pl.del.length} مسح، ${pl.ren.length} اسم${lockN > 0 ? '، $lockN قفل/فتح (تجريبي)' : ''}${namesOnly ? '' : '، $mv حركة'} — ${chEtaText(eta)}\n\nهحفظ نسخة احتياطي الأول. المسح مالوش رجوع غير بالنسخة. تكمل؟')) {
       _log('تطبيق: اتلغى من التأكيد');
       return;
     }
@@ -11273,88 +12179,292 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
     setState(() {
       busy = true;
       cancel = false;
+      done = false;
+      canContinue = false;
       report.clear();
+      sortRound = 0;
     });
+    final all = Stopwatch()..start();
+    _alog('بدأ${resume ? ' (كمّل)' : ''}${namesOnly ? ' — أسامي ومسح بس' : ''}: مسح ${pl.del.length} • أسامي ${pl.ren.length} • قفل $lockN • حركات $mv • تقدير ${eta}ث');
     try {
-      setState(() => step = 'بحفظ نسخة احتياطي من الريسيفر…');
+      _prog('بحفظ نسخة احتياطي من الريسيفر…', 0, 0);
       final f = await chWriteFiles(rx, g.info);
       _log('نسخة احتياطي ${f.first.path}');
       report.add('نسخة احتياطي ✓');
+      await _saveRec('send');
+      var sent = 0;
       // 1) المسح
-      for (var i = 0; i < pl.del.length && !cancel; i += 50) {
-        final part = pl.del.sublist(i, min(i + 50, pl.del.length));
-        setState(() => step = 'بمسح ${i + part.length} من ${pl.del.length}…');
-        _log('1002 مسح ${part.length}: ${part.take(5).map((c) => c.name).join(', ')}${part.length > 5 ? '…' : ''}');
-        await g.deleteChannels(part);
-        await Future.delayed(const Duration(milliseconds: 600));
+      if (pl.del.isNotEmpty) {
+        _stepSw
+          ..reset()
+          ..start();
+        var dn = 0;
+        for (var i = 0; i < pl.del.length && !cancel; i += 50) {
+          final part = pl.del.sublist(i, min(i + 50, pl.del.length));
+          _prog('بمسح ${i + part.length} من ${pl.del.length}…', dn, pl.del.length);
+          _log('1002 مسح ${part.length}: ${part.take(5).map((c) => c.name).join(', ')}${part.length > 5 ? '…' : ''}');
+          await g.deleteChannels(part);
+          dn += part.length;
+          sent++;
+          await Future.delayed(const Duration(milliseconds: 600));
+        }
+        _alog('المسح: $dn في ${(_stepSw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
+        report.add('مسح $dn اتبعت');
       }
-      if (pl.del.isNotEmpty) report.add('مسح ${pl.del.length} اتبعت');
-      // 2) الأسامي
-      var rn = 0;
-      for (final (c, n) in pl.ren) {
-        if (cancel) break;
-        setState(() => step = 'بغيّر الأسامي ${rn + 1} من ${pl.ren.length}…');
-        await g.renameChannel(c, n);
-        rn++;
-        await Future.delayed(const Duration(milliseconds: 300));
-      }
-      if (pl.ren.isNotEmpty) {
+      // 2) الأسامي (اللي اسمها زي الملف مش في الخطة أصلاً)
+      if (pl.ren.isNotEmpty && !cancel) {
+        _stepSw
+          ..reset()
+          ..start();
+        var rn = 0;
+        for (final (c, n) in pl.ren) {
+          if (cancel) break;
+          _prog('بغيّر الأسامي ${rn + 1} من ${pl.ren.length}', rn, pl.ren.length);
+          await g.renameChannel(c, n);
+          rn++;
+          sent++;
+          if (rn % 20 == 0) await _saveRec('ren', {'done': rn});
+          await Future.delayed(const Duration(milliseconds: 200));
+        }
+        _alog('الأسامي: $rn من ${pl.ren.length} في ${(_stepSw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث (${rn == 0 ? 0 : (_stepSw.elapsedMilliseconds / rn).round()}ms لكل اسم)');
         _log('1001 أسامي: اتبعت $rn من ${pl.ren.length}');
         report.add('أسامي: اتبعت $rn من ${pl.ren.length}');
       }
       // 3) القفل (1003 بيقلب الحالة)
       if (pwd != null && !cancel) {
         final t = [...pl.lockOn, ...pl.lockOff];
+        _stepSw
+          ..reset()
+          ..start();
         for (var i = 0; i < t.length && !cancel; i += 50) {
           final part = t.sublist(i, min(i + 50, t.length));
-          setState(() => step = 'بقفل/بفتح ${i + part.length} من ${t.length}…');
+          _prog('بقفل/بفتح ${i + part.length} من ${t.length}…', i, t.length);
           await g.passwordOk(pwd);
           _log('1003 قفل/فتح ${part.length}');
           await g.lockChannels(part);
+          sent++;
           await Future.delayed(const Duration(milliseconds: 600));
         }
+        _alog('القفل: ${t.length} في ${(_stepSw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
         report.add('قفل/فتح: اتبعت ${t.length} (تجريبي)');
       }
       if (cancel) {
         _log('تطبيق: وقفته بإيدك');
-        report.add('وقفت بإيدك — الترتيب متبعتش');
+        report.add('وقفت بإيدك — دوس «كمّل» بعدين يكمّل من حالة الريسيفر');
         if (mounted) setState(() => busy = false);
         return;
       }
-      // 4) نتأكد ونرتب
-      setState(() => step = 'بقرا القنوات تاني من الريسيفر…');
-      await Future.delayed(const Duration(milliseconds: 900));
-      final fresh = await g.channels();
-      final names = {for (final c in fresh) '${c.radio ? 1 : 0}|${c.id}': c.name};
-      final okRen = pl.ren.where((r) => names['${r.$1.radio ? 1 : 0}|${r.$1.id}']?.trim() == r.$2.trim()).length;
-      final left = pl.del.where((c) => names.containsKey('${c.radio ? 1 : 0}|${c.id}')).length;
-      _log('بعد الإرسال: أسامي اتأكد $okRen من ${pl.ren.length} • مسح لسه موجود $left من ${pl.del.length}');
-      if (pl.ren.isNotEmpty) report.add('الأسامي اللي اتأكدت من الريسيفر: $okRen من ${pl.ren.length}');
-      if (pl.del.isNotEmpty) report.add(left == 0 ? 'المسح اتأكد ✓' : 'لسه $left قناة متمسحتش');
-      if ((okRen < pl.ren.length || left > 0) && _editLock) report.add('ممكن السبب: «قفل تعديل القنوات» شغال على الريسيفر');
-      if (!mounted) return;
-      setState(() {
-        rx = fresh;
-        busy = false;
-        step = '';
-      });
-      for (final radio in [false, true]) {
-        final want = radio ? pl.wantRadio : pl.wantTv;
-        final o = [for (final c in fresh) if (c.radio == radio) c];
-        final p = chOrderByIds(o, want);
-        if (listEquals([for (final c in o) c.id], [for (final c in p) c.id])) continue;
-        if (!mounted) return;
-        _log('الترتيب: ${radio ? 'الراديو' : 'التلفزيون'} — بفتح صفحة الترتيب بالترتيب المطلوب');
-        await Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelOrganizerPage(gm: g, channels: fresh, radio: radio, hub: false, wantIds: want, autoApply: true, onChanged: () async {})));
-        report.add('ترتيب ${radio ? 'الراديو' : 'التلفزيون'}: اتفتح في صفحة الترتيب');
+      // 4) نتأكد — بس لو اتبعت حاجة
+      var fresh = rx;
+      if (sent > 0) {
+        _prog('بقرا القنوات تاني من الريسيفر…', 0, 0);
+        await Future.delayed(const Duration(milliseconds: 900));
+        final sw = Stopwatch()..start();
+        g.quiet++;
+        try {
+          fresh = await g.channels();
+        } finally {
+          g.quiet--;
+        }
+        _alog('قراية بعد الإرسال: ${fresh.length} قناة في ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
+        final names = {for (final c in fresh) '${c.radio ? 1 : 0}|${c.id}': c.name};
+        final okRen = pl.ren.where((r) => names['${r.$1.radio ? 1 : 0}|${r.$1.id}']?.trim() == r.$2.trim()).length;
+        final left = pl.del.where((c) => names.containsKey('${c.radio ? 1 : 0}|${c.id}')).length;
+        _log('بعد الإرسال: أسامي اتأكد $okRen من ${pl.ren.length} • مسح لسه موجود $left من ${pl.del.length}');
+        if (pl.ren.isNotEmpty) report.add('الأسامي اللي اتأكدت من الريسيفر: $okRen من ${pl.ren.length}');
+        if (pl.del.isNotEmpty) report.add(left == 0 ? 'المسح اتأكد ✓' : 'لسه $left قناة متمسحتش');
+        if ((okRen < pl.ren.length || left > 0) && _editLock) report.add('ممكن السبب: «قفل تعديل القنوات» شغال على الريسيفر');
+      } else {
+        _alog('مفيش حاجة اتبعتت (لا مسح ولا أسامي ولا قفل) — مش هقرا القايمة تاني');
       }
-      done = true;
+      if (!mounted) return;
+      setState(() => rx = fresh);
+      if (namesOnly) {
+        report.add('الترتيب اتساب زي ما هو (اخترت الأسامي والمسح بس)');
+        await chApplyRunSave(_sn, null);
+        done = true;
+      } else {
+        await _saveRec('sort');
+        await _sortAll(fresh);
+      }
     } catch (e) {
       _log('تطبيق ✗ $e');
-      report.add('خطأ وقفني: $e');
+      _alog('خطأ وقفني: $e');
+      report.add('خطأ وقفني: $e — دوس «كمّل» يكمّل من حالة الريسيفر');
       if (mounted) toast(context, 'خطأ: $e');
     }
+    _alog('الكل خلص في ${(all.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
     if (mounted) setState(() => busy = false);
+  }
+
+  /// الترتيب على الريسيفر: أقل حركات، أول حركة بتتأكد بقراية الصفحات اللي اتأثرت بس، وقراية كاملة واحدة في الآخر
+  Future<void> _sortAll(List<StbChannel> full) async {
+    final g = gm!;
+    final d = widget.doc;
+    final origL = _origList, nowL = chfApplyList(d);
+    var pl = chApplyFilePlan(orig: origL, now: nowL, rx: full);
+    var cur = [...full];
+    var anyMoves = false;
+    final checks = <(bool, List<StbChannel>, Set<String>)>[];
+    g.quiet++;
+    var quietOn = true;
+    try {
+      for (final radio in [false, true]) {
+        var (sub, order, mp) = _sortPlan(cur, pl, radio);
+        final skipKeys = {for (final c in mp.skipped) '${c.radio ? 1 : 0}|${c.id}|${c.name.trim()}'};
+        if (mp.skipped.isNotEmpty) {
+          _alog('${radio ? 'الراديو' : 'التلفزيون'}: ${mp.skipped.length} قناة رقمها مكرر على الريسيفر — اتسابت مكانها (الريسيفر ممكن يحرك التانية): ${mp.skipped.take(5).map((c) => c.name).join('، ')}');
+          report.add('${mp.skipped.length} قناة رقمها مكرر اتسابت مكانها');
+        }
+        checks.add((radio, order, skipKeys));
+        if (mp.moves.isEmpty) {
+          _alog('${radio ? 'الراديو' : 'التلفزيون'}: الترتيب زي الملف — مفيش حركات');
+          continue;
+        }
+        anyMoves = true;
+        var moves = mp.moves;
+        _alog('${radio ? 'الراديو' : 'التلفزيون'}: ${moves.length} حركة (أقل عدد — ${sub.length - moves.length} قناة مش هتتحرك)');
+        _stepSw
+          ..reset()
+          ..start();
+        // أول حركة لوحدها + قراية الصفحات اللي اتأثرت
+        final m0 = moves.first;
+        final sim = [...cur];
+        final a = sim.indexWhere((x) => identical(x, m0.$1)), b = sim.indexWhere((x) => identical(x, m0.$2));
+        final down = a < b;
+        _alog('أول حركة: «${m0.$1.name}» لمكان «${m0.$2.name}» • ${down ? 'لتحت' : 'لفوق'}');
+        _prog('بجرّب أول حركة…', 0, moves.length);
+        await g.moveChannel(m0.$1, m0.$2);
+        chRxSimMove(sim, m0.$1, m0.$2);
+        await Future.delayed(const Duration(milliseconds: 900));
+        List<StbChannel>? real;
+        final pages = chPagesFor(min(a, b), max(a, b), cur.length);
+        try {
+          final got = <((int, int), List<StbChannel>)>[];
+          for (final pg in pages) {
+            got.add((pg, await g.channelsRange(pg.$1, pg.$2)));
+          }
+          real = chMergePages(cur, got);
+        } catch (e) {
+          _alog('قراية الصفحات ✗ $e');
+        }
+        if (real == null) {
+          _alog('القراية الجزئية مش متاحة — بقرا القايمة كلها مرة');
+          real = await g.channels();
+        } else {
+          _alog('أول حركة: قريت ${pages.length} صفحة بس');
+        }
+        final exact = listEquals([for (final c in real) '${c.id}|${c.name}'], [for (final c in sim) '${c.id}|${c.name}']);
+        final landed = exact || chMoveLanded(real, m0.$1, m0.$2, down: down);
+        _alog('أول حركة: ${exact ? 'مطابقة بالظبط' : landed ? 'القناة وصلت مكانها (فيه فرق تاني — هخطط الباقي من القايمة الحقيقية)' : 'مااتطبقتش'}');
+        cur = real;
+        pl = chApplyFilePlan(orig: origL, now: nowL, rx: cur);
+        if (!landed && !(g is FileGm)) {
+          final n = chUpBadCount(g) + 1;
+          await Store.p.setString(chUpBadKey(g), '$n');
+          _alog('هعيد التخطيط لتحت بس (مرة رقم $n للريسيفر ده)');
+          final s2 = [for (final c in cur) if (c.radio == radio) c];
+          moves = chPlanMovesDown(s2, chTargetKeepExtras(s2, radio ? pl.orderRadio : pl.orderTv));
+        } else {
+          moves = _sortPlan(cur, pl, radio).$3.moves;
+        }
+        order = radio ? pl.orderRadio : pl.orderTv;
+        checks[checks.length - 1] = (radio, order, skipKeys);
+        final total = moves.length + 1;
+        for (var k = 0; k < moves.length; k++) {
+          if (cancel) break;
+          _prog('حركة ${k + 2} من $total', k + 1, total);
+          if ((k + 1) % 50 == 0 || k == moves.length - 1) _alog('حركة ${k + 2} من $total (${(_stepSw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث)');
+          await g.moveChannel(moves[k].$1, moves[k].$2);
+          if ((k + 1) % 20 == 0) await _saveRec('sort', {'done': k + 2, 'total': total});
+          await Future.delayed(const Duration(milliseconds: 250));
+        }
+        _alog('${radio ? 'الراديو' : 'التلفزيون'}: الحركات خلصت في ${(_stepSw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
+        if (cancel) break;
+        // الراديو بيتخطط على القايمة بعد التلفزيون — منحتاجش قراية في النص (الترتيب بتاع التلفزيون مش بيأثر على أرقام الراديو)
+      }
+      if (!anyMoves) {
+        g.quiet--;
+        quietOn = false;
+        report.add('الترتيب زي الملف ✓');
+        await chApplyRunSave(_sn, null);
+        done = true;
+        return;
+      }
+      // قراية واحدة في الآخر + مقارنة القنوات المتطابقة بس
+      _prog('بقرا القايمة مرة أخيرة علشان أتأكد…', 0, 0);
+      await Future.delayed(const Duration(milliseconds: 900));
+      final sw = Stopwatch()..start();
+      final got = await g.channels();
+      g.ownUntil = DateTime.now().millisecondsSinceEpoch + 6000;
+      g.quiet--;
+      quietOn = false;
+      _alog('القراية الأخيرة: ${got.length} قناة في ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} ث');
+      var bad = 0, miss = 0;
+      final first = <String>[];
+      for (final (radio, order, skip) in checks) {
+        final r = chOrderCheck([for (final c in got) if (c.radio == radio) c], order, ignore: skip);
+        bad += r.$1;
+        miss += r.$3;
+        first.addAll(r.$2);
+      }
+      setState(() => rx = got);
+      _lastFull = got;
+      if (cancel) {
+        report.add('وقفت بإيدك — دوس «كمّل» يكمّل الترتيب من حالة الريسيفر');
+        canContinue = true;
+        return;
+      }
+      if (bad == 0) {
+        _alog('الترتيب مطابق للملف ✓ (القنوات المتطابقة بس${miss > 0 ? ' • $miss مش لاقيها' : ''})');
+        report.add('الترتيب مطابق للملف ✓');
+        await chApplyRunSave(_sn, null);
+        done = true;
+      } else {
+        _alog('الترتيب مش مطابق: $bad مكان مختلف');
+        for (final x in first.take(5)) {
+          _alog(x);
+        }
+        report.add('الترتيب فيه $bad مكان مختلف عن الملف${first.isEmpty ? '' : ' — أولها: ${first.first}'}');
+        canContinue = sortRound < 2;
+        if (!canContinue) report.add('جربت مرتين زيادة ولسه — ابعتلي السجل');
+      }
+    } finally {
+      if (quietOn) g.quiet--;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _continueSort() async {
+    final full = _lastFull;
+    if (full == null || gm == null) return;
+    setState(() {
+      busy = true;
+      cancel = false;
+      canContinue = false;
+      sortRound++;
+    });
+    _alog('كمّل الترتيب (مرة ${sortRound + 1}) من القايمة الحقيقية');
+    try {
+      await _sortAll(full);
+    } catch (e) {
+      _alog('خطأ وقفني: $e');
+      report.add('خطأ وقفني: $e');
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> _takeSatNames() async {
+    final g = gm;
+    if (g == null || satFromFile.isEmpty) return;
+    final byIdx = {for (final s in rxSats) s.index: s};
+    final rows = [for (final e in satFromFile.entries) '${byIdx[e.key]?.name ?? 'قمر ${e.key + 1}'} ← ${e.value}'];
+    if (!await confirm(context, 'هسمّي ${rows.length} قمر في التطبيق بأسامي الملف:\n${rows.take(8).join('\n')}${rows.length > 8 ? '\n…' : ''}\n\nالأسامي دي في التطبيق بس — على التلفزيون هيفضل القديم.')) return;
+    final sn = stbSnKey(g);
+    final m = satNamesRead(sn)..addAll(satFromFile);
+    await satNamesSave(sn, m);
+    _alog('أسامي الأقمار من الملف → التطبيق: ${rows.length} (${rows.take(5).join('، ')})');
+    if (mounted) toast(context, 'اتحفظ ✓ ${rows.length} اسم قمر في التطبيق — على التلفزيون هيفضل القديم');
   }
 
   Widget _row(String a, String b, {Color? c}) => Padding(
@@ -11366,7 +12476,8 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
   Widget build(BuildContext context) {
     final pl = plan;
     final low = pl != null && pl.origCount > 0 && pl.matched < pl.origCount * 0.5;
-    final mTv = pl == null ? 0 : _moves(pl.wantTv, false), mRa = pl == null ? 0 : _moves(pl.wantRadio, true);
+    final mv = mTvC + mRaC;
+    final rec = runRec;
     return Scaffold(
       appBar: AppBar(title: const Text('طبّق الملف على الريسيفر'), actions: [IconButton(onPressed: busy ? null : _load, icon: const Icon(Icons.refresh_rounded))]),
       body: ListView(padding: const EdgeInsets.all(12), children: [
@@ -11374,33 +12485,79 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
           color: kGold.withValues(alpha: 0.10),
           child: const Padding(
             padding: EdgeInsets.all(12),
-            child: Text('تجريبي: بيبعت تعديلات الملف (مسح / أسامي / قفل / ترتيب) للريسيفر بالشبكة بالأوامر اللي التطبيق بيستخدمها أصلاً. الأقمار والترددات بالفلاشة بس — مش بتتبعت.', style: TextStyle(fontSize: 12, height: 1.5)),
+            child: Text('تجريبي: بيبعت تعديلات الملف (مسح / أسامي / قفل / ترتيب) للريسيفر بالشبكة بالأوامر اللي التطبيق بيستخدمها أصلاً.', style: TextStyle(fontSize: 12, height: 1.5)),
           ),
         ),
         if (_editLock && gm != null) chEditLockBanner(context, gm!, after: _load),
-        if (busy) ...[
-          const SizedBox(height: 12),
-          const LinearProgressIndicator(),
-          Padding(padding: const EdgeInsets.all(8), child: Text(step, style: const TextStyle(fontSize: 12))),
-          if (plan != null) Align(child: TextButton(onPressed: () => setState(() => cancel = true), child: const Text('وقّف'))),
-        ],
+        if (busy)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                LinearProgressIndicator(value: pTotal > 0 ? (pDone / pTotal).clamp(0.0, 1.0) : null),
+                const SizedBox(height: 8),
+                Text('$step${pTotal > 0 ? ' • $pDone من $pTotal' : ''}$_etaLeft', style: const TextStyle(fontSize: 12)),
+                if (plan != null) Align(alignment: AlignmentDirectional.centerEnd, child: TextButton(onPressed: () => setState(() => cancel = true), child: const Text('وقّف'))),
+              ]),
+            ),
+          ),
         if (err.isNotEmpty) Padding(padding: const EdgeInsets.all(12), child: Text(err, style: const TextStyle(color: kBad))),
+        if (rec != null && !busy && pl != null)
+          Card(
+            color: Colors.orange.withValues(alpha: .12),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('المرة اللي فاتت اتقطعت ${hhmm(rec['at'] is int ? rec['at'] as int : 0)} (${rec['stage'] == 'sort' ? 'وقت الترتيب' : 'وقت الأسامي/المسح'}${rec['done'] != null ? ' — وصل ${rec['done']}${rec['total'] != null ? ' من ${rec['total']}' : ''}' : ''}).', style: const TextStyle(fontSize: 12.5)),
+                const Text('«كمّل» بيقرا الريسيفر زي ما هو دلوقتي ويبعت اللي فاضل بس.', style: TextStyle(fontSize: 11.5, color: kMuted)),
+                Row(children: [
+                  FilledButton.icon(onPressed: () => _run(resume: true), icon: const Icon(Icons.play_arrow_rounded), label: const Text('كمّل')),
+                  const SizedBox(width: 8),
+                  TextButton(
+                      onPressed: () async {
+                        await chApplyRunSave(_sn, null);
+                        setState(() => runRec = null);
+                      },
+                      child: const Text('تجاهل')),
+                ]),
+              ]),
+            ),
+          ),
         if (pl != null) ...[
           Card(
             child: Padding(
               padding: const EdgeInsets.all(12),
               child: Column(children: [
+                Text('هيتعمل: ${pl.del.length} مسح، ${pl.ren.length} اسم، $mv حركة — ${chEtaText(_eta)}', style: const TextStyle(fontWeight: FontWeight.w800, color: kGold)),
+                const Divider(),
                 _row('قنوات الريسيفر', '${rx.length}'),
                 _row('اتطابقت مع الملف', '${pl.matched} من ${pl.origCount}${pl.byName > 0 ? ' (${pl.byName} بالاسم)' : ''}', c: low ? kBad : null),
-                const Divider(),
                 _row('هتتمسح', '${pl.del.length}'),
                 _row('أسامي هتتغير', '${pl.ren.length}'),
                 _row('قفل / فتح (تجريبي)', '${pl.lockOn.length} / ${pl.lockOff.length}'),
-                _row('حركات الترتيب (تقريباً)', '${mTv + mRa}${mTv + mRa > 0 ? ' • ${chMovesEta(mTv + mRa)} (تقدير)' : ''}'),
-                if (pl.extra > 0) _row('على الريسيفر ومش في الملف (هتفضل في الآخر)', '${pl.extra}', c: kMuted),
+                _row('حركات الترتيب (أقل عدد)', '$mv'),
+                if (pl.extra > 0) _row('على الريسيفر ومش في الملف (هتفضل مكانها)', '${pl.extra}', c: kMuted),
               ]),
             ),
           ),
+          if (nonNet.isNotEmpty || satFromFile.isNotEmpty)
+            Card(
+              color: Colors.orange.withValues(alpha: .12),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const Text('دول مش هينفع يتبعتوا بالشبكة — لازم الملف يتحط على الريسيفر بالفلاشة', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: Colors.orangeAccent)),
+                  const SizedBox(height: 4),
+                  for (final x in nonNet) Text('• $x', style: const TextStyle(fontSize: 12.5, height: 1.5)),
+                  if (satFromFile.isNotEmpty && !nonNet.any((x) => x.startsWith('أسامي الأقمار'))) Text('• أسامي الأقمار (${satFromFile.length}) مختلفة عن الريسيفر', style: const TextStyle(fontSize: 12.5, height: 1.5)),
+                  if (satFromFile.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(onPressed: busy ? null : _takeSatNames, icon: const Icon(Icons.drive_file_rename_outline_rounded, size: 18), label: Text('خد أسامي الأقمار من الملف كأسامي في التطبيق (${satFromFile.length})')),
+                    const Text('الأسامي دي في التطبيق بس — على التلفزيون هيفضل القديم', style: TextStyle(fontSize: 11, color: kMuted)),
+                  ],
+                ]),
+              ),
+            ),
           if (low)
             Card(
               color: Colors.red.withValues(alpha: .12),
@@ -11417,12 +12574,23 @@ class _ChFApplyPageState extends State<ChFApplyPage> {
                 if (pl.missing.length > 200) Text('… و${pl.missing.length - 200} كمان', style: const TextStyle(fontSize: 11, color: kMuted)),
               ],
             ),
-          const Padding(padding: EdgeInsets.fromLTRB(4, 8, 4, 8), child: Text('الترتيب: لو الملف فيه قنوات مش على الريسيفر بتتشال من الحساب، والباقي بيترتب زي الملف. الأقمار والترددات بالفلاشة بس.', style: TextStyle(fontSize: 11, color: kMuted))),
+          const Padding(padding: EdgeInsets.fromLTRB(4, 8, 4, 8), child: Text('الترتيب: القنوات اللي على الريسيفر ومش في الملف بتفضل في مكانها، واللي مش على الريسيفر بتتشال من الحساب.', style: TextStyle(fontSize: 11, color: kMuted))),
           FilledButton.icon(
-            onPressed: busy || (pl.empty && mTv + mRa == 0) || pl.matched == 0 ? null : _run,
+            onPressed: busy || (pl.empty && mv == 0) || pl.matched == 0 ? null : () => _run(),
             icon: const Icon(Icons.send_rounded),
-            label: Text(pl.matched == 0 ? 'مفيش ولا قناة اتطابقت' : pl.empty && mTv + mRa == 0 ? 'الريسيفر زي الملف — مفيش حاجة تتبعت' : 'ابعت للريسيفر'),
+            label: Text(pl.matched == 0 ? 'مفيش ولا قناة اتطابقت' : pl.empty && mv == 0 ? 'الريسيفر زي الملف — مفيش حاجة تتبعت' : 'ابعت للريسيفر'),
           ),
+          if (!pl.empty && mv > 0)
+            OutlinedButton.icon(
+              onPressed: busy || pl.matched == 0 ? null : () => _run(namesOnly: true),
+              icon: const Icon(Icons.text_fields_rounded),
+              label: const Text('الأسامي والمسح بس (من غير ترتيب)'),
+            ),
+          if (canContinue && !busy)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: FilledButton.tonalIcon(onPressed: _continueSort, icon: const Icon(Icons.replay_rounded), label: const Text('كمّل — صلّح الباقي من القايمة الحقيقية')),
+            ),
           if (report.isNotEmpty)
             Card(
               child: Padding(
@@ -14729,6 +15897,68 @@ String stbAutoName(String model, String ip, List<String> otherModels, int n) {
   return oct.isEmpty ? m : '$m (.$oct)';
 }
 
+// ---------- chapply: اتصال تلقائي بآخر ريسيفر ----------
+/// بيزيد كل ما تبويب الريسيفر يتفتح
+final ValueNotifier<int> kRxTabOpened = ValueNotifier<int>(0);
+
+class StbLast {
+  final String ip, sn, model;
+  const StbLast(this.ip, this.sn, this.model);
+}
+
+/// آخر ريسيفر اتصلت بيه بنجاح (العنوان + S/N + الموديل)
+StbLast? stbLastRead() {
+  try {
+    final m = jsonDecode(Store.p.getString('stb_last_rx') ?? '') as Map;
+    final l = StbLast('${m['ip'] ?? ''}', '${m['sn'] ?? ''}', '${m['model'] ?? ''}');
+    if (l.ip.isNotEmpty || l.sn.isNotEmpty) return l;
+  } catch (_) {}
+  final ip = Store.receiverIp;
+  return ip == null || ip.isEmpty ? null : StbLast(ip, '', KnownStb.modelAt(ip) ?? '');
+}
+
+Future<void> stbLastSave(String ip, String sn, String model) => Store.p.setString('stb_last_rx', jsonEncode({'ip': ip, 'sn': sn, 'model': model}));
+
+/// بيشوف بورت 20000 مفتوح ولا لأ (من غير دخول) — ثانيتين بالكتير
+Future<bool> stbProbe(String ip) async {
+  try {
+    final s = await Socket.connect(ip, kStbPort, timeout: const Duration(seconds: 2));
+    s.destroy();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// العنوان اللي هنتصل بيه: آخر عنوان لو بيرد، ولو لأ ندوّر بالـS/N في إعلانات الريسيفرات.
+/// null = مش لاقيه → منعملش حاجة (عمره ما بيختار ريسيفر تاني)
+Future<String?> stbAutoFind(StbLast last, {required Future<bool> Function(String ip) probe, required Future<Map<String, StbInfo>> Function() discover, bool skipProbe = false}) async {
+  if (!skipProbe && last.ip.isNotEmpty && await probe(last.ip)) {
+    AppLog.add('STB', 'اتصال تلقائي: ${last.ip} بيرد');
+    return last.ip;
+  }
+  if (last.sn.isEmpty) {
+    AppLog.add('STB', 'اتصال تلقائي: ${last.ip} مش بيرد ومفيش S/N أدوّر بيه — مش هعمل حاجة');
+    return null;
+  }
+  AppLog.add('STB', 'اتصال تلقائي: ${skipProbe ? 'العنوان ده ريسيفر تاني' : '${last.ip} مش بيرد'} — بدوّر على S/N …${last.sn.length > 4 ? last.sn.substring(last.sn.length - 4) : last.sn}');
+  Map<String, StbInfo> m;
+  try {
+    m = await discover();
+  } catch (_) {
+    m = {};
+  }
+  for (final e in m.entries) {
+    if (e.value.serial == last.sn) {
+      final ip = e.value.ip.isNotEmpty ? e.value.ip : e.key;
+      AppLog.add('STB', 'اتصال تلقائي: لقيته على $ip');
+      return ip;
+    }
+  }
+  AppLog.add('STB', 'اتصال تلقائي: مش لاقيه (مقفول أو برا الشبكة) — مش هعمل حاجة');
+  return null;
+}
+
 class StbBook {
   static List<StbSaved> get all {
     try {
@@ -17217,7 +18447,9 @@ String gmLoginXml(String name, String uuid) =>
 class GmPacket {
   final int type, status;
   final List<int> body; // بعد فك zlib
-  GmPacket(this.type, this.status, this.body);
+  /// chapply: اتعمل من notify 2002 (مش رد حقيقي من الريسيفر)
+  final bool viaNotify;
+  GmPacket(this.type, this.status, this.body, {this.viaNotify = false});
 }
 
 int _u32(List<int> b, int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
@@ -17266,9 +18498,121 @@ dynamic gmClean(dynamic v) {
   return v;
 }
 
+// ---------- chapply: أسامي بحروف مش UTF-8 (Salik H1: الاسم بيبدأ بـ \u0006 وبعده بايتات كود صفحة عربي) ----------
+const List<int> _kCp1256Hi = [
+  0x20AC, 0x067E, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0679, 0x2039, 0x0152, 0x0686, 0x0698, 0x0688, //
+  0x06AF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x06A9, 0x2122, 0x0691, 0x203A, 0x0153, 0x200C, 0x200D, 0x06BA, //
+  0x00A0, 0x060C, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x06BE, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF, //
+  0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x061B, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x061F, //
+  0x06C1, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F, //
+  0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x00D7, 0x0637, 0x0638, 0x0639, 0x063A, 0x0640, 0x0641, 0x0642, 0x0643, //
+  0x00E0, 0x0644, 0x00E2, 0x0645, 0x0646, 0x0647, 0x0648, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x0649, 0x064A, 0x00EE, 0x00EF, //
+  0x064B, 0x064C, 0x064D, 0x064E, 0x00F4, 0x064F, 0x0650, 0x00F7, 0x0651, 0x00F9, 0x0652, 0x00FB, 0x00FC, 0x200E, 0x200F, 0x06D2,
+];
+
+String gmCp1256(List<int> b) => String.fromCharCodes([for (final x in b) x < 0x80 ? x : _kCp1256Hi[x - 0x80]]);
+
+/// ISO-8859-6 — null لو فيه بايت مش متعرّف فيه
+String? gmIso88596(List<int> b) {
+  final out = <int>[];
+  for (final x in b) {
+    if (x < 0xA0) {
+      if (x >= 0x80) return null;
+      out.add(x);
+    } else if (x == 0xA0 || x == 0xA4 || x == 0xAD) {
+      out.add(x);
+    } else if (x == 0xAC) {
+      out.add(0x060C);
+    } else if (x == 0xBB) {
+      out.add(0x061B);
+    } else if (x == 0xBF) {
+      out.add(0x061F);
+    } else if (x >= 0xC1 && x <= 0xDA) {
+      out.add(0x0621 + x - 0xC1);
+    } else if (x >= 0xE0 && x <= 0xF2) {
+      out.add(0x0640 + x - 0xE0);
+    } else {
+      return null;
+    }
+  }
+  return String.fromCharCodes(out);
+}
+
+int _arScore(String s) {
+  var n = 0;
+  for (final r in s.runes) {
+    if ((r >= 0x0621 && r <= 0x064A) || r == 0x20 || (r >= 0x30 && r <= 0x39) || (r >= 0x41 && r <= 0x5A) || (r >= 0x61 && r <= 0x7A)) n++;
+  }
+  return n;
+}
+
+/// اسم جاي كبايتات: بنشيل حروف التحكم اللي في الأول (علامة الكود في DVB)، ولو UTF-8 سليم بنسيبه زي ما هو،
+/// غير كده بنجرب ISO-8859-6 وwindows-1256 وناخد اللي فيه حروف عربي أكتر
+String gmDecodeName(List<int> bytes) {
+  var b = bytes;
+  int? marker;
+  var k = 0;
+  while (k < b.length && b[k] < 0x20) {
+    marker ??= b[k];
+    k++;
+  }
+  b = b.sublist(k);
+  try {
+    return utf8.decode(b);
+  } catch (_) {}
+  final iso = gmIso88596(b);
+  if (marker == 0x02 && iso != null) return iso;
+  final cp = gmCp1256(b);
+  if (iso != null && _arScore(iso) > _arScore(cp)) return iso;
+  return cp;
+}
+
+int _gmOddLogged = 0;
+
+/// بيصلّح كل النصوص في JSON اتقرا كـ latin1 (كل بايت حرف) — بيرجعها بايتات ويفكها صح
+dynamic gmFixLatin1Strings(dynamic v) {
+  if (v is String) {
+    final cu = v.codeUnits;
+    if (cu.every((c) => c < 0x80)) {
+      var k = 0;
+      while (k < v.length && cu[k] < 0x20) {
+        k++;
+      }
+      return k == 0 ? v : v.substring(k);
+    }
+    if (cu.any((c) => c > 0xFF)) return v;
+    final out = gmDecodeName(cu);
+    if (_gmOddLogged < 5) {
+      _gmOddLogged++;
+      AppLog.add('STB', 'اسم مش UTF-8: ${cu.take(24).map((c) => c.toRadixString(16).padLeft(2, '0')).join(' ')} → «$out»');
+    }
+    return out;
+  }
+  if (v is List) return [for (final x in v) gmFixLatin1Strings(x)];
+  if (v is Map) return {for (final e in v.entries) e.key: gmFixLatin1Strings(e.value)};
+  return v;
+}
+
 dynamic gmDecodeBody(List<int> body, bool json) {
   if (body.isEmpty) return null;
   final txt = utf8.decode(body, allowMalformed: true);
+  // chapply: الجسم مش UTF-8 سليم (H1) → نقراه بايت بايت ونفك كل اسم لوحده (الـUTF-8 السليم بيفضل زي ما هو بالظبط)
+  if (txt.contains('\uFFFD') && (json || txt.trimLeft().startsWith('[') || txt.trimLeft().startsWith('{'))) {
+    var ok = true;
+    try {
+      utf8.decode(body);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok) {
+      final l1 = latin1.decode(body);
+      for (final t in [l1, l1.replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '')]) {
+        try {
+          return gmClean(gmFixLatin1Strings(jsonDecode(t)));
+        } catch (_) {}
+      }
+    }
+  }
   if (json || txt.trimLeft().startsWith('[') || txt.trimLeft().startsWith('{')) {
     try {
       return gmClean(jsonDecode(txt));
@@ -17398,6 +18742,54 @@ List<StbTp> chTpsFromChannels(List<StbChannel> list, int sat) {
 }
 
 /// الأقمار اللي عليها قنوات في [list] — مع عدد القنوات. اللي مالوش اسم من الريسيفر بيتسمى «قمر N»
+// ---------- sortfix: أقمار مفضلة + أسامي أقمار (التطبيق بس) ----------
+// المفتاح = S/N الريسيفر، ولو مش متسجل يبقى IP — نفس مفتاح ChListCache.satSel تقريباً (cur.sn == info.serial)
+String stbSnKey(GmClient g) => (g.info?.serial ?? '').isNotEmpty ? g.info!.serial : 'ip_${g.host}';
+String satFavKey(String sn) => 'stb_satfav_$sn';
+List<int> satFavsRead(String sn) => [for (final v in Store.p.getStringList(satFavKey(sn)) ?? []) int.tryParse(v) ?? -1]..removeWhere((x) => x < 0);
+Future<void> satFavsSave(String sn, List<int> favs) => Store.p.setStringList(satFavKey(sn), [for (final x in favs) '$x']);
+
+/// أسماء الأقمار اللي سمّاها أحمد في التطبيق بس — مبتتبعتش للريسيفر أبداً (مفيش أمر شبكة لتسمية قمر)
+String satNamesKey(String sn) => 'stb_satnames_$sn';
+Map<int, String> satNamesRead(String sn) {
+  try {
+    final m = jsonDecode(Store.p.getString(satNamesKey(sn)) ?? '{}') as Map;
+    return {for (final e in m.entries) int.parse('${e.key}'): '${e.value}'.trim()}..removeWhere((_, v) => v.isEmpty);
+  } catch (_) {
+    return {};
+  }
+}
+
+Future<void> satNamesSave(String sn, Map<int, String> names) =>
+    Store.p.setString(satNamesKey(sn), jsonEncode({for (final e in names.entries) '${e.key}': e.value}));
+String satDisplay(Map<int, String> names, StbSat s) => names[s.index] ?? s.name;
+
+/// حوار تسمية قمر (التطبيق بس): بيرجع الاسم الجديد، أو '' للرجوع للأصلي، أو null للإلغاء
+Future<String?> satRenameDialog(BuildContext context, StbSat sat, String current) async {
+  final c = TextEditingController(text: current);
+  return showDialog<String>(
+    context: context,
+    builder: (c2) => AlertDialog(
+      title: Text('سمّي «${sat.name}»'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(controller: c, autofocus: true, decoration: const InputDecoration(hintText: 'اسم القمر في التطبيق')),
+        const SizedBox(height: 10),
+        const Text('الاسم ده في التطبيق بس — على التلفزيون هيفضل القديم', style: TextStyle(fontSize: 12, color: kMuted)),
+      ]),
+      actions: [
+        if (current != sat.name) TextButton(onPressed: () => Navigator.pop(c2, ''), child: const Text('رجّع الاسم الأصلي')),
+        TextButton(onPressed: () => Navigator.pop(c2), child: const Text('إلغاء')),
+        FilledButton(
+            onPressed: () {
+              final v = c.text.trim();
+              Navigator.pop(c2, v.isEmpty ? null : v);
+            },
+            child: const Text('حفظ')),
+      ],
+    ),
+  );
+}
+
 List<(StbSat, int)> chSatCounts(List<StbChannel> list, List<StbSat> sats) {
   final cnt = <int, int>{};
   for (final c in list) {
@@ -17618,6 +19010,7 @@ class GmClient extends ChangeNotifier {
     for (final p in gmTakePackets(_buf)) {
       AppLog.add('STB', '← type=${p.type} status=${p.status} body=${p.body.length}B ${p.body.isEmpty ? '' : utf8.decode(p.body.take(300).toList(), allowMalformed: true)}');
       if (p.type >= 2000 && p.type < 3000) {
+        _looseNotify(p.type);
         onNotify?.call(p.type);
         continue;
       }
@@ -17661,11 +19054,13 @@ class GmClient extends ChangeNotifier {
   final Map<int, Future<void>> _reqLock = {};
   /// chedit8: > 0 وقت الترتيب/التعديل → notify 2002 مبيعملش قراية قايمة كاملة (هتتقري مرة واحدة في الآخر)
   int quiet = 0;
+  /// sortfix: لحد الوقت ده notify 2002 جاية من الترتيب اللي إحنا عملناه (القايمة اتسلمت خلاص) — منقراش القايمة كلها تاني
+  int ownUntil = 0;
 
-  Future<dynamic> send(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12)}) async {
+  Future<dynamic> send(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12), bool viaNotifyTag = false}) async {
     if (!connected) {
       final g = await _session();
-      if (!identical(g, this)) return g.send(request, fields, reply: reply, timeout: timeout);
+      if (!identical(g, this)) return g.send(request, fields, reply: reply, timeout: timeout, viaNotifyTag: viaNotifyTag);
     }
     if (!reply) return _send0(request, fields, reply: false, timeout: timeout);
     final prev = _reqLock[request];
@@ -17673,14 +19068,14 @@ class GmClient extends ChangeNotifier {
     _reqLock[request] = gate.future;
     try {
       if (prev != null) await prev;
-      return await _send0(request, fields, reply: true, timeout: timeout);
+      return await _send0(request, fields, reply: true, timeout: timeout, viaNotifyTag: viaNotifyTag);
     } finally {
       gate.complete();
       if (identical(_reqLock[request], gate.future)) _reqLock.remove(request);
     }
   }
 
-  Future<dynamic> _send0(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12)}) async {
+  Future<dynamic> _send0(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12), bool viaNotifyTag = false}) async {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
     // v-ch5: طلبات الباسورد (1056 فحص، 1008 فتح الشاشة، 1052 تغيير) مبتتكتبش بالباسورد في السجل
@@ -17696,6 +19091,7 @@ class GmClient extends ChangeNotifier {
       _wait.remove(request);
       throw TimeoutException('الريسيفر مردش على طلب $request');
     });
+    if (p.viaNotify) return viaNotifyTag ? kGmViaNotify : null;
     if (p.status != 0) throw StateError(kStbStatus[p.status] ?? 'خطأ ${p.status}');
     return gmDecodeBody(p.body, json);
   }
@@ -17754,14 +19150,38 @@ class GmClient extends ChangeNotifier {
     }
   }
 
+  /// sortfix: قراية صفحة واحدة بس من القايمة (FromIndex/ToIndex) بنفس الطريقة اللي نجحت قبل كده
+  Future<List<StbChannel>> channelsRange(int from, int to) async {
+    final v = Store.p.getString('stb_lv_${info?.serial ?? ''}');
+    final use = v != null && _listVariants.contains(v) ? v : _listVariants.first;
+    for (var w = 0; playerOps > 0 && w < 100; w++) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    return _listPage(use, from, to, const Duration(seconds: 20));
+  }
+
   Future<List<StbChannel>> channels({void Function(int got)? progress}) async {
     listNote = '';
     final sn = info?.serial ?? '';
     AppLog.add('STB', 'LIST الريسيفر $host S/N $sn ${info?.model ?? ''}');
-    final st = await state();
-    final total = int.tryParse('${st['ChannelNum'] ?? ''}') ?? 0;
-    AppLog.add('STB', 'LIST حالة: ${st.keys.take(12).join(',')} • ChannelNum=${total > 0 ? total : 'مش جاي'}');
-    final end = total > 0 ? total - 1 : 4999;
+    // chapply: ريسيفرات زي Salik H1 مبتديش القايمة غير بعد سلسلة الفتح بتاعة G-MScreen (23،16،20،22،24،15،12)
+    final seqKey = 'stb_seq_$sn';
+    var seqDone = false;
+    Map<String, dynamic> seqSt = {};
+    if (sn.isNotEmpty && Store.p.getString(seqKey) == '1') {
+      seqSt = await openSequence();
+      seqDone = true;
+    }
+    var total = gmChannelNum(seqSt['15']);
+    if (total <= 0) total = await _num15(sn);
+    if (total <= 0) {
+      final st = await state();
+      total = int.tryParse('${st['ChannelNum'] ?? ''}') ?? 0;
+      AppLog.add('STB', 'LIST حالة: ${st.keys.take(12).join(',')} • ChannelNum=${total > 0 ? total : 'مش جاي'}');
+    } else {
+      AppLog.add('STB', 'LIST ChannelNum=$total (من طلب 15)');
+    }
+    var end = total > 0 ? total - 1 : 4999;
     // الطريقة اللي نجحت قبل كده للريسيفر ده نجرّبها الأول، وبعدها باقي الطرق (قراية بس)
     final saved = Store.p.getString('stb_lv_$sn');
     final order = [if (saved != null && _listVariants.contains(saved)) saved, ..._listVariants.where((v) => v != saved)];
@@ -17779,8 +19199,36 @@ class GmClient extends ChangeNotifier {
         break;
       }
     }
+    if (use == null && !seqDone) {
+      // chapply: نجرب سلسلة الفتح (قراية بس) وبعدين طلب 0 تاني
+      AppLog.add('STB', 'LIST كل الطرق رجعت فاضي — بجرب سلسلة الفتح بتاعة G-MScreen');
+      seqSt = await openSequence();
+      seqDone = true;
+      final n = gmChannelNum(seqSt['15']);
+      if (n > 0) {
+        total = n;
+        end = n - 1;
+      }
+      for (final v in order) {
+        try {
+          first = await _listPage(v, 0, min(99, end), const Duration(seconds: 8));
+        } catch (e) {
+          AppLog.add('STB', 'LIST $v ✗ $e');
+          first = [];
+        }
+        if (first.isNotEmpty) {
+          use = v;
+          if (sn.isNotEmpty) await Store.p.setString(seqKey, '1');
+          AppLog.add('STB', 'LIST نفع بعد سلسلة الفتح — هبدأ بيها المرة الجاية للريسيفر ده');
+          break;
+        }
+      }
+    }
     if (use == null) {
-      listNote = 'الريسيفر ($host) رد على كل طرق طلب القايمة برد فاضي';
+      final fav = gmFavListType(seqSt['16']);
+      listNote = fav
+          ? 'الريسيفر فاتح على قايمة مفضلة فاضية — افتح قايمة كل القنوات على التلفزيون'
+          : 'الريسيفر ($host) رد على كل طرق طلب القايمة برد فاضي';
       AppLog.add('STB', 'LIST $listNote');
       return [];
     }
@@ -17808,6 +19256,42 @@ class GmClient extends ChangeNotifier {
       from = to + 1;
     }
     return out;
+  }
+
+  /// chapply: سلسلة فتح القنوات بتاعة G-MScreen (GsChannelListFragment) — كلها طلبات قراية، واحد ورا التاني.
+  /// بترجع ردودها بالرقم ('15' → ChannelNum، '16' → cur_channel_list_type). مفيش 1007 ولا أي طلب بيغيّر حاجة.
+  Future<Map<String, dynamic>> openSequence() async {
+    final out = <String, dynamic>{};
+    for (final r in kGmOpenSeq) {
+      try {
+        final v = await send(r, {}, timeout: const Duration(seconds: 4));
+        out['$r'] = v;
+        var pv = '';
+        try {
+          pv = jsonEncode(v);
+        } catch (_) {
+          pv = '$v';
+        }
+        AppLog.add('STB', 'H1 seq $r → ${pv.length > 300 ? pv.substring(0, 300) : pv}');
+      } catch (e) {
+        AppLog.add('STB', 'H1 seq $r ✗ $e');
+      }
+    }
+    return out;
+  }
+
+  /// chapply: عدد القنوات من طلب 15 الأول (H1)، ولو الريسيفر ده مبيردش عليه (زي ما ممكن H8) بنفتكر ومنسألوش تاني
+  Future<int> _num15(String sn) async {
+    final k = 'stb_n15_$sn';
+    if (Store.p.getString(k) == 'no') return 0;
+    try {
+      final n = gmChannelNum(await send(15, {}, timeout: const Duration(seconds: 3)));
+      if (sn.isNotEmpty) await Store.p.setString(k, n > 0 ? 'ok' : 'no');
+      return n;
+    } catch (_) {
+      if (sn.isNotEmpty) await Store.p.setString(k, 'no');
+      return 0;
+    }
   }
 
   Future<String?> playingId() async {
@@ -18013,13 +19497,76 @@ class GmClient extends ChangeNotifier {
   }
 
   /// G-MScreen نفسه مش بيستنى رد على الطلبات دي — بنستنى شوية، ولو مفيش رد نكمّل
-  Future<void> _sendLoose(int req, Map<String, dynamic> f) async {
-    try {
-      await send(req, f, timeout: const Duration(seconds: 5));
-    } on TimeoutException {
-      AppLog.add('STB', 'no reply to $req (normal for G-MScreen) — continuing');
+  /// chapply: الانتظار بقى على قد الريسيفر: لو بيرد بسرعة (0.1–1.3 ثانية في السجلات) بنستنى ×3 من أبطأ رد بس،
+  /// ولو نوع الطلب ده مبيردش خالص (مرتين ورا بعض) بنستنى 1.2 ثانية بدل 5. ولو notify 2002 جت قبل الرد نكمّل على طول.
+  final Map<int, List<int>> _looseLat = {};
+  final Map<int, int> _looseSilent = {};
+  final Map<int, int> _looseSentAt = {};
+  Duration looseWaitFor(int req) => gmLooseWait(lat: _looseLat[req] ?? const [], silent: _looseSilent[req] ?? 0);
+
+  /// chapply: notify 2002 (القايمة اتغيرت) — لو في طلب تعديل مستني رد، نعتبره وصل ونكمّل
+  void _looseNotify(int type) {
+    if (type != 2002) return;
+    for (final r in kGmListEditReqs) {
+      final c = _wait[r];
+      if (c != null && !c.isCompleted && _looseSentAt.containsKey(r)) {
+        _wait.remove(r);
+        AppLog.add('STB', 'notify 2002 قبل رد $r — بكمّل على طول');
+        c.complete(GmPacket(r, 0, const [], viaNotify: true));
+      }
     }
   }
+
+  Future<void> _sendLoose(int req, Map<String, dynamic> f) async {
+    final w = looseWaitFor(req);
+    final sw = Stopwatch()..start();
+    _looseSentAt[req] = DateTime.now().millisecondsSinceEpoch;
+    try {
+      final r = await send(req, f, timeout: w, viaNotifyTag: true);
+      if (r != kGmViaNotify) {
+        final l = _looseLat[req] ??= [];
+        l.add(sw.elapsedMilliseconds);
+        if (l.length > 10) l.removeAt(0);
+        _looseSilent[req] = 0;
+      }
+    } on TimeoutException {
+      _looseSilent[req] = (_looseSilent[req] ?? 0) + 1;
+      AppLog.add('STB', 'no reply to $req بعد ${w.inMilliseconds}ms (normal for G-MScreen) — continuing');
+    } finally {
+      _looseSentAt.remove(req);
+    }
+  }
+}
+
+/// chapply: سلسلة الفتح بتاعة G-MScreen لما تبويب القنوات يتفتح (قراية بس)
+const List<int> kGmOpenSeq = [23, 16, 20, 22, 24, 15, 12];
+
+/// ChannelNum من رد (15 أو 14). 0 = مش جاي
+int gmChannelNum(dynamic r) {
+  final m = GmClient.first(r);
+  return int.tryParse('${m['ChannelNum'] ?? ''}') ?? 0;
+}
+
+/// رد 16: cur_channel_list_type > 0 = الريسيفر فاتح على قايمة مفضلة (0 = كل القنوات)
+bool gmFavListType(dynamic r) {
+  final m = GmClient.first(r);
+  final v = int.tryParse('${m['cur_channel_list_type'] ?? ''}');
+  return v != null && v > 0;
+}
+
+/// chapply: الطلبات اللي بتغيّر قايمة القنوات (أسامي، مسح، قفل، نقل) — 2002 بتيجي بعدها
+const Set<int> kGmListEditReqs = {1001, 1002, 1003, 1005};
+const Object kGmViaNotify = Object();
+
+/// chapply: مدة الانتظار لطلب «loose»: ×3 من أبطأ رد اتشاف + 0.4 ثانية (بين 1.5 و5 ثواني)،
+/// ولو الطلب ده مبيردش (مرتين ورا بعض ومفيش رد قبل كده) 1.2 ثانية، وأول مرة خالص 5 ثواني زي الأول
+Duration gmLooseWait({required List<int> lat, required int silent}) {
+  if (lat.isNotEmpty) {
+    final mx = lat.reduce(max);
+    return Duration(milliseconds: (mx * 3 + 400).clamp(1500, 5000));
+  }
+  if (silent >= 2) return const Duration(milliseconds: 1200);
+  return const Duration(seconds: 5);
 }
 
 /// إعدادات الترددة اللي بنقيس عليها (نفس حقول DataConvertLockTpSettingInfo)
@@ -21978,6 +23525,9 @@ class _PcMousePadState extends State<PcMousePad> {
 
 /// تبويب التطبيق الحالي (0 الشبكة .. 3 الكمبيوتر) — علشان الشاشة توقف لما تسيب التبويب
 final ValueNotifier<int> kAppTab = ValueNotifier<int>(0);
+
+/// sortfix P3: طيّ هيدر صفحة القنوات لما القايمة تتسكرول لتحت (بيرجع لما ترجع لفوق)
+final ValueNotifier<bool> kChChromeHidden = ValueNotifier<bool>(false);
 
 enum PcGMode { mouse, touch }
 
@@ -27093,7 +28643,7 @@ class _StbGroupsPageState extends State<StbGroupsPage> {
             subtitle: Text(stbRelayOn() ? 'التسجيل متاح. لو القناة مااشتغلتش بالطريقة دي بيرجع مباشر لوحده.' : 'مباشر من الريسيفر زي الأول — من غير تسجيل', style: const TextStyle(fontSize: 12, color: kMuted)),
             onChanged: (v) async {
               await Store.p.setBool('stb_relay', v);
-              StreamTeeProxy.sessionBroken = false;
+              RelayPolicy.reset();
               setState(() {});
             },
           ),
@@ -31004,14 +32554,65 @@ String gmBusyAction({required bool ownRecent, required int tries, int maxTries =
   return ownRecent ? 'own' : 'other';
 }
 
+/// pmtproxy: إمتى البث يعدّي على التطبيق (البروكسي) وإمتى مباشر من الريسيفر.
+/// قبل كده: البروكسي لو فشل مرة واحدة → الجلسة كلها مباشر لحد ما التطبيق يتقفل (ده اللي وقّف تصليح الـ PMT لـ 5 KIDS).
+/// دلوقتي: الفشل بيرجّع مباشر للفتحة دي بس + القناة دي كام دقيقة؛ القناة التانية بتجرب البروكسي تاني،
+/// والقنوات اللي محتاجة تصليح الـ PMT دايماً على البروكسي (التصليح مش بيتعمل غير فيه).
+class RelayPolicy {
+  static final Map<String, DateTime> _directUntil = {};
+  static DateTime? _lastSwitch;
+  static const directFor = Duration(minutes: 3);
+  static const normalWait = Duration(seconds: 6);
+  static const slowWait = Duration(seconds: 12);
+  static const afterSwitch = Duration(seconds: 15);
+  static const fixRetries = 2;
+
+  /// الريسيفر لسه متغيّر لقناة تانية (ممكن يتأخر شوية قبل ما يبعت)
+  static void noteSwitch([DateTime? now]) => _lastSwitch = now ?? DateTime.now();
+
+  /// البروكسي مجابش ولا بايت للقناة دي → القناة دي بس مباشر كام دقيقة
+  static void noteFail(String url, [DateTime? now]) => _directUntil[url] = (now ?? DateTime.now()).add(directFor);
+
+  /// القناة اشتغلت على البروكسي → نشيلها من المباشر
+  static void noteOk(String url) => _directUntil.remove(url);
+
+  static void reset() {
+    _directUntil.clear();
+    _lastSwitch = null;
+  }
+
+  static bool justSwitched([DateTime? now]) {
+    final t = _lastSwitch;
+    return t != null && (now ?? DateTime.now()).difference(t) < afterSwitch;
+  }
+
+  /// (بروكسي ولا لأ، السبب للسجل)
+  static (bool, String) decide(String url, {required bool fixNeeded, DateTime? now}) {
+    if (fixNeeded) return (true, 'القناة محتاجة تصليح الـ PMT — لازم تعدّي على التطبيق');
+    final until = _directUntil[url];
+    final n = now ?? DateTime.now();
+    if (until != null && n.isBefore(until)) {
+      return (false, 'القناة دي منفعتش على التطبيق من شوية — مباشر لحد ${until.hour.toString().padLeft(2, '0')}:${until.minute.toString().padLeft(2, '0')}');
+    }
+    if (until != null) _directUntil.remove(url);
+    return (true, 'عادي');
+  }
+
+  /// مهلة أول بايت: أطول لو الريسيفر لسه متغيّر أو القناة محتاجة تصليح
+  static Duration firstByteWait({required bool fixNeeded, DateTime? now}) => fixNeeded || justSwitched(now) ? slowWait : normalWait;
+}
+
 class StreamTeeProxy {
   final String upstream;
   final Map<String, String> headers;
   final void Function(String)? log;
   final Duration firstByteTimeout;
 
-  /// chedit8: لو التشغيل عن طريق التطبيق فشل مرة → باقي الجلسة مباشر من الريسيفر (زي chedit5) لحد ما التطبيق يتقفل
-  static bool sessionBroken = false;
+  /// chedit8 كان: فشل مرة → الجلسة كلها مباشر. pmtproxy: اتلغى (شوف RelayPolicy) — false = امسح الذاكرة
+  static bool get sessionBroken => false;
+  static set sessionBroken(bool v) {
+    if (!v) RelayPolicy.reset();
+  }
 
   ServerSocket? _srv;
   late final Uri _up = Uri.parse(upstream);
@@ -31627,24 +33228,13 @@ class MpvChEngine extends ChEngine {
       }
     }));
     var openUrl = url;
-    if (url.startsWith('http://') && p.platform is mk.NativePlayer && stbRelayOn() && !StreamTeeProxy.sessionBroken) {
+    final fixNeeded = deep && isStbStream(url);
+    final (useProxy, whyPath) = RelayPolicy.decide(url, fixNeeded: fixNeeded);
+    if (url.startsWith('http://') && p.platform is mk.NativePlayer && stbRelayOn() && useProxy) {
       try {
-        final px = StreamTeeProxy(url,
-            headers: const {'User-Agent': kGmStreamUA},
-            log: (t) => AppLog.add('PLAYER', t),
-            fix: deep && isStbStream(url) ? (fix ?? const TsFixSpec()) : null,
-            watch: !deep && isStbStream(url) ? watch : null,
-            onNeedFix: (why) {
-              if (_closed || _w > 0 || ready.isCompleted) return;
-              AppLog.add('PLAYER', 'proxy: الريسيفر مش باعت جدول القناة (PMT) والصورة موجودة — ${why}');
-              ready.completeError(TsNeedFix(why));
-            });
-        if (deep && isStbStream(url)) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT جاهز لو الريسيفر باعته فاضي (من القايمة: ${fix ?? 'مفيش PIDs'})');
-        await px.start();
-        _px = px;
+        final px = await _newProxy();
         openUrl = px.localUrl;
-        AppLog.add('PLAYER', 'mpv: البث بيعدّي على ${px.localUrl} (اتصال واحد بالريسيفر — علشان التسجيل)');
-        px.failed.then((why) => _fallbackDirect(why)).ignore();
+        AppLog.add('PLAYER', 'mpv: البث بيعدّي على ${px.localUrl} (اتصال واحد بالريسيفر — علشان التسجيل) • السبب: $whyPath • مهلة أول بايت ${px.firstByteTimeout.inSeconds}ث');
       } catch (e) {
         _px = null;
         noRecWhy = 'البروكسي المحلي مااشتغلش ($e) — القناة شغالة مباشر بس من غير تسجيل';
@@ -31656,9 +33246,9 @@ class MpvChEngine extends ChEngine {
       noRecWhy = 'التسجيل محتاج «تشغيل عن طريق التطبيق» مفتوح في إعدادات مشغّل القنوات';
       if (deep) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT محتاج «تشغيل عن طريق التطبيق» مفتوح — مش هيتعمل المرة دي');
       AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر (الإعداد مقفول) — من غير تسجيل');
-    } else if (StreamTeeProxy.sessionBroken) {
+    } else if (!useProxy) {
       noRecWhy = 'التسجيل مش متاح على القناة دي دلوقتي';
-      AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر (التشغيل عن طريق التطبيق منفعش قبل كده في الجلسة دي)');
+      AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر ($whyPath)');
     }
     if (_closed) {
       await _px?.close();
@@ -31676,6 +33266,7 @@ class MpvChEngine extends ChEngine {
     }
     _err = null;
     _init = true;
+    if (_px != null) RelayPolicy.noteOk(url);
     final v = p.state.track.video;
     AppLog.add('PLAYER', 'mpv شغال: صورة ${_w}x$_h${v.codec == null ? '' : ' • ${v.codec}'}${v.decoder == null ? '' : ' • ${v.decoder}'}');
     await logTracks();
@@ -31685,12 +33276,67 @@ class MpvChEngine extends ChEngine {
     _diag = Timer.periodic(const Duration(seconds: 10), (_) => _tick());
   }
 
-  /// chedit8: البروكسي مجابش بث → نقفله ونشغّل الرابط المباشر بتاع الريسيفر زي chedit5 (من غير تسجيل)، وباقي الجلسة مباشر
-  Future<void> _fallbackDirect(String why) async {
+  int _pxRetries = 0;
+
+  /// pmtproxy: بروكسي جديد (أول مرة + إعادة المحاولة لقنوات التصليح)
+  Future<StreamTeeProxy> _newProxy() async {
+    final fixNeeded = deep && isStbStream(url);
+    final px = StreamTeeProxy(url,
+        headers: const {'User-Agent': kGmStreamUA},
+        log: (t) => AppLog.add('PLAYER', t),
+        firstByteTimeout: RelayPolicy.firstByteWait(fixNeeded: fixNeeded),
+        fix: fixNeeded ? (fix ?? const TsFixSpec()) : null,
+        watch: !deep && isStbStream(url) ? watch : null,
+        onNeedFix: (why) {
+          if (_closed || _w > 0 || _ready.isCompleted) return;
+          AppLog.add('PLAYER', 'proxy: الريسيفر مش باعت جدول القناة (PMT) والصورة موجودة — ${why}');
+          _ready.completeError(TsNeedFix(why));
+        });
+    if (fixNeeded && _pxRetries == 0) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT جاهز لو الريسيفر باعته فاضي (من القايمة: ${fix ?? 'مفيش PIDs'})');
+    await px.start();
+    _px = px;
+    px.failed.then((why) => _onProxyFail(px, why)).ignore();
+    return px;
+  }
+
+  /// pmtproxy: البروكسي مجابش ولا بايت — قناة تصليح: نجرب البروكسي تاني (لحد مرتين)، غير كده مباشر للفتحة دي بس
+  Future<void> _onProxyFail(StreamTeeProxy px, String why) async {
+    if (_closed || _directUsed || _init || !identical(px, _px)) return;
+    final fixNeeded = deep && isStbStream(url);
+    if (fixNeeded && _pxRetries < RelayPolicy.fixRetries) {
+      _pxRetries++;
+      AppLog.add('PLAYER', 'mpv: البروكسي منفعش ($why) — القناة محتاجة تصليح الـ PMT فبجرب البروكسي تاني (محاولة $_pxRetries من ${RelayPolicy.fixRetries}) بدل المباشر');
+      _ignoreErrUntil = DateTime.now().add(const Duration(milliseconds: 2500));
+      _px = null;
+      try {
+        await px.close();
+      } catch (_) {}
+      if (_closed) return;
+      try {
+        final n = await _newProxy();
+        if (_closed) {
+          await n.close();
+          return;
+        }
+        await _p?.open(mk.Media(n.localUrl, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
+      } catch (e) {
+        AppLog.add('PLAYER', 'mpv: إعادة البروكسي ✗ $e — بشغّل مباشر');
+        await _fallbackDirect(why, fixNeeded: true);
+      }
+      return;
+    }
+    await _fallbackDirect(why, fixNeeded: fixNeeded);
+  }
+
+  /// chedit8: البروكسي مجابش بث → نقفله ونشغّل الرابط المباشر بتاع الريسيفر (من غير تسجيل).
+  /// pmtproxy: للفتحة دي بس + القناة دي كام دقيقة (مش الجلسة كلها)
+  Future<void> _fallbackDirect(String why, {bool fixNeeded = false}) async {
     if (_closed || _directUsed || _init) return;
     _directUsed = true;
-    StreamTeeProxy.sessionBroken = true;
-    AppLog.add('PLAYER', 'mpv: التشغيل عن طريق التطبيق منفعش ($why) — بشغّل مباشر من الريسيفر زي الأول (من غير تسجيل) لحد ما التطبيق يتقفل');
+    if (!fixNeeded) RelayPolicy.noteFail(url);
+    AppLog.add('PLAYER', fixNeeded
+        ? 'mpv: البروكسي منفعش ($why) بعد ${RelayPolicy.fixRetries} محاولات تانية — بشغّل مباشر (من غير تصليح الـ PMT، غالباً من غير صورة). الفتحة الجاية هتجرب البروكسي تاني'
+        : 'mpv: التشغيل عن طريق التطبيق منفعش ($why) — بشغّل القناة دي مباشر من الريسيفر (من غير تسجيل) ${RelayPolicy.directFor.inMinutes} دقايق؛ باقي القنوات بتجرب التطبيق عادي');
     _ignoreErrUntil = DateTime.now().add(const Duration(milliseconds: 2500));
     final px = _px;
     _px = null;
@@ -32550,10 +34196,12 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     if (gen != _gen || !mounted) return false;
     if (ok) {
       AppLog.add('PLAYER', 'الريسيفر اتغيّر لـ ${target.name} ✓ بعد ${sw.elapsedMilliseconds}ms — مستني ثانية يظبط');
+      RelayPolicy.noteSwitch();
       kStbPlaying.value = target.id;
       await Future.delayed(const Duration(milliseconds: 1200));
     } else {
       AppLog.add('PLAYER', 'الريسيفر ماأكدش إنه اتغيّر لـ ${target.name} خلال 5 ثواني — بجرب أشغّل برضو');
+      RelayPolicy.noteSwitch();
       if (mounted) toast(context, 'الريسيفر ماأكدش تغيير القناة — بجرب أشغّلها');
     }
     return gen == _gen && mounted;
