@@ -3880,6 +3880,8 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
         _last2002 = DateTime.now().millisecondsSinceEpoch;
         if (c.quiet > 0) {
           AppLog.add('STB', 'notify 2002 وقت الترتيب/التعديل — القايمة هتتقري مرة واحدة لما يخلص');
+        } else if (GmClient.playerOpen > 0 && channels.isNotEmpty) {
+          AppLog.add('STB', 'notify 2002 والمشغّل مفتوح — القايمة هتتحدّث بعد ما تقفله');
         } else {
           loadChannels(quiet: channels.isNotEmpty);
         }
@@ -4069,6 +4071,10 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     if (channels.isEmpty) {
       unawaited(loadChannels());
     } else if (chBgRefreshNeeded(rxFresh: _rxFresh, listAt: _listAt, last2002: _last2002, now: now)) {
+      if (GmClient.playerOpen > 0) {
+        AppLog.add('STB', 'القنوات: المشغّل مفتوح — التحديث من الريسيفر بعد ما تقفله');
+        return;
+      }
       unawaited(loadChannels(quiet: true));
     } else {
       AppLog.add('STB', 'القنوات: النسخة اللي معايا من ${chStamp(_listAt)} (أقل من 10 دقايق) — مش هقرا من الريسيفر دلوقتي');
@@ -5111,6 +5117,8 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
       i = 0;
     }
     await Navigator.push(context, MaterialPageRoute(builder: (_) => StbPlayerPage(gm: gm!, list: list, index: i)));
+    // hd1: التحديث اللي اتأجل وقت المشغّل (لو محتاجه)
+    if (mounted && GmClient.playerOpen == 0 && view != 0) _maybeRefresh();
   }
 
   /// المشغل الخارجي القديم (VLC وغيره)
@@ -17254,6 +17262,39 @@ class GmClient extends ChangeNotifier {
   void Function(List<StbChannel> soFar)? onListPage;
   /// الاتصال المفتوح حاليًا من تبويب الريسيفر (الريسيفر بيقبل موبايل واحد بس، فالكاست بيستخدم نفس الاتصال)
   static GmClient? active;
+
+  /// hd1: الريسيفر بيقبل دخول واحد: فتح الاتصالات بقى واحد ورا التاني (مفيش دخولين في نفس اللحظة)
+  static Future<void>? _connecting;
+  /// hd1: آخر مرة اتصال من التطبيق اتقفل/اتقطع أو اتفتح (الريسيفر بياخد ثواني لحد ما يفضّي المكان)
+  static int _ownLostMs = 0, _ownOpenMs = 0;
+  /// hd1: المشغّل بيغيّر القناة/بيطلب الرابط دلوقتي → قراية القايمة في الخلفية تستنى
+  static int playerOps = 0;
+  /// hd1: صفحة المشغّل مفتوحة → تحديث القايمة الهادي في الخلفية مايبدأش
+  static int playerOpen = 0;
+
+  /// hd1: الاتصال المفتوح التاني لنفس الريسيفر (لو صفحة لسه ماسكة اتصال قديم اتقفل — زي المشغّل بعد ما التطبيق رجع من الخلفية)
+  GmClient? get _peer {
+    final a = active;
+    return gmPickSession(selfConnected: connected, activeIsOther: a != null && !identical(a, this), activeConnected: a?.connected ?? false, sameHost: a?.host == host) == 'peer' ? a : null;
+  }
+
+  /// hd1: بيرجّع الاتصال اللي هيتبعت عليه: ده لو مفتوح، أو المفتوح التاني لنفس الريسيفر، أو بيفتح واحد (بعد ما أي فتح تاني يخلص)
+  Future<GmClient> _session() async {
+    if (connected) return this;
+    while (_connecting != null) {
+      try {
+        await _connecting;
+      } catch (_) {}
+    }
+    if (connected) return this;
+    final p = _peer;
+    if (p != null) {
+      AppLog.add('STB', 'الاتصال ده اتقفل — بستخدم الاتصال المفتوح بالريسيفر (مش هفتح دخول تاني)');
+      return p;
+    }
+    await connect();
+    return this;
+  }
   Socket? _s;
   StreamSubscription? _sub;
   Timer? _keep;
@@ -17269,7 +17310,44 @@ class GmClient extends ChangeNotifier {
       b.take(n).map((e) => e.toRadixString(16).padLeft(2, '0')).join(' ') + (b.length > n ? ' …(${b.length})' : '');
 
   Future<StbInfo> connect() async {
+    while (_connecting != null) {
+      try {
+        await _connecting;
+      } catch (_) {}
+    }
+    final gate = Completer<void>();
+    _connecting = gate.future;
+    try {
+      for (var tries = 0;; tries++) {
+        try {
+          return await _connect0();
+        } on SocketException catch (e) {
+          if (e.message != _kBusy) rethrow;
+          final now = DateTime.now().millisecondsSinceEpoch;
+          final a = active;
+          final ownRecent = (a != null && !identical(a, this) && a.connected) || now - _ownLostMs < 15000 || now - _ownOpenMs < 15000 || playerOps > 0;
+          final act = gmBusyAction(ownRecent: ownRecent, tries: tries);
+          if (act == 'retry') {
+            final wait = 1500 * (tries + 1);
+            AppLog.add('STB', 'الريسيفر قال مشغول — غالبًا اتصال التطبيق نفسه لسه مقفلش عنده • هجرب تاني بعد ${wait}ms (محاولة ${tries + 2})');
+            await Future.delayed(Duration(milliseconds: wait));
+            continue;
+          }
+          if (act == 'own') throw const SocketException('الريسيفر لسه شايف اتصال قديم من التطبيق ده — استنى ثواني وجرب تاني');
+          throw const SocketException('الريسيفر مشغول — اقفل تطبيق G-MScreen من على أي موبايل تاني وجرب');
+        }
+      }
+    } finally {
+      gate.complete();
+      if (identical(_connecting, gate.future)) _connecting = null;
+    }
+  }
+
+  static const String _kBusy = 'busy-no-free-slot';
+
+  Future<StbInfo> _connect0() async {
     await disconnect();
+    _ownOpenMs = DateTime.now().millisecondsSinceEpoch;
     AppLog.add('STB', 'connect $host:$kStbPort');
     final s = await Socket.connect(host, kStbPort, timeout: const Duration(seconds: 6));
     _s = s;
@@ -17295,7 +17373,7 @@ class GmClient extends ChangeNotifier {
     }
     if (i.noFreeSlot) {
       await disconnect();
-      throw const SocketException('الريسيفر مشغول — اقفل تطبيق G-MScreen من على أي موبايل تاني وجرب');
+      throw const SocketException(_kBusy);
     }
     info = i;
     json = i.useJson;
@@ -17330,6 +17408,7 @@ class GmClient extends ChangeNotifier {
   }
 
   void _lost() {
+    if (_s != null) _ownLostMs = DateTime.now().millisecondsSinceEpoch;
     _keep?.cancel();
     _keep = null;
     _s?.destroy();
@@ -17345,6 +17424,7 @@ class GmClient extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    if (_s != null) _ownLostMs = DateTime.now().millisecondsSinceEpoch;
     if (GmClient.active == this) GmClient.active = null;
     _keep?.cancel();
     _keep = null;
@@ -17364,6 +17444,10 @@ class GmClient extends ChangeNotifier {
   int quiet = 0;
 
   Future<dynamic> send(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12)}) async {
+    if (!connected) {
+      final g = await _session();
+      if (!identical(g, this)) return g.send(request, fields, reply: reply, timeout: timeout);
+    }
     if (!reply) return _send0(request, fields, reply: false, timeout: timeout);
     final prev = _reqLock[request];
     final gate = Completer<void>();
@@ -17489,6 +17573,11 @@ class GmClient extends ChangeNotifier {
     var from = min(99, end) + 1;
     var lastFirst = first.first.id;
     while (from <= end) {
+      // hd1: المشغّل بيغيّر القناة → نستنى لحد ما يخلص (لحد 20 ثانية) علشان مانتخانقش على الريسيفر
+      for (var w = 0; playerOps > 0 && w < 100; w++) {
+        if (w == 0) AppLog.add('STB', 'LIST مستني المشغّل يخلص تغيير القناة…');
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
       final to = (from + 99).clamp(0, end);
       final ch = await _listPage(use, from, to, const Duration(seconds: 20));
       if (ch.isEmpty) break;
@@ -29744,6 +29833,9 @@ List<int> playerFilter(List<StbChannel> list, String tab, String q, {Set<String>
 bool playerStalled({required bool playing, required Duration pos, required Duration lastPos, required int sameForMs}) => playing && pos == lastPos && sameForMs >= 10000;
 
 /// اليوزر-إيجنت اللي مشغل G-MScreen بيبعته للريسيفر وهو بيفتح رابط البث (mktvsmart.screen.ijk.c: setOption user_agent)
+/// hd1: رابط بث من الريسيفر (http://<ip>:8085/player.N)
+bool isStbStream(String u) => RegExp(r'^http://[^/]+:8085/player\.').hasMatch(u);
+
 const String kGmStreamUA = 'AppleCoreMedia/1.0.0.9A405 (iPad; U; CPU OS 5_0_1 like Mac OS X; zh_cn)';
 
 // ---------------- محرك تشغيل القنوات: الجديد (mpv/ffmpeg بيفك الصورة بنفسه) أو القديم (مشغل الموبايل) ----------------
@@ -29796,6 +29888,14 @@ class MpvTune {
     if (ramMb <= 3072) return 40 * mib;
     return 64 * mib;
   }
+
+  /// hd1: إعدادات الفحص الأعمق (مرة واحدة بعد ما الفحص العادي يفشل) — القنوات العادية مش بتشوفها خالص
+  static Map<String, String> deepProbeProps(bool stb) => {
+        if (stb) 'demuxer-lavf-format': 'mpegts',
+        'demuxer-lavf-probesize': '10000000',
+        'demuxer-lavf-analyzeduration': '10',
+        'network-timeout': '30',
+      };
 
   static Map<String, String> cacheProps(int? ramMb) => {
         'cache': 'yes',
@@ -29943,7 +30043,7 @@ abstract class ChEngine extends ChangeNotifier {
   /// [path] فاضي = وقّف التسجيل
   Future<void> recSet(String path) async => throw UnsupportedError('التسجيل بالمشغّل الجديد بس');
 
-  static ChEngine create(String kind, String url) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url);
+  static ChEngine create(String kind, String url, {bool deep = false}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep);
 }
 
 /// القديم: video_player (ExoPlayer) — بيعتمد على decoder الموبايل
@@ -30012,6 +30112,256 @@ class ExoChEngine extends ChEngine {
 /// chedit8: chedit7 كان بيستخدم HttpClient بتاع Dart وmpv مستني الهيدر — القناة مااشتغلتش خالص («Failed to open» بعد 15 ث).
 /// دلوقتي «ريلاي شفاف»: طلب mpv نفسه بيروح للريسيفر (Host بس اتغيّر)، والرد كله (بهيدره أو من غيره) بيرجع لـ mpv زي ما هو
 /// = نفس اللي mpv كان بيشوفه مباشر. ولو الريسيفر مبعتش حاجة خلال 6 ثواني → التشغيل يرجع مباشر لوحده.
+/// hd1: تحليل بث MPEG-TS (للسجل بس — مبيغيّرش البث): مكان الـ sync، حجم الباكت، PAT/PMT، أنواع التراكات،
+/// عدد الباكتات لكل PID، وهل البث متشفّر (transport_scrambling_control ≠ 0)، وهل فيه SPS للصورة.
+class TsStream {
+  final int pid, type;
+  const TsStream(this.pid, this.type);
+}
+
+class TsInfo {
+  int offset = -1, pktSize = 0, packets = 0, scrambled = 0, pmtPid = -1, program = -1, pcrPid = -1;
+  final List<TsStream> streams = [];
+  final Map<int, int> pidCount = {};
+  final Map<int, int> pidScrambled = {};
+  bool videoSps = false, videoIdr = false;
+  int videoPesStarts = 0;
+  bool get synced => offset >= 0;
+
+  /// الـ PID بتاع أول تراك صورة في الـ PMT (أو -1)
+  int get videoPid => streams.where((s) => tsStreamKind(s.type) == 'video').map((s) => s.pid).firstOrNull ?? -1;
+
+  /// البث متشفّر: أكتر من 20% من باكتات تراكات الـ PMT (أو كل الباكتات لو مفيش PMT) عليها بتات التشفير
+  bool get isScrambled {
+    if (packets == 0) return false;
+    if (streams.isEmpty) return scrambled * 5 > packets;
+    var n = 0, s = 0;
+    for (final st in streams) {
+      n += pidCount[st.pid] ?? 0;
+      s += pidScrambled[st.pid] ?? 0;
+    }
+    return n > 0 && s * 5 > n;
+  }
+}
+
+/// نوع التراك من stream_type في الـ PMT
+String tsStreamKind(int t) {
+  switch (t) {
+    case 0x01:
+    case 0x02:
+    case 0x10:
+    case 0x1B:
+    case 0x24:
+    case 0x42:
+    case 0xEA:
+      return 'video';
+    case 0x03:
+    case 0x04:
+    case 0x0F:
+    case 0x11:
+    case 0x81:
+    case 0x87:
+      return 'audio';
+    default:
+      return 'other';
+  }
+}
+
+String tsStreamName(int t) {
+  const m = {
+    0x01: 'MPEG-1 فيديو',
+    0x02: 'MPEG-2 فيديو',
+    0x10: 'MPEG-4 فيديو',
+    0x1B: 'H.264',
+    0x24: 'HEVC/H.265',
+    0x42: 'AVS',
+    0xEA: 'VC-1',
+    0x03: 'MPEG-1 صوت',
+    0x04: 'MPEG-2 صوت',
+    0x0F: 'AAC',
+    0x11: 'AAC-LATM',
+    0x81: 'AC-3',
+    0x87: 'E-AC-3',
+    0x06: 'خاص (ترجمة/تيليتكست/AC-3؟)',
+  };
+  return m[t] ?? '0x${t.toRadixString(16).padLeft(2, '0')}';
+}
+
+/// أول مكان فيه sync TS (0x47) متكرر 5 مرات ورا بعض بحجم باكت 188/192/204 → (offset, size) أو (-1, 0)
+(int, int) tsFindSync(Uint8List a) {
+  for (final p in const [188, 192, 204]) {
+    for (var i = 0; i < p && i + 4 * p < a.length; i++) {
+      var ok = true;
+      for (var k = 0; k < 5; k++) {
+        if (a[i + k * p] != 0x47) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return (i, p);
+    }
+  }
+  return (-1, 0);
+}
+
+TsInfo tsAnalyze(Uint8List a) {
+  final r = TsInfo();
+  final (off, size) = tsFindSync(a);
+  if (off < 0) return r;
+  r.offset = off;
+  r.pktSize = size;
+  // في 192 (M2TS) الـ sync بعد 4 بايت timecode — بنحسب من الـ sync نفسه؛ 204 فيها 16 بايت RS في الآخر
+  final psi = <int, BytesBuilder>{}; // تجميع جدول PSI لو أطول من باكت
+  final pmtDone = <int>{};
+  var patDone = false;
+  int zeros = 0, lastNal = -1;
+  void scanVideo(Uint8List p, int from, int to) {
+    for (var i = from; i < to; i++) {
+      final b = p[i];
+      if (zeros >= 2 && b == 1) {
+        lastNal = i + 1;
+      } else if (lastNal == i) {
+        final avc = b & 0x1f, hevc = (b >> 1) & 0x3f;
+        if (avc == 7 || hevc == 33) r.videoSps = true;
+        if (avc == 5 || hevc == 19 || hevc == 20) r.videoIdr = true;
+      }
+      zeros = b == 0 ? zeros + 1 : 0;
+    }
+  }
+
+  void parseSection(int pid, Uint8List s) {
+    if (s.length < 8) return;
+    final tid = s[0];
+    final len = ((s[1] & 0x0f) << 8) | s[2];
+    if (len + 3 > s.length || len < 9) return;
+    final end = 3 + len - 4; // من غير CRC
+    if (pid == 0 && tid == 0 && !patDone) {
+      for (var i = 8; i + 4 <= end; i += 4) {
+        final prog = (s[i] << 8) | s[i + 1];
+        final pp = ((s[i + 2] & 0x1f) << 8) | s[i + 3];
+        if (prog != 0) {
+          r.program = prog;
+          r.pmtPid = pp;
+          break; // الريسيفر بيبعت برنامج واحد (القناة اللي شغالة)
+        }
+      }
+      patDone = true;
+    } else if (tid == 2 && pid == r.pmtPid && !pmtDone.contains(pid)) {
+      pmtDone.add(pid);
+      r.pcrPid = ((s[8] & 0x1f) << 8) | s[9];
+      final pil = ((s[10] & 0x0f) << 8) | s[11];
+      var i = 12 + pil;
+      while (i + 5 <= end) {
+        final t = s[i];
+        final ep = ((s[i + 1] & 0x1f) << 8) | s[i + 2];
+        final il = ((s[i + 3] & 0x0f) << 8) | s[i + 4];
+        r.streams.add(TsStream(ep, t));
+        i += 5 + il;
+      }
+    }
+  }
+
+  for (var i = off; i + 188 <= a.length; i += size) {
+    if (a[i] != 0x47) {
+      // اتلخبط: ندوّر على sync تاني من هنا
+      final rest = Uint8List.sublistView(a, i);
+      final (o2, _) = tsFindSync(rest);
+      if (o2 < 0) break;
+      i += o2 - size;
+      continue;
+    }
+    r.packets++;
+    final pusi = (a[i + 1] & 0x40) != 0;
+    final pid = ((a[i + 1] & 0x1f) << 8) | a[i + 2];
+    final tsc = (a[i + 3] >> 6) & 3;
+    final afc = (a[i + 3] >> 4) & 3;
+    r.pidCount[pid] = (r.pidCount[pid] ?? 0) + 1;
+    if (tsc != 0) {
+      r.scrambled++;
+      r.pidScrambled[pid] = (r.pidScrambled[pid] ?? 0) + 1;
+    }
+    var p = i + 4;
+    if (afc == 2 || afc == 0) continue; // مفيش payload
+    if (afc == 3) p += 1 + a[i + 4];
+    final end = i + 188;
+    if (p >= end) continue;
+    if (tsc != 0) continue; // متشفّر: مش هنقرا جواه
+    final isPsi = pid == 0 || (pid == r.pmtPid && r.pmtPid >= 0);
+    if (isPsi) {
+      if (pusi) {
+        final ptr = a[p];
+        final st = p + 1 + ptr;
+        if (st >= end) continue;
+        psi[pid] = BytesBuilder()..add(Uint8List.sublistView(a, st, end));
+      } else if (psi[pid] != null) {
+        psi[pid]!.add(Uint8List.sublistView(a, p, end));
+      }
+      final bb = psi[pid];
+      if (bb != null && bb.length >= 3) {
+        final s = bb.toBytes();
+        final len = ((s[1] & 0x0f) << 8) | s[2];
+        if (s.length >= len + 3) {
+          parseSection(pid, s);
+          psi.remove(pid);
+        }
+      }
+      continue;
+    }
+    final vp = r.videoPid;
+    if (vp >= 0 && pid == vp) {
+      if (pusi && end - p >= 9 && a[p] == 0 && a[p + 1] == 0 && a[p + 2] == 1) {
+        r.videoPesStarts++;
+        zeros = 0;
+        lastNal = -1;
+        final hl = a[p + 8];
+        scanVideo(a, min(end, p + 9 + hl), end);
+      } else {
+        scanVideo(a, p, end);
+      }
+    }
+  }
+  return r;
+}
+
+/// سطر السجل بالعربي
+String tsSummary(TsInfo r, int bytes) {
+  if (!r.synced) return 'مش لاقي sync بتاع MPEG-TS في أول ${(bytes / 1024).round()} KB (البث مش TS أو متلخبط)';
+  final sb = StringBuffer('TS: باكت ${r.pktSize} من بايت ${r.offset} • ${r.packets} باكت');
+  if (r.pmtPid < 0) {
+    sb.write(' • مفيش PAT/PMT');
+  } else {
+    sb.write(' • برنامج ${r.program} PMT=${r.pmtPid}');
+    for (final s in r.streams) {
+      sb.write(' • ${tsStreamName(s.type)} PID ${s.pid}: ${r.pidCount[s.pid] ?? 0} باكت');
+      if ((r.pidScrambled[s.pid] ?? 0) > 0) sb.write(' (${r.pidScrambled[s.pid]} متشفّر)');
+    }
+    if (r.streams.isEmpty) sb.write(' • الـ PMT فاضي');
+  }
+  if (r.videoPid >= 0) {
+    sb.write(' • الصورة: ${r.videoPesStarts} بداية PES، SPS ${r.videoSps ? 'موجود' : 'مش موجود'}، IDR ${r.videoIdr ? 'موجود' : 'مش موجود'}');
+    if ((r.pidCount[r.videoPid] ?? 0) == 0) sb.write(' • الريسيفر مش باعت باكتات الصورة خالص');
+  } else if (r.pmtPid >= 0 && r.streams.isNotEmpty) {
+    sb.write(' • مفيش تراك صورة في الـ PMT');
+  }
+  if (r.isScrambled) sb.write(' • البث متشفّر');
+  return sb.toString();
+}
+
+/// hd1: قرار الاتصال بالريسيفر — الريسيفر بيقبل اتصال واحد بس من الموبايل
+/// 'self' = الاتصال ده مفتوح • 'peer' = استخدم الاتصال المفتوح التاني (نفس الريسيفر) • 'connect' = افتح اتصال جديد
+String gmPickSession({required bool selfConnected, required bool activeIsOther, required bool activeConnected, required bool sameHost}) {
+  if (selfConnected) return 'self';
+  if (activeIsOther && activeConnected && sameHost) return 'peer';
+  return 'connect';
+}
+
+/// hd1: الريسيفر قال «مشغول» وقت الدخول → 'retry' (جرب تاني) • 'own' (اتصال قديم من التطبيق ده) • 'other' (موبايل/تطبيق تاني)
+/// ownRecent = التطبيق كان عنده اتصال مفتوح أو اتقفل من قريب (الريسيفر بياخد ثواني لحد ما يفضّي المكان) أو عملية شغالة
+String gmBusyAction({required bool ownRecent, required int tries, int maxTries = 3}) {
+  if (ownRecent && tries < maxTries) return 'retry';
+  return ownRecent ? 'own' : 'other';
+}
+
 class StreamTeeProxy {
   final String upstream;
   final Map<String, String> headers;
@@ -30034,6 +30384,12 @@ class StreamTeeProxy {
   Uint8List _carry = Uint8List(0);
   int recBytes = 0, served = 0, opens = 0;
   bool _closed = false;
+
+  /// hd1: أول ~3 MB من البث بتتحلل مرة واحدة (TS/PAT/PMT/تشفير) وبتتكتب في السجل
+  BytesBuilder? _probe = BytesBuilder(copy: true);
+  static const int kProbeBytes = 3 * 1024 * 1024;
+  TsInfo? tsInfo;
+  int _lastUpMs = 0, _connBytes = 0;
 
   /// وصل أي بايت من الريسيفر (في أي اتصال)
   bool gotBytes = false;
@@ -30148,7 +30504,14 @@ class StreamTeeProxy {
       return;
     }
     opens++;
-    if (opens > 1) log?.call('proxy: اتصال جديد بالريسيفر (#$opens) — القديم اتقفل');
+    if (opens > 1) {
+      // hd1: ليه mpv فتح الرابط تاني؟ (طلبه + Range + كام بايت وصل في الاتصال اللي فات + من إمتى الريسيفر مبعتش)
+      final rq = latin1.decode(head, allowInvalid: true).split(RegExp(r'\r?\n'));
+      final range = rq.where((l) => l.toLowerCase().startsWith('range:')).map((l) => l.substring(6).trim()).firstOrNull ?? '-';
+      final idle = _lastUpMs == 0 ? '-' : '${DateTime.now().millisecondsSinceEpoch - _lastUpMs}ms';
+      log?.call('proxy: اتصال جديد بالريسيفر (#$opens) — القديم اتقفل • طلب mpv: ${rq.first} • Range=$range • الاتصال اللي فات وصّل ${(_connBytes / 1024).round()} KB • آخر بايت من الريسيفر من $idle');
+    }
+    _connBytes = 0;
     _upSock = up;
     up.add(rewriteRequest(head));
     var mine = false; // الاتصال ده وصّل بايتات
@@ -30173,6 +30536,8 @@ class StreamTeeProxy {
         gotBytes = true;
       }
       served += b.length;
+      _connBytes += b.length;
+      _lastUpMs = DateTime.now().millisecondsSinceEpoch;
       ctl.add(b);
       if (hdrDone) {
         _body(b);
@@ -30276,7 +30641,25 @@ class StreamTeeProxy {
     }
   }
 
+  /// hd1: بنجمع أول 3 MB (من الاتصال الأول بس) ونحللهم مرة واحدة — للسجل بس، البث نفسه مبيتغيرش
+  void _probeAdd(List<int> b) {
+    final p = _probe;
+    if (p == null) return;
+    if (opens > 1 && p.length == 0) {
+      _probe = null;
+      return;
+    }
+    p.add(b.length > kProbeBytes - p.length ? b.sublist(0, kProbeBytes - p.length) : b);
+    if (p.length < kProbeBytes) return;
+    _probe = null;
+    final data = p.takeBytes();
+    final r = tsAnalyze(data);
+    tsInfo = r;
+    log?.call('proxy: تحليل أول ${(data.length / 1048576).toStringAsFixed(1)} MB من البث — ${tsSummary(r, data.length)}');
+  }
+
   void _tee(List<int> b) {
+    _probeAdd(b); // hd1: بعد شيل علامات الـ chunk
     final s = _rec;
     if (s == null) return;
     if (_recSynced) {
@@ -30374,7 +30757,9 @@ class MpvChEngine extends ChEngine {
   int _diagN = 0;
   String _dec = '-';
   final _sw = Stopwatch();
-  MpvChEngine(this.url, {String? hwdec}) {
+  /// hd1: محاولة «فحص أعمق» — بنفرض mpegts ونزوّد حجم/مدة الفحص (لقنوات HD اللي mpv ملقاش صورتها في الفحص العادي)
+  final bool deep;
+  MpvChEngine(this.url, {String? hwdec, this.deep = false}) {
     final m = hwdec ?? stbHwdecMode();
     mode = (m == 'hw' && directBroken) ? 'auto' : m;
   }
@@ -30447,6 +30832,18 @@ class MpvChEngine extends ChEngine {
         await np.setProperty('user-agent', kGmStreamUA);
         await np.setProperty('network-timeout', '15');
         await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
+        if (deep) {
+          // hd1: الفحص العادي (5 MB / 5 ث) ملقاش الصورة → نفرض mpegts (بث الريسيفر TS دايمًا) ونفحص أكتر.
+          // ومهلة شبكة أطول علشان mpv مايقفلش ويفتح الرابط من الأول وسط الفحص
+          for (final e in MpvTune.deepProbeProps(isStbStream(url)).entries) {
+            try {
+              await np.setProperty(e.key, e.value);
+            } catch (err) {
+              AppLog.add('PLAYER', 'mpv مقبلش ${e.key}=${e.value}: $err');
+            }
+          }
+          AppLog.add('PLAYER', 'mpv: محاولة بفحص أعمق (${MpvTune.deepProbeProps(isStbStream(url)).entries.map((e) => '${e.key}=${e.value}').join(' ')})');
+        }
         // «Failed to create file cache»: mpv بيحاول يعمل كاش على الديسك ومعندوش مكان → نقفله (الكاش في الرام كفاية)
         // chedit7: حجز أكبر في الرام + بداية بعد ثانية ونص بث علشان قنوات HD ماتقطعش
         for (final e in MpvTune.cacheProps(ram).entries) {
@@ -30554,6 +30951,9 @@ class MpvChEngine extends ChEngine {
     await p.open(mk.Media(openUrl, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
     try {
       await ready.future.timeout(timeout, onTimeout: () => throw TimeoutException('مهلة'));
+    } catch (e) {
+      if (!_closed) await logTracks(when: 'mpv فشل');
+      rethrow;
     } finally {
       audioOnly?.cancel();
     }
@@ -30561,6 +30961,7 @@ class MpvChEngine extends ChEngine {
     _init = true;
     final v = p.state.track.video;
     AppLog.add('PLAYER', 'mpv شغال: صورة ${_w}x$_h${v.codec == null ? '' : ' • ${v.codec}'}${v.decoder == null ? '' : ' • ${v.decoder}'}');
+    await logTracks();
     await _logDecoder(first: true);
     _sw.start();
     _lastServed = _px?.served ?? 0;
@@ -30585,6 +30986,32 @@ class MpvChEngine extends ChEngine {
       await _p?.open(mk.Media(url, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
     } catch (e) {
       AppLog.add('PLAYER', 'mpv: التشغيل المباشر ✗ $e');
+    }
+  }
+
+  /// hd1: تراكات mpv من track-list: «تراك الصورة: h264 1920x1080» أو «مفيش تراك صورة»
+  Future<void> logTracks({String when = ''}) async {
+    try {
+      final n = int.tryParse(await _prop('track-list/count')) ?? 0;
+      final vids = <String>[], auds = <String>[];
+      for (var i = 0; i < n && i < 16; i++) {
+        final t = await _prop('track-list/$i/type');
+        final codec = await _prop('track-list/$i/codec');
+        if (t == 'video') {
+          final w = await _prop('track-list/$i/demux-w'), h = await _prop('track-list/$i/demux-h');
+          vids.add('${codec.isEmpty ? '?' : codec} ${w.isEmpty ? '?' : w}x${h.isEmpty ? '?' : h}');
+        } else if (t == 'audio') {
+          auds.add(codec.isEmpty ? '?' : codec);
+        }
+      }
+      final ff = await _prop('file-format');
+      AppLog.add('PLAYER', '${when.isEmpty ? '' : '$when: '}${vids.isEmpty ? 'مفيش تراك صورة' : 'تراك الصورة: ${vids.join('، ')}'} • تراكات الصوت: ${auds.isEmpty ? '-' : auds.join('، ')}${ff.isEmpty ? '' : ' • النوع: $ff'}');
+      final ts = _px?.tsInfo;
+      if (vids.isEmpty && ts != null && ts.videoPid >= 0) {
+        AppLog.add('PLAYER', 'الـ PMT فيه صورة (${tsStreamName(ts.streams.firstWhere((s) => s.pid == ts.videoPid).type)} PID ${ts.videoPid}) بس mpv ملقاهاش${ts.isScrambled ? ' — البث متشفّر' : (ts.pidCount[ts.videoPid] ?? 0) == 0 ? ' — الريسيفر مش باعت باكتات الصورة' : ''}');
+      }
+    } catch (e) {
+      AppLog.add('PLAYER', 'track-list ✗ $e');
     }
   }
 
@@ -30910,6 +31337,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   @override
   void initState() {
     super.initState();
+    if (!widget.demo) GmClient.playerOpen++;
     kPip.addListener(_onPip);
     _watch = Timer.periodic(const Duration(seconds: 2), (_) => _watchdog());
     if (widget.demo) {
@@ -30921,6 +31349,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
 
   @override
   void dispose() {
+    if (!widget.demo) GmClient.playerOpen--;
     kPip.removeListener(_onPip);
     _hide?.cancel();
     _watch?.cancel();
@@ -31016,10 +31445,17 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     }
   }
 
+  /// hd1: المحاولة الجاية بفحص أعمق (mpegts + فحص أكبر) — مرة واحدة لكل قناة
+  bool _deepNext = false, _deepTried = false;
+
   Future<void> _open({bool retry = false, int attempt = 0}) async {
     final gen = ++_gen;
     _audN = 0;
-    if (!retry) retries = 0;
+    if (!retry) {
+      retries = 0;
+      _deepNext = false;
+      _deepTried = false;
+    }
     _sameMs = 0;
     _goodMs = 0;
     ChEngine? c; // v7: برّه الـ try علشان نقفله لو المهلة خلصت
@@ -31039,13 +31475,23 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     _pending = null;
     await pend?.close();
     try {
-      if (!await _tuneReceiverFirst(gen)) return;
-      final u = await widget.gm.streamUrl(ch);
+      // hd1: وقت تغيير القناة وطلب الرابط: قراية القايمة في الخلفية بتستنى (طلب واحد للريسيفر في المرة)
+      GmClient.playerOps++;
+      final String? u;
+      try {
+        if (!await _tuneReceiverFirst(gen)) return;
+        u = await widget.gm.streamUrl(ch);
+      } finally {
+        GmClient.playerOps--;
+      }
       if (gen != _gen || !mounted) return;
       if (u == null) throw StateError('الريسيفر مرجّعش رابط بث للقناة دي');
       url = u;
       AppLog.add('PLAYER', 'فتح ${ch.name} → ${u.split('?').first} • المشغّل: ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
-      final nc = ChEngine.create(engine, u);
+      final deep = _deepNext && engine == 'mpv';
+      if (deep) _deepTried = true;
+      _deepNext = false;
+      final nc = ChEngine.create(engine, u, deep: deep);
       c = nc;
       _pending = nc;
       // v7: مهلة 40 ثانية (القمر ممكن ياخد وقت يظبط القناة) + محاولة تانية أوتوماتيك لو خلصت
@@ -31064,6 +31510,15 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         noPicture = nc.size.width == 0;
       });
       if (noPicture) AppLog.add('PLAYER', 'صوت من غير صورة (size=0) — المشغّل ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
+      if (noPicture && nc is MpvChEngine && !nc.deep && !_deepTried && !ch.radio && !(nc.mode == 'hw' && !MpvChEngine.directBroken)) {
+        AppLog.add('PLAYER', 'صوت من غير صورة — هجرب تاني بفحص أعمق للبث');
+        _deepNext = true;
+        await _open(retry: true, attempt: attempt);
+        return;
+      }
+      if (noPicture && nc is MpvChEngine && nc.deep) {
+        AppLog.add('PLAYER', 'حتى بالفحص الأعمق mpv ملقاش صورة للقناة دي (شوف سطر «تحليل أول … MB» و«تراك الصورة» فوق)');
+      }
       if (noPicture && nc is MpvChEngine && nc.mode == 'hw' && !MpvChEngine.directBroken) {
         MpvChEngine.directBroken = true;
         AppLog.add('PLAYER', 'كارت الشاشة المباشر من غير صورة — هجرب التلقائي');
@@ -31092,7 +31547,15 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         engine = 'exo';
         return _open(retry: true, attempt: attempt);
       }
-      if (attempt == 0 && e is TimeoutException && url != null) await _diagStream(url!);
+      // hd1: mpv ملقاش تراكات/المهلة خلصت → مرة واحدة بفحص أعمق قبل أي حاجة تانية
+      if (c is MpvChEngine && !c.deep && !_deepTried && !ch.radio && (e is TimeoutException || '$e'.contains('No video or audio streams'))) {
+        AppLog.add('PLAYER', 'mpv ملقاش صورة/تراكات في الفحص العادي — هجرب تاني بفحص أعمق للبث');
+        if (url != null) await _diagStream(url!);
+        if (gen != _gen || !mounted) return;
+        _deepNext = true;
+        return _open(retry: true, attempt: attempt);
+      }
+      if (attempt == 0 && e is TimeoutException && url != null && !_deepTried) await _diagStream(url!);
       if (attempt == 0 && e is TimeoutException) {
         AppLog.add('PLAYER', 'المهلة خلصت — محاولة تانية أوتوماتيك');
         return _open(retry: true, attempt: 1);
@@ -31179,20 +31642,23 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       final resp = await cl.send(req).timeout(const Duration(seconds: 6));
       final h = resp.headers;
       AppLog.add('PLAYER', 'DIAG ${u.split('?').first} → ${resp.statusCode} type=${h['content-type'] ?? '-'} len=${h['content-length'] ?? '-'} te=${h['transfer-encoding'] ?? '-'} ranges=${h['accept-ranges'] ?? '-'} بعد ${sw.elapsedMilliseconds}ms');
-      final first = <int>[];
+      // hd1: لحد 2 MB أو 8 ثواني، وبعدين تحليل TS (sync في أي مكان، PAT/PMT، تشفير)
+      final got = BytesBuilder(copy: false);
       var total = 0;
       try {
         await for (final chunk in resp.stream.timeout(const Duration(seconds: 6))) {
           total += chunk.length;
-          if (first.length < 400) first.addAll(chunk.take(400 - first.length));
-          if (total >= 200000 || sw.elapsedMilliseconds > 6000) break;
+          if (got.length < 2 * 1024 * 1024) got.add(chunk);
+          if (total >= 2 * 1024 * 1024 || sw.elapsedMilliseconds > 8000) break;
         }
       } on TimeoutException {
         AppLog.add('PLAYER', 'DIAG مفيش بيانات جديدة لمدة 6 ثواني');
       }
-      final head = first.take(16).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
-      final ts = first.length > 188 * 2 && first[0] == 0x47 && first[188] == 0x47 && first[376] == 0x47;
-      AppLog.add('PLAYER', 'DIAG وصل $total بايت في ${sw.elapsedMilliseconds}ms • أول بايتات: ${head.isEmpty ? '-' : head} • شكل MPEG-TS: ${ts ? 'أيوه' : 'لأ'}');
+      final data = got.takeBytes();
+      final head = data.take(16).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+      final r = tsAnalyze(data);
+      AppLog.add('PLAYER', 'DIAG وصل $total بايت في ${sw.elapsedMilliseconds}ms (${(total * 8 / max(1, sw.elapsedMilliseconds) / 1000).toStringAsFixed(1)} Mbps) • أول بايتات: ${head.isEmpty ? '-' : head} • شكل MPEG-TS: ${r.synced ? 'أيوه (من بايت ${r.offset}، باكت ${r.pktSize})' : 'لأ'}');
+      AppLog.add('PLAYER', 'DIAG ${tsSummary(r, data.length)}');
     } catch (e) {
       AppLog.add('PLAYER', 'DIAG ✗ $e');
     } finally {
