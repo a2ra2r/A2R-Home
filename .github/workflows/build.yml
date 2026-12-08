@@ -467,6 +467,44 @@ jobs:
                           result.success(true)
                       }
                       "openUri" -> result.success(openUri(ctx, call.argument<String>("uri") ?: "", call.argument<String>("mime") ?: "*/*"))
+                      // ---- التحديث من جوه التطبيق (GitHub Releases) ----
+                      "updCacheDir" -> {
+                          val d = ctx.externalCacheDir ?: ctx.cacheDir
+                          result.success(d.absolutePath)
+                      }
+                      "updCanInstall" -> {
+                          if (Build.VERSION.SDK_INT >= 26) result.success(ctx.packageManager.canRequestPackageInstalls()) else result.success(true)
+                      }
+                      "updOpenUnknownSources" -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= 26) {
+                                  ctx.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                              }
+                              result.success(true)
+                          } catch (e: Exception) {
+                              result.success(false)
+                          }
+                      }
+                      "updInstall" -> {
+                          val path = call.argument<String>("path") ?: ""
+                          try {
+                              val f = File(path)
+                              val i = Intent(Intent.ACTION_VIEW)
+                              if (Build.VERSION.SDK_INT >= 24) {
+                                  val u = androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".a2r_updprovider", f)
+                                  i.setDataAndType(u, "application/vnd.android.package-archive")
+                                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              } else {
+                                  f.setReadable(true, false)
+                                  i.setDataAndType(Uri.fromFile(f), "application/vnd.android.package-archive")
+                              }
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              ctx.startActivity(i)
+                              result.success(true)
+                          } catch (e: Exception) {
+                              result.error("install", e.message, null)
+                          }
+                      }
                       else -> result.notImplemented()
                   }
               }
@@ -1159,7 +1197,8 @@ jobs:
           perms = ''.join('    <uses-permission android:name="android.permission.%s"/>\n' % x for x in [
               'INTERNET', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE',
               'POST_NOTIFICATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'WAKE_LOCK',
-              'RECEIVE_BOOT_COMPLETED', 'USE_EXACT_ALARM', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION'])
+              'RECEIVE_BOOT_COMPLETED', 'USE_EXACT_ALARM', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION',
+              'REQUEST_INSTALL_PACKAGES'])
           # منبه دقيق لمواعيد الحظر: أندرويد 12 بيطلب SCHEDULE_EXACT_ALARM، و13+ بيكفيه USE_EXACT_ALARM
           perms += '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>\n'
           # v2.0: ملفات الكمبيوتر في Download/A2R — أندرويد 9 وأقدم بس (10+ بيستخدم MediaStore من غير صلاحية)
@@ -1194,7 +1233,11 @@ jobs:
               '            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>\n'
               '            <meta-data android:name="android.accessibilityservice" android:resource="@xml/a2r_access"/>\n'
               '        </service>\n' % (pkg, pkg, pkg))
-          s = s.replace('</application>', receivers + screen + '    </application>', 1)
+          # التحديث من جوه التطبيق: FileProvider لملف الـ APK في كاش التطبيق بس
+          upd = ('        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.a2r_updprovider" android:exported="false" android:grantUriPermissions="true">\n'
+                 '            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/a2r_upd_paths"/>\n'
+                 '        </provider>\n')
+          s = s.replace('</application>', receivers + screen + upd + '    </application>', 1)
           resdir = os.path.join(os.path.dirname(p), 'res')
           os.makedirs(os.path.join(resdir, 'xml'), exist_ok=True)
           os.makedirs(os.path.join(resdir, 'values'), exist_ok=True)
@@ -1211,6 +1254,16 @@ jobs:
               '    <string name="a2r_access_desc">Lets A2R Home tap and swipe on this phone when you control it from your PC.</string>\n'
               '</resources>\n')
           open(p, 'w', encoding='utf-8').write(s)
+          # التحديث من جوه التطبيق: مسارات FileProvider (كاش التطبيق بس) + مكتبة androidx.core
+          open(os.path.join(resdir, 'xml', 'a2r_upd_paths.xml'), 'w', encoding='utf-8').write(
+              '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n'
+              '    <external-cache-path name="upd_ext" path="."/>\n'
+              '    <cache-path name="upd_int" path="."/>\n'
+              '</paths>\n')
+          gk = glob.glob('android/app/build.gradle.kts')
+          assert gk, 'build.gradle.kts not found (FileProvider dependency)'
+          with open(gk[0], 'a', encoding='utf-8') as g:
+              g.write('\ndependencies {\n    implementation("androidx.core:core:1.13.1")\n}\n')
           print(s)
 
           for name in ('MainActivity.kt', 'A2RNative.kt', 'A2RScreen.kt'):
