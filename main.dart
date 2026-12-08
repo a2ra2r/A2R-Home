@@ -3651,6 +3651,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   Future<void>? _loadF;
   List<StbChannel>? _pendingFresh; // قراية جديدة مستنية لحد ما تبطّل تحرّك القايمة
   bool _scrolling = false;
+  bool _chJumpHideDone = false; // rmtbtn
   String get _sn => (cur?.sn ?? '').isNotEmpty ? cur!.sn : 'ip_${gm?.host ?? ''}';
 
   @override
@@ -3659,6 +3660,10 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   bool get connected => gm?.connected == true;
 
   /// sortfix: للاختبار بس (صور الشاشة) — ريسيفر وهمي وقنوات من غير شبكة
+  @visibleForTesting
+  ScrollController get debugChSc => _chSc;
+  @visibleForTesting
+  void debugArmHide() => _chJumpHideDone = false; // rmtbtn
   @visibleForTesting
   void debugSetup(GmClient g, List<StbChannel> l, List<StbSat> sats, {String? playing}) {
     setState(() {
@@ -4307,6 +4312,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
 
   /// chedit9: كل فتحة لقايمة القنوات = محاولة واحدة نروح فيها للقناة الشغالة (وبنعيد مع كل صفحة توصل لحد ما تظهر)
   void _armJump() {
+    _chJumpHideDone = false; // rmtbtn
     _jumpWant = true;
     _jumpWantAt = DateTime.now().millisecondsSinceEpoch;
     _satAuto = true;
@@ -4387,14 +4393,36 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     return n;
   }
 
+  /// rmtbtn: اتجاه سكرول الإيد (forward = لفوق) + المسافة المتجمعة في نفس الاتجاه
+  ScrollDirection _chUserDir = ScrollDirection.idle;
+  double _chDirAcc = 0;
+
   bool _onListNote(ScrollNotification n) {
-    // sortfix P3: سكرول القايمة لتحت بيطيّ الهيدر (فوق 48)، والرجوع لفوق بيرجّعه (تحت 4)
+    // sortfix P3: سكرول القايمة لتحت بيطيّ الهيدر (فوق 48)، والرجوع لفوق (تحت 4) بيرجّعه.
+    // rmtbtn: وكمان أي سكرول بالإيد لفوق ~24 بيرجّع الهيدر على طول (من غير ما توصل لأول قناة)،
+    // ولو نزلت تاني بالإيد يتطوي. القفز للقناة الشغالة (مش بالإيد) مش بيغيّر حاجة من دي.
     if (view == 1) {
       final px = n.metrics.pixels;
-      if (px > 48 && !kChChromeHidden.value) {
-        kChChromeHidden.value = true;
-      } else if (px <= 4 && kChChromeHidden.value) {
+      if (n is UserScrollNotification) {
+        if (n.direction != _chUserDir) _chDirAcc = 0;
+        _chUserDir = n.direction;
+      } else if (n is ScrollUpdateNotification && _chUserDir != ScrollDirection.idle) {
+        final d = n.scrollDelta ?? 0;
+        if (d < 0 && _chUserDir == ScrollDirection.forward) {
+          _chDirAcc += -d;
+          if (_chDirAcc >= 24 && kChChromeHidden.value) kChChromeHidden.value = false;
+        } else if (d > 0 && _chUserDir == ScrollDirection.reverse) {
+          _chDirAcc += d;
+          if (_chDirAcc >= 24 && px > 48 && !kChChromeHidden.value) kChChromeHidden.value = true;
+        }
+      }
+      if (px <= 4 && kChChromeHidden.value) {
         kChChromeHidden.value = false;
+      } else if (px > 48 && !kChChromeHidden.value && !_chJumpHideDone && _chUserDir == ScrollDirection.idle && n is ScrollUpdateNotification && n.dragDetails == null) {
+        // زي الأول: القفزة للقناة الشغالة لما القايمة تفتح بتطوي الهيدر — مرة واحدة بس لكل فتحة،
+        // فتحديث القايمة أو متابعة القناة بعد كده مش بيخفي الهيدر اللي انت رجّعته
+        _chJumpHideDone = true;
+        kChChromeHidden.value = true;
       }
     }
     _chWatch.note(n);
@@ -5204,19 +5232,42 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
               )
             : shown.isEmpty
                 ? EmptyState(icon: (busy || _bgLoad) ? Icons.downloading_rounded : Icons.search_off_rounded, title: (busy || _bgLoad) ? 'بحمّل قنوات ${satF == null ? '' : _satLabel(satF!)}…' : 'مفيش قنوات بالفلتر ده')
-                : NotificationListener<ScrollNotification>(
+                : Stack(children: [
+                  NotificationListener<ScrollNotification>(
                   onNotification: _onListNote,
                   child: ListView.builder(
                     controller: _chSc,
-                    padding: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.only(bottom: 72), // rmtbtn: مساحة تحت زرار الريموت
                     itemCount: shown.length,
                     // chsearch2: كل الصفوف بنفس الطول (الصف النموذجي) — القفز للقناة الشغالة في آلاف القنوات بقى فوري.
                     // من غير كده Flutter بيبني كل الصفوف اللي قبلها واحد واحد (كان بيهنّج التطبيق ويقفله)
                     prototypeItem: _chRowW(StbChannel('00000000000000', 'A', radio, 9998, const {'HD': 1}), 0, f, proto: true),
                     itemBuilder: (c, i) => _chRowW(shown[i], i, f),
                   )),
+                  // rmtbtn: زرار الريموت ظاهر على طول فوق القايمة (يمين تحت، فوق عمود الأرقام — بعيد عن ▶ والنجمة)
+                  if (connected)
+                    PositionedDirectional(
+                      start: 14,
+                      bottom: 12,
+                      child: FloatingActionButton.small(
+                        heroTag: 'rx_remote_fab',
+                        tooltip: 'الريموت',
+                        backgroundColor: kGold,
+                        foregroundColor: const Color(0xFF1A1405),
+                        onPressed: _openRemoteView,
+                        child: const Icon(Icons.settings_remote_rounded),
+                      ),
+                    ),
+                ]),
       ),
     ]);
+  }
+
+  /// rmtbtn: من القايمة للريموت على طول (والهيدر يرجع)
+  void _openRemoteView() {
+    HapticFeedback.selectionClick();
+    kChChromeHidden.value = false;
+    setState(() => view = 0);
   }
 
   /// صف قناة في قايمة القنوات — [proto] = الصف النموذجي (من غير keys) اللي بيحدد طول كل الصفوف
