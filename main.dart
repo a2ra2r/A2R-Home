@@ -37532,6 +37532,79 @@ String? blockNormPkg(String raw) {
   return t;
 }
 
+// ---------------- apps1: قايمة كل التطبيقات المتسطّبة من A2R Link (1.6.1) ----------------
+class LinkApp {
+  final String p, n;
+  final bool sys;
+  const LinkApp(this.p, this.n, {this.sys = false});
+}
+
+/// رد /apps من Link → التطبيقات اللي ينفع تتحظر بس (pure)
+List<LinkApp> linkAppsParse(Map m) {
+  final out = <LinkApp>[];
+  final seen = <String>{};
+  for (final a in (m['apps'] as List? ?? const [])) {
+    if (a is! Map) continue;
+    final p = blockNormPkg('${a['p'] ?? ''}');
+    if (p == null || !seen.add(p)) continue;
+    final n = '${a['n'] ?? ''}'.trim();
+    out.add(LinkApp(p, n.isEmpty ? p : n, sys: a['sys'] == true));
+  }
+  return out;
+}
+
+/// دمج: اللي من الاستهلاك (known) + قوايم الأجهزة. الاسم الحقيقي يغلب الـ package، وتطبيق النظام
+/// يفضل «نظام» بس لو كل الأجهزة اللي فيها قالت كده (pure)
+Map<String, LinkApp> linkAppsMerge(Map<String, String> known, Iterable<List<LinkApp>> lists) {
+  final out = <String, LinkApp>{};
+  known.forEach((p, n) {
+    final k = blockNormPkg(p);
+    if (k != null) out[k] = LinkApp(k, n.trim().isEmpty ? k : n.trim());
+  });
+  final fromDev = <String>{};
+  for (final l in lists) {
+    for (final a in l) {
+      final o = out[a.p];
+      if (o == null) {
+        out[a.p] = a;
+      } else {
+        final name = (o.n == o.p && a.n != a.p) ? a.n : o.n;
+        final sys = fromDev.contains(a.p) ? (o.sys && a.sys) : a.sys;
+        out[a.p] = LinkApp(a.p, name, sys: sys);
+      }
+      fromDev.add(a.p);
+    }
+  }
+  return out;
+}
+
+/// البحث: بالاسم (عربي متطبّع) أو بالـ package (pure)
+bool linkAppMatch(LinkApp a, String q) {
+  final t = q.trim();
+  if (t.isEmpty) return true;
+  final nq = normAr(t);
+  if (nq.isNotEmpty && normAr(a.n).contains(nq)) return true;
+  return a.p.toLowerCase().contains(t.toLowerCase());
+}
+
+/// ترتيب العرض: (تطبيقات عادية، تطبيقات نظام) — كل واحدة بالاسم. تطبيقات النظام بتظهر كلها لو showSys،
+/// وإلا اللي محظور منها بس (علشان متختفيش علامة الصح) (pure)
+(List<LinkApp>, List<LinkApp>) linkAppsView(Map<String, LinkApp> all, Set<String> sel, String q, bool showSys) {
+  final user = <LinkApp>[], sys = <LinkApp>[];
+  for (final a in all.values) {
+    if (!linkAppMatch(a, q)) continue;
+    if (a.sys) {
+      if (showSys || sel.contains(a.p)) sys.add(a);
+    } else {
+      user.add(a);
+    }
+  }
+  int cmp(LinkApp x, LinkApp y) => x.n.toLowerCase().compareTo(y.n.toLowerCase());
+  user.sort(cmp);
+  sys.sort(cmp);
+  return (user, sys);
+}
+
 /// رد websURLFilters → القايمة بالترتيب (الـ index = مكانها). (pure — زي getUrlFilterList في service.js)
 List<String> urlFilterParse(String raw) {
   if (raw.isEmpty) return [];
@@ -37871,6 +37944,9 @@ class BlockStore {
 
 extension LinkClientRules on LinkClient {
   Future<Map<String, dynamic>> rules(Map<String, dynamic> payload) => _json('POST', '/rules', json: payload, timeout: const Duration(seconds: 8));
+  // apps1: Link 1.6.1 — كل التطبيقات المتسطّبة + أيقوناتها (لحد 40 مرة واحدة)
+  Future<Map<String, dynamic>> apps() => _json('GET', '/apps', timeout: const Duration(seconds: 12));
+  Future<Map<String, dynamic>> appIcons(List<String> pkgs) => _json('GET', '/appicons', q: {'p': pkgs.join(',')}, timeout: const Duration(seconds: 12));
 }
 
 // ---------------- الشاشة ----------------
@@ -38789,7 +38865,8 @@ class _SiteBlockPageState extends State<SiteBlockPage> {
       }
     }
     final cur = d == null ? BlockStore.all : BlockStore.dev(d.id);
-    final res = await Navigator.push<BlockRules>(context, MaterialPageRoute(builder: (_) => BlockRulesEditPage(title: title, initial: cur, knownApps: apps, inherited: d == null ? null : BlockStore.all)));
+    final devs = d == null ? LinkStore.devs.where((x) => x.kind == 'link').toList() : (d.kind == 'link' ? [d] : <LinkDev>[]);
+    final res = await Navigator.push<BlockRules>(context, MaterialPageRoute(builder: (_) => BlockRulesEditPage(title: title, initial: cur, knownApps: apps, inherited: d == null ? null : BlockStore.all, devs: devs)));
     if (res == null) return;
     if (d == null) {
       await BlockStore.setAll(res);
@@ -38853,19 +38930,21 @@ class BlockRulesEditPage extends StatefulWidget {
   final BlockRules initial;
   final Map<String, String> knownApps; // package → اسم (من استهلاك الجهاز)
   final BlockRules? inherited; // «كل الأجهزة» (للعرض بس في صفحة جهاز معين)
-  const BlockRulesEditPage({super.key, required this.title, required this.initial, required this.knownApps, this.inherited});
+  final List<LinkDev> devs; // apps1: الأجهزة اللي هنجيب منها قايمة كل التطبيقات
+  const BlockRulesEditPage({super.key, required this.title, required this.initial, required this.knownApps, this.inherited, this.devs = const []});
   @override
   State<BlockRulesEditPage> createState() => _BlockRulesEditPageState();
 }
 
 class _BlockRulesEditPageState extends State<BlockRulesEditPage> {
   late BlockRules r = widget.initial;
+  final Map<String, String> _names = {}; // apps1: أسامي اتعرفت من قايمة Link
 
   String _appName(String p) {
     for (final c in kBlockChips) {
       if (c.apps.contains(p)) return c.name;
     }
-    return widget.knownApps[p] ?? p;
+    return _names[p] ?? widget.knownApps[p] ?? p;
   }
 
   Future<void> _chip(BlockChip c) async {
@@ -38889,35 +38968,17 @@ class _BlockRulesEditPageState extends State<BlockRulesEditPage> {
     setState(() => r = r.copyWith(sites: <String>{...r.sites, d}.toList()..sort()));
   }
 
+  // apps1: صفحة فيها كل التطبيقات المتسطّبة على الجهاز (من Link 1.6.1) + اللي ظهر في الاستهلاك، بحث وعلامات صح
   Future<void> _addApp() async {
-    final known = widget.knownApps.entries.where((e) => !r.apps.contains(e.key)).toList()..sort((a, b) => a.value.compareTo(b.value));
-    final picked = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      builder: (c) => SafeArea(
-        child: SizedBox(
-          height: MediaQuery.of(c).size.height * 0.7,
-          child: ListView(children: [
-            ListTile(leading: const Icon(Icons.edit), title: const Text('اكتب اسم التطبيق (package) بإيدك'), onTap: () => Navigator.pop(c, '#type')),
-            if (known.isEmpty) const ListTile(title: Text('مفيش تطبيقات ظهرت في استهلاك الجهاز لسه', style: TextStyle(color: kMuted))),
-            for (final e in known) ListTile(title: Text(e.value), subtitle: Text(e.key, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11)), onTap: () => Navigator.pop(c, e.key)),
-          ]),
-        ),
-      ),
+    final res = await Navigator.push<({Set<String> sel, Map<String, String> names})>(
+      context,
+      MaterialPageRoute(builder: (_) => BlockAppPickerPage(devs: widget.devs, known: widget.knownApps, selected: r.apps.toSet())),
     );
-    if (picked == null || !mounted) return;
-    var p = picked;
-    if (p == '#type') {
-      final t = await askText(context, 'اسم التطبيق (package)', hint: 'com.example.app');
-      if (t == null) return;
-      final n = blockNormPkg(t);
-      if (n == null) {
-        if (mounted) toast(context, 'الاسم ده مش مقبول (أو تطبيق نظام ممنوع يتقفل)');
-        return;
-      }
-      p = n;
-    }
-    setState(() => r = r.copyWith(apps: <String>{...r.apps, p}.toList()..sort()));
+    if (res == null || !mounted) return;
+    setState(() {
+      _names.addAll(res.names);
+      r = r.copyWith(apps: res.sel.toList()..sort());
+    });
   }
 
   @override
@@ -38971,6 +39032,174 @@ class _BlockRulesEditPageState extends State<BlockRulesEditPage> {
   }
 }
 
+
+// ======================= apps1: اختيار التطبيقات للحظر =======================
+class BlockAppPickerPage extends StatefulWidget {
+  final List<LinkDev> devs;
+  final Map<String, String> known;
+  final Set<String> selected;
+  const BlockAppPickerPage({super.key, required this.devs, required this.known, required this.selected});
+  @override
+  State<BlockAppPickerPage> createState() => _BlockAppPickerPageState();
+}
+
+class _BlockAppPickerPageState extends State<BlockAppPickerPage> {
+  late final Set<String> sel = {...widget.selected};
+  final Map<String, List<LinkApp>> _byDev = {};
+  late Map<String, LinkApp> apps = linkAppsMerge(widget.known, const []);
+  final Map<String, Uint8List> icons = {};
+  final List<String> old = [], failed = [];
+  int pending = 0;
+  String q = '';
+  bool showSys = false;
+  bool _gone = false;
+
+  @override
+  void initState() {
+    super.initState();
+    pending = widget.devs.length;
+    for (final d in widget.devs) {
+      _load(d);
+    }
+  }
+
+  @override
+  void dispose() {
+    _gone = true;
+    super.dispose();
+  }
+
+  void _set(VoidCallback f) {
+    if (_gone || !mounted) return;
+    setState(f);
+  }
+
+  Future<void> _load(LinkDev d) async {
+    try {
+      try {
+        await _fromDev(d);
+      } catch (e) {
+        if (linkConnErrKind(e) != 'unreach') rethrow;
+        final d2 = await LinkFind.relocate(d);
+        if (d2 == null) rethrow;
+        await _fromDev(d2);
+      }
+    } catch (e) {
+      final k = linkConnErrKind(e);
+      AppLog.add('BLOCK', '${d.name}: مقدرتش أجيب قايمة التطبيقات — $e');
+      _set(() => (k == 'old' ? old : failed).add(d.name));
+    } finally {
+      _set(() => pending--);
+    }
+  }
+
+  Future<void> _fromDev(LinkDev d) async {
+    final c = LinkClient(d.host, port: d.port, token: d.token);
+    try {
+      final l = linkAppsParse(await c.apps());
+      _set(() {
+        _byDev[d.id] = l;
+        apps = linkAppsMerge(widget.known, _byDev.values);
+      });
+      // الأيقونات على دفعات (40 مرة واحدة) — من غير ما نستنّاها علشان القايمة تظهر على طول
+      final want = [for (final a in l) if (!icons.containsKey(a.p)) a.p];
+      for (var i = 0; i < want.length && !_gone; i += 40) {
+        final part = want.sublist(i, min(i + 40, want.length));
+        try {
+          final m = await c.appIcons(part);
+          final got = <String, Uint8List>{};
+          (m['icons'] as Map? ?? const {}).forEach((k, v) {
+            try {
+              got['$k'] = base64Decode('$v');
+            } catch (_) {}
+          });
+          _set(() => icons.addAll(got));
+        } catch (_) {
+          break;
+        }
+      }
+    } finally {
+      c.close();
+    }
+  }
+
+  Future<void> _type() async {
+    final t = await askText(context, 'اسم التطبيق (package)', hint: 'com.example.app');
+    if (t == null || !mounted) return;
+    final n = blockNormPkg(t);
+    if (n == null) {
+      toast(context, 'الاسم ده مش مقبول (أو تطبيق نظام ممنوع يتقفل)');
+      return;
+    }
+    setState(() {
+      sel.add(n);
+      apps.putIfAbsent(n, () => LinkApp(n, n));
+    });
+  }
+
+  void _done() => Navigator.pop(context, (sel: sel, names: {for (final a in apps.values) if (a.n != a.p) a.p: a.n}));
+
+  Widget _tile(LinkApp a) {
+    final ic = icons[a.p];
+    return CheckboxListTile(
+      dense: true,
+      value: sel.contains(a.p),
+      onChanged: (v) => setState(() => v == true ? sel.add(a.p) : sel.remove(a.p)),
+      secondary: ic != null ? Image.memory(ic, width: 32, height: 32, gaplessPlayback: true) : const Icon(Icons.android_rounded, size: 32, color: kMuted),
+      title: Text(a.n),
+      subtitle: Text(a.p, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11)),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (user, sys) = linkAppsView(apps, sel, q, showSys);
+    final notes = <String>[
+      if (widget.devs.isEmpty) 'مفيش جهاز عليه A2R Link — دي التطبيقات اللي ظهرت في الاستهلاك بس',
+      if (old.isNotEmpty) 'حدّث Link علشان تشوف كل التطبيقات: ${old.join('، ')}',
+      if (failed.isNotEmpty) 'مش بيرد دلوقتي (لازم يبقى على واي فاي البيت): ${failed.join('، ')} — ظاهر اللي اتعرف من الاستهلاك بس',
+    ];
+    return Scaffold(
+      appBar: AppBar(title: const Text('اختار التطبيقات'), actions: [
+        IconButton(tooltip: 'اكتب اسم التطبيق (package) بإيدك', icon: const Icon(Icons.edit), onPressed: _type),
+        TextButton(onPressed: _done, child: Text('تمام (${sel.length})')),
+      ]),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          child: TextField(
+            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'دوّر بالاسم', isDense: true, border: OutlineInputBorder()),
+            onChanged: (v) => setState(() => q = v),
+          ),
+        ),
+        if (pending > 0)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Row(children: [
+              SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+              SizedBox(width: 8),
+              Expanded(child: Text('بجيب كل التطبيقات من الأجهزة…', style: TextStyle(fontSize: 12, color: kMuted))),
+            ]),
+          ),
+        for (final n in notes) Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2), child: Text(n, style: const TextStyle(fontSize: 12, color: kGold))),
+        SwitchListTile(
+          dense: true,
+          value: showSys,
+          onChanged: (v) => setState(() => showSys = v),
+          title: const Text('اعرض تطبيقات النظام'),
+        ),
+        Expanded(
+          child: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+            if (user.isEmpty && sys.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('مفيش تطبيقات', style: TextStyle(color: kMuted))),
+            for (final a in user) _tile(a),
+            if (sys.isNotEmpty) SectionTitle('تطبيقات النظام (${sys.length})', icon: Icons.settings_applications_rounded),
+            for (final a in sys) _tile(a),
+          ]),
+        ),
+      ]),
+    );
+  }
+}
 
 // ======================= extaudio: «أصوات خارجية» =======================
 // أصوات من النت (زي تعليق Anis اللي الريسيفر بيجيبه من Mango) — الريسيفر مش بيبعتها في البث للموبايل،
