@@ -35,6 +35,16 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           if (!(Test-Path app.ico)) { Write-Error 'app.ico مش موجود في الريبو (لازم يترفع جنب pc_agent.py)'; exit 1 }
 
+      - name: Write real version (2.0.N)
+        run: |
+          $v = "2.0.${{ github.run_number }}"
+          $f = (Resolve-Path pc_agent.py).Path
+          $t = [System.IO.File]::ReadAllText($f)
+          if (-not ($t -match '(?m)^VERSION = "')) { Write-Error 'مقدرتش ألاقي سطر VERSION في pc_agent.py'; exit 1 }
+          $n = [regex]::Replace($t, '(?m)^VERSION = "[^"]*".*$', ('VERSION = "' + $v + '"'))
+          [System.IO.File]::WriteAllText($f, $n, (New-Object System.Text.UTF8Encoding($false)))
+          Select-String -Path pc_agent.py -Pattern '^VERSION = '
+
       - name: Build A2R-PC.exe
         run: pyinstaller --onefile --noconsole --name A2R-PC --icon app.ico --add-data "app.ico;." --hidden-import mss.windows --exclude-module tkinter pc_agent.py
 
@@ -50,3 +60,5 @@ jobs:
           tag_name: pc-v2.0.${{ github.run_number }}
           name: A2R PC v2.0.${{ github.run_number }}
           files: dist/A2R-PC.exe
+          # مهم: نسخة الكمبيوتر متبقاش «Latest» عشان تحديث موبايل A2R Home يفضل شايف v1.0.N
+          make_latest: false

@@ -461,6 +461,16 @@ jobs:
                               Handler(Looper.getMainLooper()).post { result.success(r) }
                           }.start()
                       }
+                      // 2026-12-09: نسخة إعدادات أوتوماتيك → Download/A2R/backup (بيفضل آخر keep نسخ)
+                      "backupWrite" -> {
+                          val src = call.argument<String>("src") ?: ""
+                          val name = call.argument<String>("name") ?: "A2R-Home-auto.json"
+                          val keep = call.argument<Int>("keep") ?: 4
+                          Thread {
+                              val r = backupWrite(ctx, src, name, keep)
+                              Handler(Looper.getMainLooper()).post { result.success(r) }
+                          }.start()
+                      }
                       "notifyFile" -> {
                           notifyFile(ctx, call.argument<String>("title") ?: "", call.argument<String>("body") ?: "",
                               call.argument<String>("uri") ?: "", call.argument<String>("mime") ?: "*/*")
@@ -573,6 +583,63 @@ jobs:
               }
 
               /** أندرويد 10+: MediaStore (من غير صلاحيات). أقدم: Download/A2R العام لو فيه صلاحية، وإلا فولدر التطبيق */
+              fun backupWrite(ctx: Context, src: String, name: String, keep: Int): Map<String, Any?> {
+                  val f = File(src)
+                  val prefix = "A2R-Home-auto-"
+                  var deleted = 0
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          val cr = ctx.contentResolver
+                          val rel = Environment.DIRECTORY_DOWNLOADS + "/A2R/backup/"
+                          val col = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                          val proj = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATE_ADDED)
+                          val sel = MediaStore.MediaColumns.RELATIVE_PATH + "=? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?"
+                          // نفس اسم النهارده: نمسح القديم الأول (من غير ما يبقى «(1)»)
+                          cr.query(col, proj, sel + " AND " + MediaStore.MediaColumns.DISPLAY_NAME + "=?", arrayOf(rel, "$prefix%", name), null)?.use { c ->
+                              while (c.moveToNext()) {
+                                  try { cr.delete(android.content.ContentUris.withAppendedId(col, c.getLong(0)), null, null) } catch (e: Exception) {}
+                              }
+                          }
+                          val v = ContentValues().apply {
+                              put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                              put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                              put(MediaStore.MediaColumns.RELATIVE_PATH, rel)
+                              put(MediaStore.MediaColumns.IS_PENDING, 1)
+                          }
+                          val uri = cr.insert(col, v) ?: return mapOf("ok" to false, "err" to "insert")
+                          try {
+                              val out = cr.openOutputStream(uri) ?: throw java.io.IOException("no stream")
+                              out.use { o -> FileInputStream(f).use { it.copyTo(o, 64 * 1024) } }
+                              cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                          } catch (e: Exception) {
+                              try { cr.delete(uri, null, null) } catch (x: Exception) {}
+                              throw e
+                          }
+                          // بنسيب آخر keep نسخ بس (نسخ التطبيق ده بس — أي ملف تاني في الفولدر مبيتلمسش)
+                          val ids = ArrayList<Long>()
+                          cr.query(col, proj, sel, arrayOf(rel, "$prefix%"), MediaStore.MediaColumns.DATE_ADDED + " DESC")?.use { c ->
+                              while (c.moveToNext()) ids.add(c.getLong(0))
+                          }
+                          for (id in ids.drop(maxOf(1, keep))) {
+                              try { if (cr.delete(android.content.ContentUris.withAppendedId(col, id), null, null) > 0) deleted++ } catch (e: Exception) {}
+                          }
+                          return mapOf("ok" to true, "deleted" to deleted)
+                      }
+                      val granted = ctx.checkPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE, android.os.Process.myPid(), android.os.Process.myUid()) == PackageManager.PERMISSION_GRANTED
+                      val dir = if (granted) File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R/backup")
+                          else File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir, "A2R/backup")
+                      dir.mkdirs()
+                      val out = File(dir, name)
+                      FileInputStream(f).use { i -> FileOutputStream(out).use { i.copyTo(it, 64 * 1024) } }
+                      val old = (dir.listFiles() ?: arrayOf()).filter { it.isFile && it.name.startsWith(prefix) && it.name.endsWith(".json") }.sortedByDescending { it.lastModified() }
+                      for (x in old.drop(maxOf(1, keep))) { if (x.delete()) deleted++ }
+                      return mapOf("ok" to true, "deleted" to deleted, "path" to out.absolutePath)
+                  } catch (e: Exception) {
+                      android.util.Log.w("A2R", "backupWrite $e")
+                      return mapOf("ok" to false, "err" to "$e")
+                  }
+              }
+
               fun saveDownload(ctx: Context, src: String, name: String): Map<String, Any?> {
                   val mime = mimeOf(name)
                   val f = File(src)
