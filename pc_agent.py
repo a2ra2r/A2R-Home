@@ -30,7 +30,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote
 
-VERSION = "2.0"
+VERSION = "2.0.10"  # pc.yml بيكتب رقم البناء الحقيقي هنا (2.0.N) وقت البناء
 HTTP_PORT = 47800
 UDP_PORT = 47801
 IS_WIN = sys.platform == "win32"

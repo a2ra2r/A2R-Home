@@ -38,6 +38,7 @@ Future<void> main() async {
   await Store.init();
   await Oui.load();
   await AppLog.initPersist(); // chsearch2
+  AppLog.detail = Store.p.getBool(AppLog.kDetailKey) ?? false; // 2026-12-09: السجل ملخص إلا لو «سجل تفصيلي» مفتوح
   FlutterError.onError = (d) {
     AppLog.add('ERR', '${d.exception}');
     AppLog.flush(sync: true);
@@ -332,11 +333,31 @@ class _StatusStripState extends State<StatusStrip> {
     super.dispose();
   }
 
-  Widget _dot(String name, bool on) => Row(mainAxisSize: MainAxisSize.min, children: [
-        Container(width: 10, height: 10, decoration: BoxDecoration(color: on ? kOk : kBad, shape: BoxShape.circle)),
-        const SizedBox(width: 6),
-        Text('$name ${on ? 'متصل' : 'مش متصل'}', style: const TextStyle(fontSize: 13)),
-      ]);
+  /// شكل 3 (2026-12-09): chip تدوس عليه يوديك تبويبه، ولو مش متصل بيحاول يتصل
+  Widget _dot(String name, bool on, VoidCallback tap) => Material(
+        color: (on ? kOk : kBad).withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            tap();
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Container(width: 9, height: 9, decoration: BoxDecoration(color: on ? kOk : kBad, shape: BoxShape.circle)),
+              const SizedBox(width: 6),
+              Text(on ? name : '$name • اتصل', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: on ? Colors.white : const Color(0xFFFF9A9A))),
+            ]),
+          ),
+        ),
+      );
+
+  static void _go(int t) {
+    kGoTab.value = null;
+    kGoTab.value = t;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -352,12 +373,19 @@ class _StatusStripState extends State<StatusStrip> {
               ? const SizedBox.shrink()
               : Container(
                   margin: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                  decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(14), border: Border.all(color: kLine)),
-                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الراوتر', Live.router))),
-                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الريسيفر', GmClient.active?.connected ?? false))),
-                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الكمبيوتر', Live.pc))),
+                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: _dot('الراوتر', Live.router, () {
+                          _go(0);
+                          if (!Live.router) kRouterRetry.value++;
+                        }),
+                      ),
+                    ),
+                    // في تبويب الريسيفر كارت الريسيفر فيه حالته — منكررهاش
+                    if (kAppTab.value != 2) Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الريسيفر', GmClient.active?.connected ?? false, () => _go(2)))),
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الكمبيوتر', Live.pc, () => _go(3)))),
                   ]),
                 ),
         );
@@ -489,9 +517,22 @@ Future<void> sendRemoteKey(int k) async {
 
 class _ShellState extends State<Shell> {
   int tab = 0;
+
+  void _goTab(int i) {
+    if (!mounted) return;
+    setState(() => tab = i);
+    if (i == 2) kRxTabOpened.value++; // chapply: فتح تبويب الريسيفر → محاولة اتصال هادية بآخر ريسيفر
+  }
+
+  void _onGoTab() {
+    final t = kGoTab.value;
+    if (t != null && t >= 0 && t <= 3) _goTab(t);
+  }
+
   @override
   void initState() {
     super.initState();
+    kGoTab.addListener(_onGoTab);
     Native.askNotifyPermission();
     Native4.listen(
       openChannel: (d) async {
@@ -516,9 +557,11 @@ class _ShellState extends State<Shell> {
     // التحديث من جوه التطبيق: فحص هادي أول ما يفتح، وبعدها لما يرجع قدام (كل ~6 ساعات بالكتير)
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) AppUpdate.autoCheck(context, _updBusy);
+      unawaited(AutoBackup.maybeRun()); // 2026-12-09: نسخة إعدادات أوتوماتيك كل أسبوع
     });
     _updLife = AppLifecycleListener(onResume: () {
       if (mounted) AppUpdate.autoCheck(context, _updBusy);
+      unawaited(AutoBackup.maybeRun());
     });
   }
 
@@ -529,6 +572,7 @@ class _ShellState extends State<Shell> {
 
   @override
   void dispose() {
+    kGoTab.removeListener(_onGoTab);
     _updLife?.dispose();
     super.dispose();
   }
@@ -565,6 +609,11 @@ class _ShellState extends State<Shell> {
             icon: const Icon(Icons.receipt_long_rounded, color: kMuted),
             onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LogPage())),
           ),
+          IconButton(
+            tooltip: 'الإعدادات',
+            icon: const Icon(Icons.settings_rounded, color: kGold),
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SettingsPage())),
+          ),
           const SizedBox(width: 4),
         ],
       ),
@@ -576,8 +625,7 @@ class _ShellState extends State<Shell> {
         selectedIndex: tab,
         onDestinationSelected: (i) {
           HapticFeedback.selectionClick();
-          setState(() => tab = i);
-          if (i == 2) kRxTabOpened.value++; // chapply: فتح تبويب الريسيفر → محاولة اتصال هادية بآخر ريسيفر
+          _goTab(i);
         },
         destinations: const [
           NavigationDestination(icon: Icon(Icons.router_outlined), selectedIcon: Icon(Icons.router_rounded), label: 'الشبكة'),
@@ -586,6 +634,50 @@ class _ShellState extends State<Shell> {
           NavigationDestination(icon: Icon(Icons.desktop_windows_outlined), selectedIcon: Icon(Icons.desktop_windows_rounded), label: 'الكمبيوتر'),
         ],
       ),
+    );
+  }
+}
+
+// ---------------- شكل 5 (2026-12-09): صفحة «الإعدادات» واحدة ----------------
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    void go(int t) {
+      Navigator.pop(context);
+      kGoTab.value = null;
+      kGoTab.value = t;
+    }
+
+    Widget tile(IconData i, String t, String? sub, VoidCallback on) => Card(
+          child: ListTile(
+            leading: Icon(i, color: kGold),
+            title: Text(t, style: const TextStyle(fontWeight: FontWeight.w700)),
+            subtitle: sub == null ? null : Text(sub, style: const TextStyle(fontSize: 12, color: kMuted)),
+            trailing: const Icon(Icons.chevron_left_rounded),
+            onTap: on,
+          ),
+        );
+    return Scaffold(
+      appBar: AppBar(title: const Text('الإعدادات')),
+      body: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
+        const SectionTitle('عام', icon: Icons.tune_rounded),
+        tile(Icons.system_update_rounded, 'دوّر على تحديث', 'النسخة اللي عندك: $appVersion', () => AppUpdate.manualCheck(context)),
+        tile(Icons.receipt_long_rounded, 'سجل التشخيص', AppLog.detail ? 'السجل التفصيلي شغال' : 'ملخص — والتفصيلي من جوه', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LogPage()))),
+        const SectionTitle('الحماية', icon: Icons.shield_rounded),
+        tile(Icons.settings_backup_restore_rounded, 'النسخة الاحتياطية والقفل', 'نسخة يدوي + أوتوماتيك كل أسبوع، واسترجاع بمعاينة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const BackupPage()))),
+        const SectionTitle('الشبكة', icon: Icons.router_rounded),
+        ValueListenableBuilder<int>(
+          valueListenable: kOuiVer,
+          builder: (c, _, __) => tile(Icons.business, Oui.table.isEmpty ? 'نزّل أسماء الشركات' : 'أسماء الشركات (${Oui.table.length})', 'علشان يبان نوع كل جهاز من الـ MAC', () => ouiDownloadUi(context)),
+        ),
+        tile(Icons.apps_rounded, 'أدوات الشبكة', 'الراوتر، الأكسس، المواعيد، الباقة…', () => go(0)),
+        const SectionTitle('الريسيفر', icon: Icons.satellite_alt_rounded),
+        tile(Icons.satellite_alt_rounded, 'الريسيفر', 'الاتصال، القنوات، الأصوات الخارجية', () => go(2)),
+        const SectionTitle('الكمبيوتر', icon: Icons.desktop_windows_rounded),
+        tile(Icons.desktop_windows_rounded, 'A2R PC', 'الربط ونقل الملفات والتحكم', () => go(3)),
+      ]),
     );
   }
 }
@@ -617,6 +709,16 @@ class _LogPageState extends State<LogPage> {
               ChoiceChip(label: Text(t ?? 'الكل'), selected: tag == t, onSelected: (_) => setState(() => tag = t)),
           ]),
         ),
+        SwitchListTile(
+          dense: true,
+          value: AppLog.detail,
+          title: const Text('سجل تفصيلي'),
+          subtitle: const Text('افتحه بس لو هتبعتلي مشكلة في الريسيفر — بيكتب كل رسالة بالتفصيل وبيتقل على الموبايل', style: TextStyle(fontSize: 11, color: kMuted)),
+          onChanged: (v) async {
+            await AppLog.setDetail(v);
+            if (mounted) setState(() {});
+          },
+        ),
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 10),
           child: Text('الباسوردات بتتشال من السجل قبل الحفظ. لو حاجة مش شغالة، ابعت السجل ده.', style: TextStyle(fontSize: 12, color: Colors.white60)),
@@ -647,6 +749,147 @@ class _LogPageState extends State<LogPage> {
 
 // ======== ui_net.dart ========
 // ---------------- الشبكة ----------------
+/// 2026-12-09 (شكل 3): الشريط اللي فوق بيطلب تبويب / محاولة اتصال بالراوتر
+final ValueNotifier<int?> kGoTab = ValueNotifier<int?>(null);
+final ValueNotifier<int> kRouterRetry = ValueNotifier<int>(0);
+final ValueNotifier<int> kOuiVer = ValueNotifier<int>(0);
+
+/// أول يوم في الفترة الجاية للباقة
+DateTime quotaNextStart(DateTime now, int resetDay) {
+  final cur = quotaPeriodStart(now, resetDay);
+  var d = DateTime(now.year, now.month, now.day);
+  for (var i = 0; i < 40; i++) {
+    d = DateTime(d.year, d.month, d.day + 1);
+    if (quotaPeriodStart(d, resetDay) != cur) return d;
+  }
+  return d;
+}
+
+/// حالة النت بكلام بسيط من رد الراوتر
+({String head, bool? on, String line, String speed}) netDashStatus(Map<String, dynamic> st, {required bool router}) {
+  if (!router) return (head: 'الراوتر مش متصل', on: null, line: 'سجّل دخول الراوتر علشان تشوف الإشارة والباقة', speed: '');
+  String g(String k) => '${st[k] ?? ''}'.trim();
+  final ppp = g('ppp_status');
+  final on = ppp.isEmpty ? null : pppConnected(ppp);
+  final bar = int.tryParse(g('signalbar'));
+  final line = [
+    if (g('network_type').isNotEmpty) g('network_type'),
+    if (bar != null && bar >= 0) 'الإشارة $bar/5',
+    if (g('network_provider').isNotEmpty) g('network_provider'),
+  ].join(' • ');
+  final rx = int.tryParse(g('realtime_rx_thrpt')), tx = int.tryParse(g('realtime_tx_thrpt'));
+  String mb(int b) => (b * 8 / 1e6).toStringAsFixed(1);
+  final speed = rx == null && tx == null ? '' : '↓ ${mb(rx ?? 0)}  ↑ ${mb(tx ?? 0)} ميجا دلوقتي';
+  return (head: on == null ? 'الراوتر متصل' : (on ? 'النت شغال' : 'النت قاطع'), on: on, line: line, speed: speed);
+}
+
+/// الجهاز متوصل منين — كلمة واحدة
+String devRouteShort(String route) => switch (route) {
+      'direct' => 'مباشر',
+      'ap' || 'apMac' => 'عن طريق TOTOLINK',
+      'apGuess' => 'غالبًا عن طريق الأكسس',
+      'apSelf' => 'الأكسس نفسه',
+      'gw' => 'الراوتر',
+      'me' => 'الموبايل ده',
+      _ => 'مش معروف متوصل منين',
+    };
+
+/// علامة واضحة في صف الجهاز (جديد/محظور/الأكسس…)
+class DevChip extends StatelessWidget {
+  final String text;
+  final Color color;
+  const DevChip(this.text, this.color, {super.key});
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: const EdgeInsetsDirectional.only(start: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
+        decoration: BoxDecoration(color: color.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(20), border: Border.all(color: color.withValues(alpha: 0.55))),
+        child: Text(text, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: color)),
+      );
+}
+
+/// زرار كبير في لوحة الشبكة: أيقونة + اسم + رقم
+class DashTile extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String value;
+  final VoidCallback onTap;
+  const DashTile({super.key, required this.icon, required this.label, required this.value, required this.onTap});
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.all(4),
+        child: Material(
+          color: kSurface,
+          borderRadius: BorderRadius.circular(18),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: () {
+              HapticFeedback.selectionClick();
+              onTap();
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
+              decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: kGold.withValues(alpha: 0.35))),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(icon, color: kGold, size: 30),
+                const SizedBox(height: 8),
+                FittedBox(fit: BoxFit.scaleDown, child: Text(label, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14))),
+                const SizedBox(height: 4),
+                FittedBox(fit: BoxFit.scaleDown, child: Text(value, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 20, color: kGold))),
+              ]),
+            ),
+          ),
+        ),
+      );
+}
+
+/// 2026-12-09: نزّل أسماء الشركات (من تبويب الشبكة أو من «الإعدادات»)
+Future<void> ouiDownloadUi(BuildContext context) async {
+              final prog = ValueNotifier<String>('بجهّز التحميل…');
+              showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (_) => AlertDialog(
+                  title: const Text('أسماء الشركات'),
+                  content: ValueListenableBuilder<String>(
+                    valueListenable: prog,
+                    builder: (_, v, __) => Row(children: [
+                      const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5)),
+                      const SizedBox(width: 14),
+                      Expanded(child: Text(v)),
+                    ]),
+                  ),
+                ),
+              );
+              var lastPaint = 0;
+              try {
+                final n = await Oui.download(onProgress: (src, got, total) {
+                  final now = DateTime.now().millisecondsSinceEpoch;
+                  if (now - lastPaint < 200) return;
+                  lastPaint = now;
+                  final mb = (got / 1048576).toStringAsFixed(1);
+                  prog.value = total != null && total > 0
+                      ? 'بنزّل من $src… ${(got * 100 ~/ total)}% ($mb ميجا)'
+                      : 'بنزّل من $src… $mb ميجا';
+                });
+                kOuiVer.value++;
+                if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+                if (context.mounted) toast(context, 'تم: $n شركة (من ${Oui.source})');
+              } catch (e) {
+                if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+                if (!context.mounted) return;
+                final msg = e is OuiDownloadError ? e.arabic : 'مقدرتش أنزّل القايمة — جرّب تاني\n$e';
+                showDialog<void>(
+                  context: context,
+                  builder: (dctx) => AlertDialog(
+                    title: const Text('أسماء الشركات'),
+                    content: Text(Oui.table.isEmpty ? msg : '$msg\n\nالقايمة القديمة (${Oui.table.length} شركة) لسه شغالة.'),
+                    actions: [TextButton(onPressed: () => Navigator.pop(dctx), child: const Text('تمام'))],
+                  ),
+                );
+              }
+  }
+
 class NetworkPage extends StatefulWidget {
   const NetworkPage({super.key});
   /// v7: للصور التجريبية بس (اختبارات) — لو اتملا، الصفحة بتعرضه من غير ما تكلم الشبكة
@@ -675,6 +918,8 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   double progress = 0;
   Timer? auto;
   bool autoOn = true;
+  /// شكل 1 (2026-12-09): اللوحة الأول، وقايمة الأجهزة كاملة لما تدوس «الأجهزة» أو «الكل ▸»
+  bool devView = false;
 
   @override
   bool get wantKeepAlive => true;
@@ -682,11 +927,31 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   @override
   void initState() {
     super.initState();
+    kRouterRetry.addListener(_onRetry);
+    kOuiVer.addListener(_onOui);
     _start();
+  }
+
+  void _onRetry() {
+    if (!mounted) return;
+    if (router == null) {
+      loginDialog();
+    } else {
+      refresh();
+    }
+  }
+
+  void _onOui() {
+    for (final h in hosts.values) {
+      h.vendor = Oui.vendorOf(h.mac);
+    }
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    kRouterRetry.removeListener(_onRetry);
+    kOuiVer.removeListener(_onOui);
     auto?.cancel();
     router?.close();
     super.dispose();
@@ -1181,19 +1446,47 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     }
 
     final nDirect = groups['direct']!.length, nAp = groups['ap']!.length;
-    return RefreshIndicator(
+    final counts = {
+      'all': all.length,
+      'direct': nDirect,
+      'ap': nAp,
+      'new': all.where((h) => h.isNew).length,
+      'blocked': all.where(_blocked).length,
+    };
+    Live.router = router != null;
+    return PopScope(
+      canPop: !devView,
+      onPopInvokedWithResult: (did, _) {
+        if (!did && devView) setState(() => devView = false);
+      },
+      child: RefreshIndicator(
       onRefresh: refresh,
-      child: ListView(children: [
-        _infoCard(),
-        _routerCard(),
+      child: !devView
+          ? ListView(children: [
+              if (router == null) _routerCard(),
+              _dashboard(all, routes),
+              _devPreview(all, routes),
+              FoldCard(
+                id: 'net_router_details',
+                icon: Icons.router_rounded,
+                title: 'تفاصيل الراوتر والواي فاي',
+                subtitle: wifiTitle(net?.ssid, net?.ip, net?.gateway),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  _wifiInfo(),
+                  if (router != null) _routerCard(),
+                ]),
+              ),
+              const SizedBox(height: 80),
+            ])
+          : ListView(children: [
         Card(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Row(children: [
-                Expanded(
-                  child: Text('الأجهزة (${all.length})', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-                ),
+                IconButton(visualDensity: VisualDensity.compact, tooltip: 'رجوع', icon: const Icon(Icons.arrow_forward_rounded), onPressed: () => setState(() => devView = false)),
+                const Text('الأجهزة ', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
+                Expanded(child: Text('${all.length}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18, color: kGold))),
                 if (scanning) SizedBox(width: 70, child: LinearProgressIndicator(value: progress)),
                 IconButton(icon: const Icon(Icons.radar), tooltip: 'افحص الشبكة', onPressed: scanning ? null : () => refresh()),
               ]),
@@ -1223,7 +1516,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                     Padding(
                       padding: const EdgeInsetsDirectional.only(end: 6),
                       child: ChoiceChip(
-                        label: Text(f.$2),
+                        label: Text('${f.$2} ${counts[f.$1] ?? 0}'),
                         selected: filter == f.$1,
                         onSelected: (_) => setState(() => filter = f.$1),
                       ),
@@ -1250,9 +1543,17 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         section('ap', 'عن طريق الأكسس (TOTOLINK)', Icons.wifi_tethering_rounded),
         section('unknown', 'مش معروف متوصل منين', Icons.help_outline_rounded),
         if (all.where(pass).isEmpty)
-          const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('مفيش أجهزة هنا', style: TextStyle(color: kMuted)))),
+          EmptyState(
+            icon: Icons.devices_other_rounded,
+            title: all.isEmpty ? 'مفيش أجهزة لسه' : 'مفيش أجهزة هنا',
+            hint: all.isEmpty ? 'افحص الشبكة علشان أشوف مين متوصل' : 'جرّب فلتر تاني',
+            action: all.isEmpty
+                ? FilledButton.icon(onPressed: scanning ? null : () => refresh(), icon: const Icon(Icons.radar), label: const Text('افحص الشبكة'))
+                : OutlinedButton(onPressed: () => setState(() => filter = 'all'), child: const Text('اعرض الكل')),
+          ),
         const SizedBox(height: 80),
       ]),
+      ),
     );
   }
 
@@ -1266,39 +1567,39 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         _routerAction(action);
       };
 
-  Widget _infoCard() {
-    final n = net;
+  /// كل أدوات الشبكة (2026-12-09: بتتفتح من «كل الأدوات» في اللوحة، متقسمة زي الأول)
+  List<ToolItem> _tools() {
     final smsNew = '${st['sms_unread_num'] ?? ''}';
-    // v1.0.44: أهم الأدوات ظاهرة برا (أول 12 — 2026-12-01: + المحظورين)، والباقي في «المزيد» متقسم
-    final tools = <ToolItem>[
+    const top = 'أهم الأدوات';
+    return <ToolItem>[
       ToolItem(Icons.monitor_heart_rounded, 'مراقبة الأجهزة', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => DeviceWatchPage(hosts: hosts.values.toList(), labelOf: label)));
         if (mounted) setState(() {});
-      }),
+      }, group: top),
       ToolItem(Icons.block_rounded, blockedCount > 0 ? 'المحظورين ($blockedCount)' : 'المحظورين', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => BlockedListPage(router: router)));
         if (mounted) await refresh(quiet: true);
-      }),
+      }, group: top),
       ToolItem(Icons.schedule_rounded, 'مواعيد الحظر', () async {
         await Navigator.push(context, MaterialPageRoute(builder: (_) => SchedulePage(router: router, devices: [
               for (final h in hosts.values)
-                if (h.mac.isNotEmpty) (mac: h.mac, name: label(h))
+                if (h.mac.isNotEmpty && !_sharedMac(h)) (mac: h.mac, name: label(h))
             ])));
         if (mounted) setState(() {});
-      }),
-      ToolItem(Icons.public_off_rounded, 'حظر المواقع', () => Navigator.push(context, MaterialPageRoute(builder: (_) => SiteBlockPage(router: router)))),
-      ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage()))),
+      }, group: top),
+      ToolItem(Icons.public_off_rounded, 'حظر المواقع', () => Navigator.push(context, MaterialPageRoute(builder: (_) => SiteBlockPage(router: router))), group: top),
+      ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage())), group: top),
       ToolItem(Icons.data_usage_rounded, 'باقة النت', () {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
         Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : total)));
-      }),
-      ToolItem(Icons.speed, 'سرعة النت', _speed),
-      ToolItem(Icons.dns_rounded, 'DNS الراوتر', _needRouter('dns')),
-      ToolItem(Icons.network_check_rounded, 'حد السرعة', _needRouter('bw')),
-      ToolItem(Icons.wifi_password_rounded, 'باسورد الواي فاي', _needRouter('wifi')),
-      ToolItem(Icons.sms_rounded, smsNew.isNotEmpty && smsNew != '0' ? 'الرسايل ($smsNew)' : 'الرسايل SMS', _needRouter('sms')),
-      ToolItem(Icons.wifi_tethering_rounded, 'الأكسس TOTOLINK', _openToto),
-      ToolItem(Icons.restart_alt_rounded, 'ريستارت الراوتر', _needRouter('reboot')),
+      }, group: top),
+      ToolItem(Icons.speed, 'سرعة النت', _speed, group: top),
+      ToolItem(Icons.dns_rounded, 'DNS الراوتر', _needRouter('dns'), group: top),
+      ToolItem(Icons.network_check_rounded, 'حد السرعة', _needRouter('bw'), group: top),
+      ToolItem(Icons.wifi_password_rounded, 'باسورد الواي فاي', _needRouter('wifi'), group: top),
+      ToolItem(Icons.sms_rounded, smsNew.isNotEmpty && smsNew != '0' ? 'الرسايل ($smsNew)' : 'الرسايل SMS', _needRouter('sms'), group: top),
+      ToolItem(Icons.wifi_tethering_rounded, 'الأكسس TOTOLINK', _openToto, group: top),
+      ToolItem(Icons.restart_alt_rounded, 'ريستارت الراوتر', _needRouter('reboot'), group: top),
       // ---- المزيد ----
       ToolItem(Icons.qr_code_2_rounded, 'QR الواي فاي', _qr, group: 'أدوات الشبكة'),
       ToolItem(Icons.network_ping, 'Ping', () => _pingAsk(), group: 'أدوات الشبكة'),
@@ -1310,79 +1611,168 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       ToolItem(Icons.business, Oui.table.isEmpty ? 'نزّل أسماء الشركات' : 'أسماء الشركات (${Oui.table.length})', _ouiDownload, group: 'الإعدادات'),
       ToolItem(Icons.system_update_rounded, 'دوّر على تحديث', () => AppUpdate.manualCheck(context), group: 'الإعدادات'),
     ];
+  }
+
+  Widget _wifiInfo() {
+    final n = net;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+      child: Wrap(spacing: 18, runSpacing: 6, children: [
+        _kv('IP الموبايل', n?.ip ?? 'مش متصل'),
+        _kv('البوابة', n?.gateway ?? 'مش متصل'),
+      ]),
+    );
+  }
+
+  /// شكل 1: دايرة الباقة + حالة النت بكلام بسيط + 4 زراير كبيرة + «كل الأدوات»
+  Widget _dashboard(List<LanHost> all, Map<String, String> routes) {
+    final ns = netDashStatus(st, router: router != null);
+    final gb = Quota.gb;
+    final used = Quota.used;
+    final routerMonth = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
+    final now = DateTime.now();
+    final days = quotaNextStart(now, Quota.resetDay).difference(DateTime(now.year, now.month, now.day)).inDays;
+    final pct = gb <= 0 ? 0.0 : (used / (gb * 1e9)).clamp(0.0, 1.0);
+    void openQuota() => Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : routerMonth)));
+    final rules = Schedule.rules.length + TimeLimit.rules.length;
+    final sp = SpeedLog.all;
+    final tools = _tools();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Card(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: openQuota,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(children: [
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Row(children: [
+                    if (ns.on != null) Container(width: 10, height: 10, margin: const EdgeInsetsDirectional.only(end: 8), decoration: BoxDecoration(shape: BoxShape.circle, color: ns.on! ? kOk : kBad)),
+                    Flexible(child: Text(ns.head, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800))),
+                  ]),
+                  if (ns.line.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(ns.line, style: const TextStyle(fontSize: 13))),
+                  if (ns.speed.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 2), child: Text(ns.speed, style: const TextStyle(fontSize: 13, color: kMuted))),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(gb > 0 ? (days <= 0 ? 'الباقة بتتجدد النهارده' : 'الباقة بتتجدد بعد $days ${days == 1 ? 'يوم' : (days <= 10 ? 'أيام' : 'يوم')}') : 'اكتب حجم الباقة علشان أحسبلك الباقي', style: const TextStyle(fontSize: 12.5, color: kMuted)),
+                  ),
+                ]),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 104,
+                height: 104,
+                child: Stack(alignment: Alignment.center, children: [
+                  SizedBox(
+                    width: 104,
+                    height: 104,
+                    child: CircularProgressIndicator(value: gb <= 0 ? 0 : pct, strokeWidth: 10, backgroundColor: kSurface2, color: pct >= 0.95 ? kBad : kGold, strokeCap: StrokeCap.round),
+                  ),
+                  Column(mainAxisSize: MainAxisSize.min, children: [
+                    Text(gb > 0 ? (used / 1e9).toStringAsFixed(used >= 1e10 ? 0 : 1) : (routerMonth > 0 ? fmtBytes(routerMonth) : '—'), style: TextStyle(fontSize: gb > 0 ? 24 : 15, fontWeight: FontWeight.w800)),
+                    Text(gb > 0 ? 'من ${gb.toStringAsFixed(gb % 1 == 0 ? 0 : 1)} GB' : 'الشهر ده', style: const TextStyle(fontSize: 11, color: kMuted)),
+                  ]),
+                ]),
+              ),
+            ]),
+          ),
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(children: [
+          Expanded(child: DashTile(icon: Icons.devices_rounded, label: 'الأجهزة', value: '${all.length}', onTap: () => setState(() => devView = true))),
+          Expanded(
+            child: DashTile(
+              icon: Icons.block_rounded,
+              label: 'الحظر',
+              value: '$blockedCount',
+              onTap: () async {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => BlockedListPage(router: router)));
+                if (mounted) await refresh(quiet: true);
+              },
+            ),
+          ),
+          Expanded(
+            child: DashTile(
+              icon: Icons.schedule_rounded,
+              label: 'المواعيد',
+              value: '$rules',
+              onTap: () async {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => SchedulePage(router: router, devices: [
+                      for (final h in hosts.values)
+                        if (h.mac.isNotEmpty && !_sharedMac(h)) (mac: h.mac, name: label(h))
+                    ])));
+                if (mounted) setState(() {});
+              },
+            ),
+          ),
+          Expanded(child: DashTile(icon: Icons.bolt_rounded, label: 'السرعة', value: sp.isEmpty ? 'قيس' : sp.last.$2.toStringAsFixed(sp.last.$2 >= 10 ? 0 : 1), onTap: _speed)),
+        ]),
+      ),
+      Card(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => ToolGrid.openAll(context, tools, 'كل الأدوات'),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: Row(children: [
+              const Icon(Icons.apps_rounded, color: kGold),
+              const SizedBox(width: 10),
+              const Text('كل الأدوات ', style: TextStyle(color: kGold, fontWeight: FontWeight.w700)),
+              Expanded(child: Text('(${tools.length}: الواي فاي، SMS، DNS، الأكسس، ريستارت…)', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted))),
+              const Icon(Icons.chevron_left_rounded, color: kMuted),
+            ]),
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  /// أول كام جهاز متوصل + «الكل ▸»
+  Widget _devPreview(List<LanHost> all, Map<String, String> routes) {
+    final l = [...all.where((h) => h.isNew), ...all.where((h) => !h.isNew && routes[h.ip] != 'gw' && routes[h.ip] != 'me')].take(3).toList();
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Row(children: [
-            const Icon(Icons.wifi_rounded, color: kGold, size: 20),
-            const SizedBox(width: 8),
-            Expanded(child: Text(wifiTitle(n?.ssid, n?.ip, n?.gateway), style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis)),
+            const Expanded(child: Text('الأجهزة دلوقتي', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15))),
+            if (scanning) SizedBox(width: 60, child: LinearProgressIndicator(value: progress)),
+            TextButton(onPressed: () => setState(() => devView = true), child: Text('الكل (${all.length}) ▸')),
           ]),
-          const SizedBox(height: 6),
-          Wrap(spacing: 18, runSpacing: 6, children: [
-            _kv('IP الموبايل', n?.ip ?? 'مش متصل'),
-            _kv('البوابة', n?.gateway ?? 'مش متصل'),
-          ]),
-          const SizedBox(height: 12),
-          const Padding(
-            padding: EdgeInsets.only(bottom: 8),
-            child: Text('أهم الأدوات', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white70)),
-          ),
-          ToolGrid(items: tools, main: 13, title: 'أدوات تانية'),
+          if (l.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(children: [
+                const Expanded(child: Text('لسه مفيش أجهزة ظاهرة', style: TextStyle(color: kMuted))),
+                OutlinedButton.icon(onPressed: scanning ? null : () => refresh(), icon: const Icon(Icons.radar, size: 18), label: const Text('افحص الشبكة')),
+              ]),
+            ),
+          for (final h in l)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              leading: CircleAvatar(
+                radius: 18,
+                backgroundColor: _blocked(h) ? Colors.red.shade900 : (h.isNew ? Colors.green.shade800 : kSurface2),
+                child: Icon(routes[h.ip] == 'apSelf' ? Icons.wifi_tethering_rounded : _icon(_type(h)), color: kGold, size: 18),
+              ),
+              title: Row(children: [
+                Flexible(child: Text(label(h), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700))),
+                if (h.isNew) const DevChip('جديد', kOk),
+                if (_blocked(h)) const DevChip('محظور', kBad),
+              ]),
+              trailing: Text(devRouteShort(routes[h.ip] ?? ''), style: const TextStyle(fontSize: 12, color: kMuted)),
+              onTap: () => _hostSheet(h, _blocked(h), routes[h.ip] == 'me'),
+            ),
         ]),
       ),
     );
   }
 
-  Future<void> _ouiDownload() async {
-              final prog = ValueNotifier<String>('بجهّز التحميل…');
-              showDialog<void>(
-                context: context,
-                barrierDismissible: false,
-                builder: (_) => AlertDialog(
-                  title: const Text('أسماء الشركات'),
-                  content: ValueListenableBuilder<String>(
-                    valueListenable: prog,
-                    builder: (_, v, __) => Row(children: [
-                      const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5)),
-                      const SizedBox(width: 14),
-                      Expanded(child: Text(v)),
-                    ]),
-                  ),
-                ),
-              );
-              var lastPaint = 0;
-              try {
-                final n = await Oui.download(onProgress: (src, got, total) {
-                  final now = DateTime.now().millisecondsSinceEpoch;
-                  if (now - lastPaint < 200) return;
-                  lastPaint = now;
-                  final mb = (got / 1048576).toStringAsFixed(1);
-                  prog.value = total != null && total > 0
-                      ? 'بنزّل من $src… ${(got * 100 ~/ total)}% ($mb ميجا)'
-                      : 'بنزّل من $src… $mb ميجا';
-                });
-                for (final h in hosts.values) {
-                  h.vendor = Oui.vendorOf(h.mac);
-                }
-                if (mounted) Navigator.of(context, rootNavigator: true).pop();
-                if (mounted) toast(context, 'تم: $n شركة (من ${Oui.source})');
-                if (mounted) setState(() {});
-              } catch (e) {
-                if (mounted) Navigator.of(context, rootNavigator: true).pop();
-                if (!mounted) return;
-                final msg = e is OuiDownloadError ? e.arabic : 'مقدرتش أنزّل القايمة — جرّب تاني\n$e';
-                showDialog<void>(
-                  context: context,
-                  builder: (dctx) => AlertDialog(
-                    title: const Text('أسماء الشركات'),
-                    content: Text(Oui.table.isEmpty ? msg : '$msg\n\nالقايمة القديمة (${Oui.table.length} شركة) لسه شغالة.'),
-                    actions: [TextButton(onPressed: () => Navigator.pop(dctx), child: const Text('تمام'))],
-                  ),
-                );
-              }
-  }
+  Future<void> _ouiDownload() => ouiDownloadUi(context);
 
   Widget _kv(String k, String v) => Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
         Text(k, style: const TextStyle(fontSize: 11, color: kMuted)),
@@ -1570,44 +1960,69 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       skip: route == 'gw' || route == 'apSelf' || route == 'me' || (sharedMac && route != 'apSelf') || h.mac.isEmpty,
     );
     // \u2066…\u2069 = اتجاه شمال→يمين للعنوان والـ MAC (من غيره بيتقلب في العربي)
-    final line1 = [
-      '\u2066${h.ip}\u2069',
-      if (h.mac.isNotEmpty) (sharedMac && route != 'apSelf') ? 'MAC الأكسس (مش بتاع الجهاز)' : '\u2066${h.mac}\u2069',
-    ].join(' • ');
-    final line2 = [
-      type,
-      if (route == 'apGuess') 'غالبًا عن طريق الأكسس',
-      if (route == 'ap' || route == 'apMac') 'على الأكسس',
-      if (h.vendor.isNotEmpty) h.vendor.split(RegExp(r'[,(]')).first.trim(),
-      if (h.vendor.isEmpty && !sharedMac && isRandomMac(h.mac)) 'MAC عشوائي',
-      if (h.source != 'scan' && route == 'direct') (h.wifi ? 'واي فاي' : 'كابل'),
-      // v1.0.44: رقم connect_time بتاع الـ ZTE مش بيمشي مع الوقت الحقيقي (من سجلاتك: نفس الرقم بعد 25 دقيقة)
-      // فكان بيطلع «0 دقيقة» غلط — اتشال. أول وآخر مرة الجهاز ظهر موجودين في «سجل الأجهزة».
-      if (!ni.guess && ni.src.isNotEmpty && ni.src != 'custom') 'الاسم ${kNameSrcAr[ni.src] ?? ni.src}',
-    ].join(' • ');
     final line3 = merged.isEmpty
         ? ''
         : '\nنفس الجهاز: ${merged.map((ip) => '\u2066$ip\u2069${_sharedMac(hosts[ip] ?? LanHost(ip)) ? ' (عنوانه وهو على الأكسس)' : ''}').join('، ')}';
+    // شكل 2 (2026-12-09): اسم كبير + أيقونة النوع + chips + سطر واحد بسيط + حظر/فك في الصف. الأرقام كلها في الشيت لما تدوس
+    final simple = [
+      devRouteShort(route),
+      if (type.isNotEmpty && type != 'جهاز') type,
+      if (h.vendor.isNotEmpty) h.vendor.split(RegExp(r'[,(]')).first.trim(),
+    ].join(' • ');
+    final canBlock = router != null && h.mac.isNotEmpty && !isMe && route != 'gw' && route != 'apSelf';
+    final viaAp = route == 'ap' || route == 'apMac' || route == 'apGuess' || (sharedMac && route != 'apSelf');
     return Card(
-      child: ListTile(
-        leading: CircleAvatar(
-          backgroundColor: blocked ? Colors.red.shade900 : (h.isNew ? Colors.green.shade800 : const Color(0xFF2A2E35)),
-          child: Icon(route == 'apSelf' ? Icons.wifi_tethering_rounded : _icon(type), color: kGold),
-        ),
-        title: Row(children: [
-          Flexible(
-            child: Text(ni.name,
-                overflow: TextOverflow.ellipsis,
-                style: ni.guess ? const TextStyle(color: kMuted, fontStyle: FontStyle.italic) : null),
-          ),
-          if (h.isNew) const Padding(padding: EdgeInsets.only(right: 6), child: Text('جديد', style: TextStyle(color: Colors.greenAccent, fontSize: 12))),
-          if (blocked) const Padding(padding: EdgeInsets.only(right: 6), child: Text('محظور', style: TextStyle(color: Colors.redAccent, fontSize: 12))),
-          if (allowed) const Padding(padding: EdgeInsets.only(right: 6), child: Text('مسموح', style: TextStyle(color: Colors.greenAccent, fontSize: 12))),
-          if (ltag != 'skip') Padding(padding: const EdgeInsets.only(right: 6), child: linkBadge(ltag)),
-        ]),
-        subtitle: Text('$line1\n$line2$line3', style: const TextStyle(fontSize: 12)),
-        isThreeLine: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
         onTap: () => _hostSheet(h, blocked, isMe),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 10, 12),
+          child: Row(children: [
+            CircleAvatar(
+              radius: 24,
+              backgroundColor: blocked ? Colors.red.shade900 : (h.isNew ? Colors.green.shade800 : const Color(0xFF2A2E35)),
+              child: Icon(route == 'apSelf' ? Icons.wifi_tethering_rounded : _icon(type), color: kGold, size: 24),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(ni.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ni.guess ? const TextStyle(fontSize: 16.5, color: kMuted, fontStyle: FontStyle.italic, fontWeight: FontWeight.w700) : const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 4),
+                Wrap(spacing: 6, runSpacing: 4, children: [
+                  if (h.isNew) const DevChip('جديد', kOk),
+                  if (blocked) const DevChip('محظور', kBad),
+                  if (allowed) const DevChip('مسموح', kOk),
+                  if (ltag != 'skip') linkBadge(ltag),
+                  if (viaAp) const DevChip('الأكسس', Color(0xFF6FA8FF)),
+                  if (!viaAp && h.source != 'scan' && route == 'direct') DevChip(h.wifi ? 'واي فاي' : 'كابل', kGold),
+                  if (h.vendor.isEmpty && !sharedMac && isRandomMac(h.mac)) const DevChip('MAC عشوائي', kMuted),
+                ]),
+                const SizedBox(height: 4),
+                Text('$simple${line3.isEmpty ? '' : line3}', style: const TextStyle(fontSize: 12, color: kMuted)),
+              ]),
+            ),
+            if (canBlock)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(start: 6),
+                child: blocked
+                    ? OutlinedButton(
+                        style: OutlinedButton.styleFrom(foregroundColor: kOk, side: const BorderSide(color: kOk), minimumSize: const Size(52, 44), padding: const EdgeInsets.symmetric(horizontal: 10)),
+                        onPressed: () async {
+                          if (await confirm(context, 'تفك الحظر عن «${label(h)}»؟')) await _blockFlow(h, true);
+                        },
+                        child: const Text('فك', style: TextStyle(fontWeight: FontWeight.w800)),
+                      )
+                    : OutlinedButton(
+                        style: OutlinedButton.styleFrom(foregroundColor: kBad, side: const BorderSide(color: kBad), minimumSize: const Size(52, 44), padding: EdgeInsets.zero),
+                        onPressed: () => _blockFlow(h, false),
+                        child: const Icon(Icons.block_rounded, semanticLabel: 'احظر'),
+                      ),
+              ),
+          ]),
+        ),
       ),
     );
   }
@@ -1831,12 +2246,34 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     }
   }
 
+  /// كل الأرقام (اللي كانت في الصف): IP • MAC • النوع • الشركة • مصدر الاسم + طريقة الاتصال
+  String _hostDetails(LanHost h) {
+    final route = _route(h);
+    final sharedMac = _sharedMac(h);
+    final ni = _nameInfo(h);
+    final line1 = [
+      '\u2066${h.ip}\u2069',
+      if (h.mac.isNotEmpty) (sharedMac && route != 'apSelf') ? 'MAC الأكسس (مش بتاع الجهاز)' : '\u2066${h.mac}\u2069',
+    ].join(' • ');
+    final line2 = [
+      _type(h),
+      if (h.vendor.isNotEmpty) h.vendor,
+      if (h.vendor.isEmpty && !sharedMac && isRandomMac(h.mac)) 'MAC عشوائي',
+      if (h.source != 'scan' && route == 'direct') (h.wifi ? 'واي فاي' : 'كابل'),
+      if (!ni.guess && ni.src.isNotEmpty && ni.src != 'custom') 'الاسم ${kNameSrcAr[ni.src] ?? ni.src}',
+    ].join(' • ');
+    return '$line1\n$line2\n${kRouteAr[route] ?? ''}';
+  }
+
   Future<void> _hostSheet(LanHost h, bool blocked, bool isMe) async {
     await showModalBottomSheet(
       context: context,
       builder: (c) => SafeArea(
         child: Wrap(children: [
-          ListTile(title: Text(label(h)), subtitle: Text('${h.ip}  ${h.mac}\n${kRouteAr[_route(h)] ?? ''}')),
+          ListTile(
+            title: Text(label(h), style: const TextStyle(fontWeight: FontWeight.w800)),
+            subtitle: Text(_hostDetails(h), style: const TextStyle(fontSize: 12.5)),
+          ),
           ListTile(
             leading: const Icon(Icons.edit),
             title: const Text('سمّي الجهاز'),
@@ -2046,7 +2483,7 @@ class _SmsPageState extends State<SmsPage> {
           : err.isNotEmpty
               ? Center(child: Text('مقدرتش أقرا الرسايل: $err'))
               : msgs.isEmpty
-                  ? const Center(child: Text('مفيش رسايل'))
+                  ? EmptyState(icon: Icons.sms_rounded, title: 'مفيش رسايل', hint: 'الرسايل اللي توصل على شريحة الراوتر بتظهر هنا', action: OutlinedButton.icon(onPressed: load, icon: const Icon(Icons.refresh_rounded), label: const Text('حدّث')))
                   : ListView(children: [
                       for (final m in msgs)
                         Card(
@@ -2671,17 +3108,26 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                             value: d.avTransport,
                             child: Text('${d.isReceiver ? 'الريسيفر — ' : ''}${d.name}  (${d.ip})', overflow: TextOverflow.ellipsis)),
                     ],
-                    onChanged: (v) => cs.select(cs.devices.firstWhere((d) => d.avTransport == v)),
+                    onChanged: (v) {
+                      final d = cs.devices.where((d) => d.avTransport == v).firstOrNull;
+                      if (d != null) cs.select(d);
+                    },
                   ),
                 ),
                 IconButton(onPressed: cs.searching ? null : cs.discover, icon: const Icon(Icons.refresh), tooltip: 'دوّر تاني'),
                 IconButton(onPressed: manualRenderer, icon: const Icon(Icons.edit_location_alt_outlined), tooltip: 'اكتب العنوان'),
               ]),
-              Row(children: [
-                const Text('الطريقة:', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: SegmentedButton<CastWay>(
+              // شكل 6 (2026-12-09): «تلقائي» (التطبيق بيختار ويرجع للريسيفر لوحده لو DLNA مشتغلش — زي الأول)، واليدوي جوه «متقدم»
+              Theme(
+                data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: const EdgeInsets.only(bottom: 4),
+                  dense: true,
+                  title: Text('الطريقة: تلقائي${cs.gm == null && cs.devices.isEmpty ? '' : ' • دلوقتي ${cs.way == CastWay.gm ? 'عن طريق الريسيفر' : 'على الشاشة (DLNA)'}'}', style: const TextStyle(fontSize: 12.5, color: Colors.white70)),
+                  trailing: const Text('متقدم ▾', style: TextStyle(fontSize: 12, color: kGold)),
+                  children: [
+                    SizedBox(width: double.infinity, child: SegmentedButton<CastWay>(
                     showSelectedIcon: false,
                     segments: const [
                       ButtonSegment(value: CastWay.dlna, label: Text('DLNA', style: TextStyle(fontSize: 12))),
@@ -2695,9 +3141,7 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                       }
                       cs.setWay(s.first);
                     },
-                  ),
-                ),
-              ]),
+                  )),
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
@@ -2705,6 +3149,9 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                         ? 'G-MScreen: الرابط بيروح للريسيفر على اتصال الريموت (أمر 1063). لو مشتغلش ارجع لـ DLNA.'
                         : 'DLNA زي Web Video Caster • Chromecast مش مدعوم.',
                     style: const TextStyle(fontSize: 11, color: Colors.white60)),
+              ),
+                  ],
+                ),
               ),
             ]),
           ),
@@ -4629,7 +5076,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
           child: (hide && view == 1)
               ? const SizedBox.shrink()
               : Column(mainAxisSize: MainAxisSize.min, children: [
-      _header(),
+      _header(compact: connected && view == 0),
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
         child: SizedBox(
@@ -4710,12 +5157,13 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     ]);
   }
 
-  Widget _header() {
+  /// compact (شكل 4): على الريموت الهيدر سطر واحد صغير — اسم الريسيفر والنقطة والزراير
+  Widget _header({bool compact = false}) {
     final on = connected;
     return Card(
-      margin: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+      margin: EdgeInsets.fromLTRB(12, compact ? 2 : 6, 12, compact ? 2 : 6),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+        padding: EdgeInsets.fromLTRB(12, compact ? 2 : 10, 8, compact ? 2 : 10),
         child: Row(children: [
           Container(
             width: 10,
@@ -4730,12 +5178,12 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(on ? 'متصل بـ: ${cur?.name ?? gm?.info?.model ?? ''}' : 'الريسيفر', style: const TextStyle(fontWeight: FontWeight.w700)),
-              if (on)
+              if (on && !compact)
                 Directionality(
                   textDirection: TextDirection.ltr,
                   child: Text('${gm?.host}${(gm?.info?.serial ?? '').isEmpty ? '' : ' • S/N ${gm!.info!.serial}'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: kGold)),
                 ),
-              if (!on || msg.isNotEmpty) Text(msg.isEmpty ? (autoNote.isNotEmpty ? '$autoNote${stbLastRead()?.model.isNotEmpty == true ? ' • ${stbLastRead()!.model}' : ''}' : 'Qmax • بروتوكول G-MScreen') : msg, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted)),
+              if (!on || msg.isNotEmpty) Text(msg.isEmpty ? (autoNote.isNotEmpty ? '$autoNote${stbLastRead()?.model.isNotEmpty == true ? ' • ${stbLastRead()!.model}' : ''}' : 'Qmax • بروتوكول G-MScreen') : msg, maxLines: compact ? 1 : 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted)),
             ]),
           ),
           if (busy) const Padding(padding: EdgeInsets.all(8), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
@@ -5785,7 +6233,36 @@ class RemoteControl extends StatefulWidget {
 
 class _RemoteControlState extends State<RemoteControl> {
   bool more = false;
-  bool nums = false;
+
+  /// الأرقام في شيت من تحت (بيفضل مفتوح لحد ما تقفله علشان تكتب رقم القناة كله)
+  void _numSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kSurface,
+      showDragHandle: true,
+      builder: (c) => SafeArea(
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              for (final r in const [
+                [1, 2, 3],
+                [4, 5, 6],
+                [7, 8, 9],
+              ])
+                _row([for (final n in r) _k('$n', K.digit(n), h: 56, w: 96, fs: 22)]),
+              _row([
+                _k('EPG', K.epg, h: 56, w: 96, fs: 13),
+                _k('0', K.digit(0), h: 56, w: 96, fs: 22),
+                _k('TV/RADIO', K.tvRadio, h: 56, w: 96, fs: 11),
+              ]),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
 
   void Function(int) get onKey => widget.onKey;
 
@@ -5810,8 +6287,8 @@ class _RemoteControlState extends State<RemoteControl> {
         child: FittedBox(
           fit: BoxFit.contain,
           child: Container(
-            width: 320,
-            padding: const EdgeInsets.fromLTRB(12, 14, 12, 12),
+            width: 340,
+            padding: const EdgeInsets.fromLTRB(10, 12, 10, 10),
             decoration: BoxDecoration(
               gradient: const LinearGradient(colors: [Color(0xFF1C2028), Color(0xFF121419)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
               borderRadius: BorderRadius.circular(34),
@@ -5843,7 +6320,12 @@ class _RemoteControlState extends State<RemoteControl> {
                   _k('FAV', K.fav, fg: kGold, h: 36, w: 62, fs: 9),
                   _k('SAT', K.sat, h: 36, w: 62, fs: 9),
                 ], a: MainAxisAlignment.spaceBetween),
-                DPad(onKey: onKey, size: 190),
+                // شكل 4 (2026-12-09): الصوت والقنوات زراير كبيرة جنب الأسهم
+                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  Rocker(label: 'VOL', up: Icons.add_rounded, down: Icons.remove_rounded, onUp: () => onKey(K.volUp), onDown: () => onKey(K.volDown)),
+                  DPad(onKey: onKey, size: 184),
+                  Rocker(label: 'CH', up: Icons.keyboard_arrow_up_rounded, down: Icons.keyboard_arrow_down_rounded, onUp: () => onKey(K.chUp), onDown: () => onKey(K.chDown)),
+                ]),
                 _row([
                   _k('MENU', K.menu, h: 36, w: 62, fs: 8),
                   _k('EXIT', K.exit, h: 36, w: 62, fs: 8),
@@ -5863,32 +6345,19 @@ class _RemoteControlState extends State<RemoteControl> {
                     RemoteKey(icon: Icons.remove_rounded, onTap: () => onKey(K.pageDown), color: dark, size: 38, width: 62, repeat: true),
                   ),
                 ]),
-                if (nums) ...[
-                  for (final r in const [
-                    [1, 2, 3],
-                    [4, 5, 6],
-                    [7, 8, 9],
-                  ])
-                    _row([for (final n in r) _k('$n', K.digit(n), h: 38, w: 80, fs: 14)]),
-                  _row([
-                    _k('EPG', K.epg, h: 38, w: 80, fs: 10),
-                    _k('0', K.digit(0), h: 38, w: 80, fs: 14),
-                    _k('TV/RADIO', K.tvRadio, h: 38, w: 80, fs: 8),
-                  ]),
-                ],
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Row(children: [
                     Expanded(
                       child: GestureDetector(
-                        onTap: () => setState(() => nums = !nums),
+                        onTap: _numSheet,
                         child: Container(
                           height: 30,
                           alignment: Alignment.center,
-                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(15), border: Border.all(color: nums ? kGold : kLine)),
+                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(15), border: Border.all(color: kLine)),
                           child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                            Icon(nums ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded, size: 20, color: nums ? kGold : kMuted),
-                            Text(' 123', style: TextStyle(color: nums ? kGold : kMuted, fontSize: 13, fontWeight: FontWeight.w700)),
+                            const Icon(Icons.dialpad_rounded, size: 18, color: kMuted),
+                            const Text(' 123', style: TextStyle(color: kMuted, fontSize: 13, fontWeight: FontWeight.w700)),
                           ]),
                         ),
                       ),
@@ -5912,10 +6381,6 @@ class _RemoteControlState extends State<RemoteControl> {
                 ),
                 if (more)
                   Wrap(alignment: WrapAlignment.center, children: [
-                    _k('VOL−', K.volDown, h: 36, w: 66, fs: 9, repeat: true),
-                    _k('VOL+', K.volUp, h: 36, w: 66, fs: 9, repeat: true),
-                    _k('CH−', K.chDown, h: 36, w: 66, fs: 9),
-                    _k('CH+', K.chUp, h: 36, w: 66, fs: 9),
                     _k('SLEEP', K.sleep, h: 36, w: 66, fs: 8),
                     _k('TIMER', K.timer, h: 36, w: 66, fs: 8),
                     _k('RES', K.resolution, h: 36, w: 66, fs: 9),
@@ -7746,13 +8211,16 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   }
 
   Future<void> _deleteSelected() async {
-    final list = [for (final c in plan) if (sel.contains(c.id)) c];
+    var list = [for (final c in plan) if (sel.contains(c.id)) c];
     if (list.isEmpty) return;
     final names = list.take(6).map((c) => '• ${c.name}').join('\n');
     final pending = movesCount;
     final ok = await confirm(context,
         '${_file ? 'هتتمسح ${list.length} قناة من الملف الجديد (الملف الأصلي بتاعك زي ما هو).' : 'هتتمسح ${list.length} قناة من على الريسيفر نهائي — مش هترجع غير لو عملت بحث تاني على القمر.'}\n\n$names${list.length > 6 ? '\n… و${list.length - 6} كمان' : ''}${pending > 0 ? '\n\nفي ترتيب في الخطة لسه متطبقش ($pending حركة) — هيتلغي وهتحدّث القايمة من الريسيفر.' : ''}\n\nهحفظ نسخة احتياطي الأول. تمسحهم؟');
     if (!ok || !mounted) return;
+    if (!await _liveFirst(list) || !mounted) return;
+    list = _re(list);
+    if (list.isEmpty) return;
     setState(() {
       busy = true;
       progress = 'بحفظ نسخة احتياطي…';
@@ -7946,7 +8414,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     );
     if (go != true || !mounted) return;
     final f = findC.text, rp = replC.text;
-    final renames = chRenamePlan(list, (n) => chReplaceText(chStripTokens(n, toks), f, rp));
+    var renames = chRenamePlan(list, (n) => chReplaceText(chStripTokens(n, toks), f, rp));
     if (renames.isEmpty) {
       toast(context, 'مفيش ولا اسم هيتغير');
       return;
@@ -7980,6 +8448,9 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       ),
     );
     if (ok != true || !mounted) return;
+    if (!await _liveFirst([for (final r in renames) r.$1], names: true) || !mounted) return;
+    renames = _reR(renames);
+    if (renames.isEmpty) return;
     setState(() {
       busy = true;
       cancel = false;
@@ -8027,7 +8498,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       ),
     );
     if (lock == null || !mounted) return;
-    final targets = chLockTargets(list, lock);
+    if (!await _liveFirst(list) || !mounted) return;
+    final targets = chLockTargets(_re(list), lock);
     if (targets.isEmpty) {
       toast(context, lock ? 'كلهم مقفولين أصلاً' : 'ولا واحدة فيهم مقفولة');
       return;
@@ -8356,6 +8828,9 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   /// يبعت الأسامي (1001) واحدة واحدة + نسخة احتياطي الأول + تأكيد من الريسيفر
   Future<void> _runRenames(List<(StbChannel, String)> renames, {bool backup = true}) async {
     if (renames.isEmpty) return;
+    if (!await _liveFirst([for (final r in renames) r.$1], names: true) || !mounted) return;
+    renames = _reR(renames);
+    if (renames.isEmpty) return;
     setState(() {
       busy = true;
       cancel = false;
@@ -8653,6 +9128,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       ),
     );
     if (ok != true || !mounted) return;
+    if (!await _liveFirst([for (final c in plan) if (del.contains(c.id)) c, for (final r in renames) r.$1], names: true) || !mounted) return;
     setState(() {
       busy = true;
       cancel = false;
@@ -9036,6 +9512,9 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   /// بيقلب قفل [targets] (1003 بيقلب الحالة) — بعد باسورد، ويتأكد من الريسيفر
   Future<void> _lockFlip(List<StbChannel> targets, String what) async {
     if (targets.isEmpty) return;
+    if (!await _liveFirst(targets) || !mounted) return;
+    targets = _re(targets);
+    if (targets.isEmpty) return;
     final on = targets.where((c) => !c.locked).length;
     if (!await confirm(context, '$what: هقفل $on وهفتح ${targets.length - on} قناة على ${_file ? 'الملف' : 'الريسيفر'}. تكمل؟') || !mounted) return;
     final p = _file ? 'ملف' : await askText(context, 'باسورد الريسيفر', obscure: true, type: TextInputType.number);
@@ -9099,7 +9578,56 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     await _wait(900);
     final all = await widget.gm.channels();
     _full = all;
+    _listAt = DateTime.now().millisecondsSinceEpoch;
     return all.where((c) => c.radio == widget.radio).toList();
+  }
+
+  /// 2026-12-09 (زي A2R-SAT): آخر مرة القايمة اتقرت من الريسيفر في الصفحة دي
+  int _listAt = DateTime.now().millisecondsSinceEpoch;
+
+  /// قبل مسح/أسامي/قفل على الريسيفر: لو القايمة اتغيرت على الريسيفر بعد ما قريناها (notify 2002 مش مننا)
+  /// بنقراها تاني ونطابق بالرقم. لو قناة من اللي هنعدّلها مبقتش موجودة (أو اسمها اتغير) بنوقف ومبنبعتش حاجة.
+  Future<bool> _liveFirst(Iterable<StbChannel> targets, {bool names = false}) async {
+    if (_file) return true;
+    if (widget.gm.last2002 <= _listAt) return true;
+    setState(() {
+      busy = true;
+      progress = 'القايمة اتغيرت على الريسيفر — بقراها تاني قبل ما أبعت…';
+    });
+    try {
+      final got = await _fresh().timeout(const Duration(seconds: 120));
+      if (got.isEmpty) throw StateError('القايمة رجعت فاضية');
+      final want = [...plan];
+      final by = {for (final g in got) g.id: g};
+      final gone = targets.where((c) => by[c.id] == null).length;
+      final renamed = names ? targets.where((c) => by[c.id] != null && by[c.id]!.name != c.name).length : 0;
+      orig = got;
+      plan = chReorderLike(got, want);
+      sel.removeWhere((id) => by[id] == null);
+      AppLog.add('STB', 'المنظم: قريت القايمة تاني قبل التعديل (${got.length} قناة، $gone مبقتش موجودة، $renamed اسمها اتغير)');
+      await widget.onChanged();
+      if (gone > 0 || renamed > 0) {
+        msg('القايمة على الريسيفر اتغيرت: ${gone > 0 ? '$gone قناة مبقتش موجودة' : ''}${gone > 0 && renamed > 0 ? ' و' : ''}${renamed > 0 ? '$renamed قناة اسمها اتغير' : ''} — مبعتش حاجة. راجع ودوس تاني');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      msg('مقدرتش أقرا القايمة من الريسيفر قبل التعديل — مبعتش حاجة ($e)');
+      return false;
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  /// نفس القنوات بس من أحدث قراية (بالرقم)
+  List<StbChannel> _re(List<StbChannel> l) {
+    final by = {for (final c in orig) c.id: c};
+    return [for (final c in l) if (by[c.id] != null) by[c.id]!];
+  }
+
+  List<(StbChannel, String)> _reR(List<(StbChannel, String)> l) {
+    final by = {for (final c in orig) c.id: c};
+    return [for (final r in l) if (by[r.$1.id] != null) (by[r.$1.id]!, r.$2)];
   }
 
   /// sortfix: القايمة كلها بترتيب الريسيفر (تلفزيون + راديو) — بنحدّثها بالصفحات اللي بنقراها
@@ -15035,7 +15563,7 @@ class _PlaylistsPageState extends State<PlaylistsPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('قوايم محفوظة'), actions: [IconButton(tooltip: 'احفظ القايمة الحالية', onPressed: _saveCurrent, icon: const Icon(Icons.save_rounded))]),
       body: ns.isEmpty
-          ? const Center(child: Text('مفيش قوايم — دوس حفظ فوق علشان تحفظ قايمة الكاست الحالية', style: TextStyle(color: kMuted)))
+          ? EmptyState(icon: Icons.queue_music_rounded, title: 'مفيش قوايم محفوظة', hint: 'احفظ قايمة الكاست الحالية علشان ترجعلها بعدين', action: FilledButton.icon(onPressed: _saveCurrent, icon: const Icon(Icons.save_rounded), label: const Text('احفظ القايمة الحالية')))
           : ListView(children: [
               for (final n in ns)
                 ListTile(
@@ -15234,12 +15762,34 @@ class AppLog extends ChangeNotifier {
         });
   }
 
+  /// 2026-12-09: «سجل تفصيلي» (الـ hex وجسم كل رسالة من الريسيفر) — مقفول افتراضي علشان السجل يفضل خفيف ومفيد
+  static bool detail = false;
+  static const kDetailKey = 'log_detail';
+  static Future<void> setDetail(bool on) async {
+    detail = on;
+    try {
+      await Store.p.setBool(kDetailKey, on);
+    } catch (_) {}
+    add('LOG', on ? 'السجل التفصيلي اتفتح' : 'السجل رجع ملخص');
+  }
+
+  /// الملخص: أول [n] حرف بس من الرسائل الطويلة (التفصيلي = كله)
+  static String clip(String s, [int n = 160]) => detail || s.length <= n ? s : '${s.substring(0, n)}… (${s.length} حرف)';
+
+  static bool _notifyQ = false;
   static void add(String tag, String msg) {
     final l = LogLine(tag, redact(msg));
     I.lines.add(l);
     if (I.lines.length > maxLines) I.lines.removeRange(0, I.lines.length - maxLines);
     if (kDebugMode) debugPrint(l.toString());
-    I.notifyListeners();
+    // 2026-12-09: السطور اللي جاية مع بعض (رسالة ريسيفر فيها باكتات كتير) = تحديث واحد لشاشة السجل
+    if (!_notifyQ) {
+      _notifyQ = true;
+      scheduleMicrotask(() {
+        _notifyQ = false;
+        I.notifyListeners();
+      });
+    }
     if (_file != null) _flushT ??= Timer(const Duration(seconds: 2), () => flush());
   }
 
@@ -15439,6 +15989,20 @@ UpdInfo? updParseRelease(Map j) {
   return UpdInfo(tag: tag, apkUrl: apk, pageUrl: page.isEmpty ? 'https://github.com/$kUpdRepo/releases/latest' : page, size: size);
 }
 
+/// من قايمة releases: أعلى نسخة v1.0.N (مش draft ولا تجريبي) فيها APK.
+/// بيتجاهل أي release تاني في نفس الريبو (زي pc-v2.0.N بتاع A2R PC).
+UpdInfo? updPickFromList(List l) {
+  UpdInfo? best;
+  for (final j in l) {
+    if (j is! Map) continue;
+    if (j['draft'] == true || j['prerelease'] == true) continue;
+    final r = updParseRelease(j);
+    if (r == null || r.apkUrl == null) continue;
+    if (best == null || updIsNewer(r.tag, best.tag)) best = r;
+  }
+  return best;
+}
+
 class AppUpdate {
   static DateTime? _lastCheck;
   static bool _skipped = false; // «بعدين» = منسألش تاني لحد ما التطبيق يتفتح من جديد
@@ -15461,7 +16025,22 @@ class AppUpdate {
         final body = await rs.transform(utf8.decoder).join().timeout(const Duration(seconds: 20));
         if (rs.statusCode == 200) {
           final j = jsonDecode(body);
-          if (j is Map) return updParseRelease(j);
+          if (j is Map) {
+            final r = updParseRelease(j);
+            if (r != null && r.apkUrl != null) return r;
+          }
+          // «آخر نسخة» مش نسخة التطبيق (مثلاً A2R PC اتنشر بعده) → ندوّر في آخر الـ releases
+          final rq2 = await hc.getUrl(Uri.parse('https://api.github.com/repos/$kUpdRepo/releases?per_page=15'));
+          rq2.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+          final rs2 = await rq2.close().timeout(const Duration(seconds: 20));
+          final b2 = await rs2.transform(utf8.decoder).join().timeout(const Duration(seconds: 20));
+          if (rs2.statusCode == 200) {
+            final l = jsonDecode(b2);
+            if (l is List) {
+              final r = updPickFromList(l);
+              if (r != null) return r;
+            }
+          }
         }
       } catch (_) {}
       final rq = await hc.getUrl(Uri.parse('https://github.com/$kUpdRepo/releases/latest'));
@@ -19416,7 +19995,7 @@ class GmClient extends ChangeNotifier {
   }
 
   void _onData(List<int> d) {
-    AppLog.add('STB', '← ${d.length}B ${hexPreview(d)}');
+    if (AppLog.detail) AppLog.add('STB', '← ${d.length}B ${hexPreview(d)}');
     _buf.addAll(d);
     if (_loginWait != null && !_loginWait!.isCompleted) {
       if (_buf.length >= 108) {
@@ -19428,8 +20007,9 @@ class GmClient extends ChangeNotifier {
       }
     }
     for (final p in gmTakePackets(_buf)) {
-      AppLog.add('STB', '← type=${p.type} status=${p.status} body=${p.body.length}B ${p.body.isEmpty ? '' : utf8.decode(p.body.take(300).toList(), allowMalformed: true)}');
+      AppLog.add('STB', '← type=${p.type} status=${p.status} body=${p.body.length}B${p.body.isEmpty ? '' : AppLog.detail ? ' ${utf8.decode(p.body.take(300).toList(), allowMalformed: true)}' : p.body.length <= 80 ? ' ${utf8.decode(p.body, allowMalformed: true)}' : ''}');
       if (p.type >= 2000 && p.type < 3000) {
+        if (p.type == 2002 && quiet == 0 && DateTime.now().millisecondsSinceEpoch >= ownUntil) last2002 = DateTime.now().millisecondsSinceEpoch;
         _looseNotify(p.type);
         onNotify?.call(p.type);
         continue;
@@ -19465,7 +20045,14 @@ class GmClient extends ChangeNotifier {
     _s?.destroy();
     _s = null;
     _buf.clear();
+    // 2026-12-09: الطلبات اللي كانت مستنية تخلص بخطأ على طول (بدل ما تفضل معلقة لحد الـ timeout)
+    for (final c in _wait.values) {
+      if (!c.isCompleted) c.completeError(const SocketException('اتقفل الاتصال'));
+    }
     _wait.clear();
+    if (_loginWait != null && !_loginWait!.isCompleted) {
+      _loginWait!.completeError(const SocketException('اتقفل الاتصال'));
+    }
   }
 
   /// chedit8: طلبين من نفس النوع في نفس الوقت (زي قراية القايمة مرتين — واحدة من notify 2002 وواحدة بعد الترتيب)
@@ -19476,6 +20063,8 @@ class GmClient extends ChangeNotifier {
   int quiet = 0;
   /// sortfix: لحد الوقت ده notify 2002 جاية من الترتيب اللي إحنا عملناه (القايمة اتسلمت خلاص) — منقراش القايمة كلها تاني
   int ownUntil = 0;
+  /// 2026-12-09: آخر notify 2002 (القايمة اتغيرت على الريسيفر) مش جاية من تعديل إحنا عاملينه
+  int last2002 = 0;
 
   Future<dynamic> send(int request, Map<String, dynamic> fields, {bool reply = true, Duration timeout = const Duration(seconds: 12), bool viaNotifyTag = false}) async {
     if (!connected) {
@@ -19499,7 +20088,7 @@ class GmClient extends ChangeNotifier {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
     // v-ch5: طلبات الباسورد (1056 فحص، 1008 فتح الشاشة، 1052 تغيير) مبتتكتبش بالباسورد في السجل
-    if (request != 26) AppLog.add('STB', '→ $request ${const {1056, 1008, 1052}.contains(request) ? '(الباسورد مخفي)' : body}');
+    if (request != 26) AppLog.add('STB', '→ $request ${const {1056, 1008, 1052}.contains(request) ? '(الباسورد مخفي)' : AppLog.clip('$body')}');
     Completer<GmPacket>? c;
     if (reply) {
       _wait.remove(request);
@@ -19903,7 +20492,7 @@ class GmClient extends ChangeNotifier {
   Future<GmPacket?> sendPacket(int request, Map<String, dynamic> fields, {Duration timeout = const Duration(seconds: 6)}) async {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
-    AppLog.add('STB', '→ $request $body');
+    AppLog.add('STB', '→ $request ${AppLog.clip('$body')}');
     _wait.remove(request);
     final c = _wait[request] = Completer<GmPacket>();
     _s!.add(gmFrame(utf8.encode(body)));
@@ -20936,7 +21525,9 @@ class Schedule {
       // 2026-12-01: كل الـ MACs بتاعة نفس الجهاز (اتربطوا) — من غير MAC الأكسس أبدًا
       final groups = DevAlias.groupsWithMe;
       final apM = TotoStore.knownApMacs;
-      final wanted = aliasExpandSafe(groups, macsBlockedAt(l, now).union(tlWanted), apM);
+      final wanted = schedWantedSafe(groups, macsBlockedAt(l, now).union(tlWanted), apM);
+      final apHit = macsBlockedAt(l, now).union(tlWanted).map(normMac).where(apM.contains).toSet();
+      if (apHit.isNotEmpty) AppLog.add('ROUTER', 'schedule: قاعدة على MAC الأكسس $apHit — اتجاهلت (مش هنحظر الأكسس كله)');
       final managed = aliasExpandSafe(groups, {...l.map((e) => e.mac), ...TimeLimit.everMacs}, apM);
       final d = scheduleDiff(current: cur.macs.toSet(), wanted: wanted, managed: managed, appliedBySchedule: applied);
       if (d.add.isEmpty && d.remove.isEmpty) return 'مفيش تغيير';
@@ -20965,6 +21556,28 @@ class Schedule {
     }
   }
 }
+
+const String kApMacRuleWarn = '⚠ ده MAC الأكسس نفسه — مش هيتطبق عشان ميفصلش كل اللي ورا الأكسس. عدّل القاعدة واختار الجهاز الحقيقي';
+
+/// آخر 8 حروف من الـ MAC للعرض (من غير ما يقع لو الـ MAC قصير أو غريب)
+String macTail(String m) => m.length > 9 ? m.substring(9) : m;
+
+/// 2026-12-09: أجهزة المواعيد/حد الوقت: MAC كامل، مش MAC الأكسس، ومن غير تكرار
+/// (الأجهزة اللي ورا الأكسس بتظهر بـ MAC الأكسس نفسه — لو اتحظر على الـ ZTE كل اللي وراه بيفصل)
+List<({String mac, String name})> schedPickable(List<({String mac, String name})> devices, Set<String> apMacs) {
+  final seen = <String>{};
+  final out = <({String mac, String name})>[];
+  for (final d in devices) {
+    final m = normMac(d.mac);
+    if (m.length != 17 || apMacs.contains(m) || !seen.add(m)) continue;
+    out.add((mac: m, name: d.name));
+  }
+  return out;
+}
+
+/// 2026-12-09 (pure): اللي هيتحظر على الـ ZTE — عمره ما يبقى MAC الأكسس (حتى لو القاعدة نفسها عليه)
+Set<String> schedWantedSafe(List<Set<String>> groups, Set<String> macs, Set<String> apMacs) =>
+    aliasExpandSafe(groups, macs, apMacs).where((m) => !apMacs.contains(m)).toSet();
 
 /// 2026-12-01 (pure): الـ MACs + باقي MACs نفس الجهاز، من غير MACs الأكسس
 Set<String> aliasExpandSafe(List<Set<String>> groups, Set<String> macs, Set<String> apMacs) =>
@@ -21403,7 +22016,10 @@ class _SchedulePageState extends State<SchedulePage> {
   /// حد الوقت لجهاز: عدد ساعات في اليوم و/أو وقت مسموح من … لـ …
   Future<void> editTl([TimeRule? r]) async {
     final isNew = r == null;
-    final devs = widget.devices.where((d) => d.mac.isNotEmpty).toList();
+    final devs = schedPickable(widget.devices, TotoStore.knownApMacs);
+    if (r != null && !devs.any((e) => normMac(e.mac) == normMac(r.mac)) && normMac(r.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(r.mac))) {
+      devs.insert(0, (mac: normMac(r.mac), name: r.name.isEmpty ? r.mac : r.name));
+    }
     if (isNew && devs.isEmpty) {
       toast(context, 'ادخل الراوتر الأول علشان أعرف الـ MAC بتاع الأجهزة');
       return;
@@ -21425,10 +22041,10 @@ class _SchedulePageState extends State<SchedulePage> {
                 isExpanded: true,
                 initialValue: devs.any((e) => normMac(e.mac) == x.mac) ? x.mac : null,
                 decoration: const InputDecoration(labelText: 'الجهاز'),
-                items: [for (final e in devs) DropdownMenuItem(value: normMac(e.mac), child: Text('${e.name} (${e.mac.substring(9)})', overflow: TextOverflow.ellipsis))],
+                items: [for (final e in devs) DropdownMenuItem(value: normMac(e.mac), child: Text('${e.name} (${macTail(e.mac)})', overflow: TextOverflow.ellipsis))],
                 onChanged: (v) => ss(() {
                   x.mac = v ?? x.mac;
-                  x.name = devs.firstWhere((e) => normMac(e.mac) == x.mac).name;
+                  x.name = devs.where((e) => normMac(e.mac) == x.mac).firstOrNull?.name ?? x.name;
                 }),
               ),
               const SizedBox(height: 8),
@@ -21505,6 +22121,7 @@ class _SchedulePageState extends State<SchedulePage> {
       if (r.windowOn) 'مسموح ${fmtMin(r.from)} ← ${fmtMin(r.to)}',
       if (TimeLimit.grantedToday(r.mac, now)) 'متساب النهارده',
       if (why.isNotEmpty) 'محظور دلوقتي: $why',
+      if (TotoStore.knownApMacs.contains(normMac(r.mac))) kApMacRuleWarn,
     ];
     return Card(
       child: ListTile(
@@ -21529,7 +22146,10 @@ class _SchedulePageState extends State<SchedulePage> {
 
   Future<void> edit([BlockRule? r]) async {
     final isNew = r == null;
-    final devs = widget.devices.where((d) => d.mac.isNotEmpty).toList();
+    final devs = schedPickable(widget.devices, TotoStore.knownApMacs);
+    if (r != null && !devs.any((e) => normMac(e.mac) == normMac(r.mac)) && normMac(r.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(r.mac))) {
+      devs.insert(0, (mac: normMac(r.mac), name: r.name.isEmpty ? r.mac : r.name));
+    }
     if (isNew && devs.isEmpty) {
       toast(context, 'ادخل الراوتر الأول علشان أعرف الـ MAC بتاع الأجهزة');
       return;
@@ -21546,12 +22166,12 @@ class _SchedulePageState extends State<SchedulePage> {
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               DropdownButtonFormField<String>(
                 isExpanded: true,
-                initialValue: devs.any((e) => e.mac == x.mac) ? x.mac : null,
+                initialValue: devs.any((e) => e.mac == normMac(x.mac)) ? normMac(x.mac) : null,
                 decoration: const InputDecoration(labelText: 'الجهاز'),
-                items: [for (final e in devs) DropdownMenuItem(value: e.mac, child: Text('${e.name} (${e.mac.substring(9)})', overflow: TextOverflow.ellipsis))],
+                items: [for (final e in devs) DropdownMenuItem(value: e.mac, child: Text('${e.name} (${macTail(e.mac)})', overflow: TextOverflow.ellipsis))],
                 onChanged: (v) => ss(() {
                   x.mac = v ?? x.mac;
-                  x.name = devs.firstWhere((e) => e.mac == x.mac).name;
+                  x.name = devs.where((e) => e.mac == x.mac).firstOrNull?.name ?? x.name;
                 }),
               ),
               const SizedBox(height: 12),
@@ -21636,7 +22256,7 @@ class _SchedulePageState extends State<SchedulePage> {
             child: ListTile(
               leading: Icon(Icons.block, color: r.activeAt(DateTime.now()) ? kBad : kMuted),
               title: Text(r.name.isEmpty ? r.mac : r.name),
-              subtitle: Text('${fmtMin(r.from)} ← ${fmtMin(r.to)} • ${r.days.length == 7 ? 'كل يوم' : (r.days.toList()..sort()).map((d) => kDayNamesAr[d - 1]).join('، ')}${r.activeAt(DateTime.now()) ? '\nمحظور دلوقتي' : ''}'),
+              subtitle: Text('${fmtMin(r.from)} ← ${fmtMin(r.to)} • ${r.days.length == 7 ? 'كل يوم' : (r.days.toList()..sort()).map((d) => kDayNamesAr[d - 1]).join('، ')}${r.activeAt(DateTime.now()) ? '\nمحظور دلوقتي' : ''}${TotoStore.knownApMacs.contains(normMac(r.mac)) ? '\n$kApMacRuleWarn' : ''}'),
               trailing: Switch(value: r.enabled, onChanged: (v) {
                 r.enabled = v;
                 _save();
@@ -22523,6 +23143,18 @@ class _SubSearchPageState extends State<SubSearchPage> {
   }
 }
 
+/// أقل نسخة A2R PC Home شايفها «جديدة». البرنامج القديم كان بيقول «2.0» بس (من غير رقم البناء).
+const String kPcMinVersion = '2.0.10';
+const String kPcReleasesUrl = 'https://github.com/a2ra2r/A2R-Home/releases';
+
+/// true لو نسخة A2R PC اللي على الكمبيوتر أقدم من kPcMinVersion (أو من غير رقم بناء زي «2.0»)
+bool pcAgentOld(String v) {
+  final t = v.trim();
+  if (t.isEmpty) return false; // مش عارفين — منقولش حاجة
+  if (updParseVersion(t) == null) return true;
+  return updIsNewer(kPcMinVersion, t);
+}
+
 class PcInfo {
   final String host, name;
   final int port;
@@ -23290,7 +23922,7 @@ class PcInboxPage extends StatelessWidget {
                         style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
               ),
             ),
-            if (h.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('لسه مفيش ملفات وصلت', style: TextStyle(color: kMuted)))),
+            if (h.isEmpty) const EmptyState(icon: Icons.move_to_inbox_rounded, title: 'لسه مفيش ملفات وصلت', hint: 'ابعت ملف من A2R PC على الكمبيوتر وهيوصل هنا'),
             for (final e in h)
               Card(
                 child: ListTile(
@@ -23337,6 +23969,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
   bool busy = false;
   List<PcInfo> found = [];
   int view = 0; // 0 ماوس/كيبورد ، 1 الشاشة ، 2 الملفات
+  String pcVer = ''; // نسخة A2R PC اللي على الكمبيوتر (من /info)
 
   @override
   bool get wantKeepAlive => true;
@@ -23362,7 +23995,8 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
     try {
       final i = await pc!.info();
       unawaited(PcWake.learn(pc!));
-      setState(() => msg = '${i['name']} • ${pc!.host}');
+      pcVer = '${i['v'] ?? ''}';
+      setState(() => msg = '${i['name']} • ${pc!.host}${pcVer.isEmpty ? '' : ' • A2R PC v$pcVer'}');
     } on PcAuthError {
       await PcSaved.clear();
       setState(() {
@@ -23517,6 +24151,18 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
           ),
         ),
       ),
+      if (pcAgentOld(pcVer))
+        Card(
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+          color: const Color(0x22E0A000),
+          child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.system_update_alt_rounded, color: kGold),
+            title: Text('A2R PC اللي على الكمبيوتر قديم (v$pcVer)'),
+            subtitle: const Text('نزّل آخر A2R-PC.exe من صفحة النسخ وشغّله على الكمبيوتر', style: TextStyle(fontSize: 12, color: kMuted)),
+            trailing: TextButton(onPressed: () => launchUrl(Uri.parse(kPcReleasesUrl), mode: LaunchMode.externalApplication), child: const Text('افتح')),
+          ),
+        ),
       const PcInboxBar(), // v2.0: اللي جاي من الكمبيوتر
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -29482,17 +30128,25 @@ class PcPresentPage extends StatelessWidget {
 /// المفاتيح اللي مش بتتنقل (توكن الكمبيوتر، القفل، الكاش المؤقت)
 bool backupSkipKey(String k) {
   final l = k.toLowerCase();
-  return l == 'pc_saved' || l.startsWith('app_lock') || l.contains('password') || l.contains('token') || l == 'oui_auto_tried' || l == 'oui_auto_tried2' || l == 'router_last_ok' || l == 'bg_last';
+  return l == 'pc_saved' || l.startsWith('app_lock') || l.contains('password') || l.contains('token') || l == 'oui_auto_tried' || l == 'oui_auto_tried2' || l == 'router_last_ok' || l == 'bg_last' || l == 'bak_auto_last';
 }
 
-Map<String, dynamic> buildBackup(Map<String, Object?> prefs, DateTime now) => {
+/// 2026-12-09: أكواد ربط أجهزة Link والكمبيوتر — عمرها ما تتكتب في ملف نسخة (الملف ممكن يتشارك)
+bool backupExportSkipKey(String k) => k == 'link_devs';
+
+/// لينكات «أصوات خارجية» خاصة بيك — بتدخل النسخة بس لو اخترت ده بنفسك
+bool backupIsExtAudioKey(String k) => k == ExtAudioStore.kList || k.startsWith('ext_aud_ch_');
+
+Map<String, dynamic> buildBackup(Map<String, Object?> prefs, DateTime now, {bool extAudio = false}) => {
       'app': 'A2R Home',
       'type': 'settings',
-      'v': 1,
+      'v': 2,
+      'appv': appVersion,
       'at': now.toIso8601String(),
+      'extAudio': extAudio,
       'prefs': {
         for (final e in prefs.entries)
-          if (!backupSkipKey(e.key) && e.value != null)
+          if (!backupSkipKey(e.key) && !backupExportSkipKey(e.key) && (extAudio || !backupIsExtAudioKey(e.key)) && e.value != null)
             e.key: {
               't': e.value is bool ? 'b' : (e.value is int ? 'i' : (e.value is double ? 'd' : (e.value is List ? 'l' : 's'))),
               'v': e.value,
@@ -29500,10 +30154,60 @@ Map<String, dynamic> buildBackup(Map<String, Object?> prefs, DateTime now) => {
       },
     };
 
+/// بيقرا الملف ويتأكد إنه نسخة A2R Home (أو يرمي FormatException)
+Map parseBackup(String text) {
+  Object? d;
+  try {
+    d = jsonDecode(text);
+  } catch (_) {
+    throw const FormatException('الملف ده مش نسخة A2R Home');
+  }
+  if (d is! Map || d['app'] != 'A2R Home' || d['prefs'] is! Map) throw const FormatException('الملف ده مش نسخة A2R Home');
+  return d;
+}
+
+/// 2026-12-09 (pure): ملخص اللي هيرجع — قبل ما نكتب أي حاجة
+List<({String label, int n})> backupSummary(Map d) {
+  final prefs = d['prefs'] is Map ? d['prefs'] as Map : const {};
+  int lenOf(String k) {
+    final e = prefs[k];
+    if (e is! Map) return 0;
+    final v = e['v'];
+    if (v is List) return v.length;
+    if (v is String) {
+      try {
+        final j = jsonDecode(v);
+        if (j is List) return j.length;
+        if (j is Map) return j.length;
+      } catch (_) {}
+    }
+    return 0;
+  }
+
+  int keysWith(String pre) => prefs.keys.where((k) => '$k'.startsWith(pre)).length;
+  final out = <({String label, int n})>[
+    (label: 'الريسيفرات المحفوظة', n: lenOf('stb_book')),
+    (label: 'القنوات المفضلة', n: lenOf('stb_favs')),
+    (label: 'مجموعات القنوات', n: lenOf('stb_groups')),
+    (label: 'أسامي الأقمار (ريسيفرات)', n: keysWith('stb_satnames_')),
+    (label: 'مواعيد الحظر', n: lenOf('sched_rules')),
+    (label: 'حد الوقت', n: lenOf('tl_rules')),
+    (label: 'أسامي الأجهزة', n: lenOf('name_cache') + lenOf('toto_client_names')),
+    (label: 'الأصوات الخارجية', n: lenOf(ExtAudioStore.kList)),
+  ];
+  final known = {'stb_book', 'stb_favs', 'stb_groups', 'sched_rules', 'tl_rules', 'name_cache', 'toto_client_names', ExtAudioStore.kList, 'link_devs'};
+  final rest = prefs.keys.where((k) => !known.contains('$k') && !'$k'.startsWith('stb_satnames_') && !'$k'.startsWith('ext_aud_ch_') && !backupSkipKey('$k')).length;
+  return [
+    for (final x in out)
+      if (x.n > 0) x,
+    if (lenOf('link_devs') > 0) (label: 'أجهزة Link (نسخة قديمة — فيها الربط)', n: lenOf('link_devs')),
+    (label: 'إعدادات تانية', n: rest),
+  ];
+}
+
 /// بيرجع عدد المفاتيح أو يرمي FormatException
 Future<int> restoreBackup(SharedPreferences p, String text) async {
-  final d = jsonDecode(text);
-  if (d is! Map || d['app'] != 'A2R Home' || d['prefs'] is! Map) throw const FormatException('الملف ده مش نسخة A2R Home');
+  final d = parseBackup(text);
   var n = 0;
   for (final e in (d['prefs'] as Map).entries) {
     final k = '${e.key}';
@@ -29519,6 +30223,54 @@ Future<int> restoreBackup(SharedPreferences p, String text) async {
   return n;
 }
 
+String backupFileName(DateTime d, {bool auto = false}) =>
+    'A2R-Home-${auto ? 'auto' : 'backup'}-${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}.json';
+
+/// 2026-12-09: نسخة أوتوماتيك كل أسبوع في Download/A2R/backup (بيفضل آخر 4) — من غير الأصوات الخارجية ولا أكواد الربط
+class AutoBackup {
+  static const kLast = 'bak_auto_last';
+  static const kKeep = 4;
+  static bool _running = false;
+
+  /// pure: لازم نعمل نسخة؟ (أول مرة، أو عدّى 7 أيام)
+  static bool due(int? lastMs, DateTime now) => lastMs == null || now.difference(DateTime.fromMillisecondsSinceEpoch(lastMs)) >= const Duration(days: 7);
+
+  static DateTime? get last {
+    final v = Store.p.getInt(kLast);
+    return v == null ? null : DateTime.fromMillisecondsSinceEpoch(v);
+  }
+
+  static Future<void> maybeRun() async {
+    if (!Platform.isAndroid || _running) return;
+    if (!due(Store.p.getInt(kLast), DateTime.now())) return;
+    await runNow();
+  }
+
+  static Future<bool> runNow() async {
+    if (_running) return false;
+    _running = true;
+    try {
+      final now = DateTime.now();
+      final m = {for (final k in Store.p.getKeys()) k: Store.p.get(k)};
+      final f = File('${(await getTemporaryDirectory()).path}/${backupFileName(now, auto: true)}');
+      await f.writeAsString(const JsonEncoder.withIndent(' ').convert(buildBackup(m, now)));
+      final r = await const MethodChannel('a2r/native').invokeMethod<Map<dynamic, dynamic>>('backupWrite', {'src': f.path, 'name': backupFileName(now, auto: true), 'keep': kKeep});
+      try {
+        await f.delete();
+      } catch (_) {}
+      final ok = r != null && r['ok'] == true;
+      AppLog.add('BAK', ok ? 'نسخة أوتوماتيك اتحفظت (Download/A2R/backup) • اتمسح ${r['deleted'] ?? 0} قديم' : 'نسخة أوتوماتيك ✗ ${r?['err'] ?? ''}');
+      if (ok) await Store.p.setInt(kLast, now.millisecondsSinceEpoch);
+      return ok;
+    } catch (e) {
+      AppLog.add('BAK', 'نسخة أوتوماتيك ✗ $e');
+      return false;
+    } finally {
+      _running = false;
+    }
+  }
+}
+
 class BackupPage extends StatefulWidget {
   const BackupPage({super.key});
   @override
@@ -29527,16 +30279,14 @@ class BackupPage extends StatefulWidget {
 
 class _BackupPageState extends State<BackupPage> {
   bool lockOn = AppLock.enabled;
+  bool withExtAudio = false; // دايمًا مقفول لما الصفحة تفتح
 
   Future<Uint8List> _bytes() async {
     final m = {for (final k in Store.p.getKeys()) k: Store.p.get(k)};
-    return Uint8List.fromList(utf8.encode(const JsonEncoder.withIndent(' ').convert(buildBackup(m, DateTime.now()))));
+    return Uint8List.fromList(utf8.encode(const JsonEncoder.withIndent(' ').convert(buildBackup(m, DateTime.now(), extAudio: withExtAudio))));
   }
 
-  String get _fname {
-    final d = DateTime.now();
-    return 'A2R-Home-backup-${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}.json';
-  }
+  String get _fname => backupFileName(DateTime.now());
 
   Future<void> _save() async {
     try {
@@ -29548,6 +30298,7 @@ class _BackupPageState extends State<BackupPage> {
   }
 
   Future<void> _share() async {
+    if (withExtAudio && !await confirm(context, 'النسخة دي فيها لينكات الأصوات الخارجية بتاعتك. أي حد يوصله الملف هيقدر يستخدمها. تشاركها برضو؟')) return;
     final f = File('${(await getTemporaryDirectory()).path}/$_fname');
     await f.writeAsBytes(await _bytes());
     await SharePlus.instance.share(ShareParams(files: [XFile(f.path)], text: 'نسخة إعدادات A2R Home'));
@@ -29558,9 +30309,50 @@ class _BackupPageState extends State<BackupPage> {
     if (p == null) return;
     final f = await pickedToFile(p);
     if (f == null || !mounted) return;
-    if (!await confirm(context, 'ترجّع الإعدادات من الملف ده؟ الإعدادات الحالية اللي بنفس الاسم هتتغير.')) return;
+    final String text;
+    final Map d;
     try {
-      final n = await restoreBackup(Store.p, await f.readAsString());
+      text = await f.readAsString();
+      d = parseBackup(text);
+    } catch (e) {
+      if (mounted) toast(context, '$e'.replaceFirst('FormatException: ', ''));
+      return;
+    }
+    if (!mounted) return;
+    final sum = backupSummary(d);
+    final at = DateTime.tryParse('${d['at'] ?? ''}');
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('هيرجع إيه؟'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            if (at != null) Text('النسخة من ${at.day}/${at.month}/${at.year} ${hhmm(at.millisecondsSinceEpoch)}${d['appv'] != null ? ' • ${updLabel('${d['appv']}')}' : ''}', style: const TextStyle(color: kMuted, fontSize: 12)),
+            const SizedBox(height: 8),
+            for (final x in sum)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: Row(children: [
+                  const Icon(Icons.check_circle_outline_rounded, size: 18, color: kGold),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(x.label)),
+                  Text('${x.n}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                ]),
+              ),
+            const SizedBox(height: 8),
+            const Text('الإعدادات الحالية اللي بنفس الاسم هتتغير. باقي الإعدادات مش هتتلمس.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+            if (!sum.any((x) => x.label.startsWith('أجهزة Link'))) const Text('أجهزة Link والكمبيوتر محتاجين ربط تاني لو الموبايل ده جديد.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('رجّع')),
+        ],
+      ),
+    );
+    if (go != true) return;
+    try {
+      final n = await restoreBackup(Store.p, text);
       await Schedule.rearm();
       await Quota.rearm();
       await NetWatch.rearm();
@@ -29576,14 +30368,41 @@ class _BackupPageState extends State<BackupPage> {
       appBar: AppBar(title: const Text('نسخة احتياطية + قفل')),
       body: ListView(padding: const EdgeInsets.all(12), children: [
         const Text('النسخة فيها: أسماء الأجهزة، مواعيد الحظر، الباقة، المفضلة والمجموعات، العلامات، السجلات، إعدادات الكاست. '
-            'مش فيها باسورد الراوتر (متخزن مشفّر على الموبايل بس) ولا ربط الكمبيوتر.',
+            'مش فيها باسورد الراوتر (متخزن مشفّر على الموبايل بس) ولا أكواد ربط الكمبيوتر وأجهزة Link.',
             style: TextStyle(color: kMuted, height: 1.6)),
-        const SizedBox(height: 10),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: withExtAudio,
+          title: const Text('ضمّن الأصوات الخارجية'),
+          subtitle: const Text('اللينكات دي خاصة بيك — سيبها مقفولة لو هتشارك الملف مع حد', style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) => setState(() => withExtAudio = v),
+        ),
+        const SizedBox(height: 4),
         FilledButton.icon(onPressed: _save, icon: const Icon(Icons.save_alt_rounded), label: const Text('احفظ نسخة (Downloads)')),
         const SizedBox(height: 8),
         OutlinedButton.icon(onPressed: _share, icon: const Icon(Icons.share_rounded), label: const Text('شارك النسخة (واتساب/درايف…)')),
         const SizedBox(height: 8),
         OutlinedButton.icon(onPressed: _restore, icon: const Icon(Icons.restore_rounded), label: const Text('رجّع من نسخة')),
+        const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.event_repeat_rounded, color: kGold),
+            title: const Text('نسخة أوتوماتيك كل أسبوع'),
+            subtitle: Text(
+                'في Download/A2R/backup وبيفضل آخر ${AutoBackup.kKeep} نسخ (من غير الأصوات الخارجية)\n${AutoBackup.last == null ? 'لسه متعملتش' : 'آخر نسخة: ${AutoBackup.last!.day}/${AutoBackup.last!.month} ${hhmm(AutoBackup.last!.millisecondsSinceEpoch)}'}',
+                style: const TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
+            isThreeLine: true,
+            trailing: TextButton(
+              onPressed: () async {
+                final ok = await AutoBackup.runNow();
+                if (!mounted) return;
+                toast(context, ok ? 'اتعملت نسخة دلوقتي ✓' : 'مقدرتش أحفظ النسخة');
+                setState(() {});
+              },
+              child: const Text('اعمل دلوقتي'),
+            ),
+          ),
+        ),
         const Divider(height: 32),
         SwitchListTile(
           value: lockOn,
@@ -34395,7 +35214,8 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     final pref = ChAudioPref.of(ch.id);
     final pick = chAudioPick(t, pref, favLang: ChAudioPref.favLang);
     if (pick == null) return;
-    final tr = t.firstWhere((x) => x.id == pick);
+    final tr = t.where((x) => x.id == pick).firstOrNull;
+    if (tr == null) return;
     if (tr.selected) {
       AppLog.add('PLAYER', 'الصوت: ${chAudioName(tr, t.indexOf(tr))} مختار أصلاً');
       return;
@@ -37217,7 +38037,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                     padding: const EdgeInsets.all(10),
                     child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}\nافتح A2R Link على الجهاز ده وفعّلها تاني — من غيرها ${perm?['usage'] == false ? 'تفاصيل التطبيقات ووقت الشاشة' : 'المواقع'} مش هتتسجل.',
                         style: const TextStyle(height: 1.5)))),
-          if (snap == null && !busy) const Padding(padding: EdgeInsets.all(24), child: Center(child: Text('لسه مفيش بيانات', style: TextStyle(color: kMuted)))),
+          if (snap == null && !busy) EmptyState(icon: Icons.insights_rounded, title: 'لسه مفيش بيانات', hint: 'الجهاز لازم يكون على واي فاي البيت وA2R Link شغال عليه', action: OutlinedButton.icon(onPressed: _refresh, icon: const Icon(Icons.refresh_rounded), label: const Text('اسحب البيانات دلوقتي'))),
           if (snap != null) ...[
             Card(
                 child: Padding(
@@ -37811,7 +38631,7 @@ class _BlockedListPageState extends State<BlockedListPage> {
                 if (totoMsg.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(8, 0, 8, 6), child: Text(totoMsg, style: const TextStyle(fontSize: 12, color: kMuted))),
                 if (busy) const LinearProgressIndicator(),
                 if (items.isEmpty && msg.isEmpty)
-                  const Padding(padding: EdgeInsets.all(32), child: Center(child: Text('مفيش أجهزة محظورة', style: TextStyle(color: kMuted)))),
+                  EmptyState(icon: Icons.verified_user_rounded, title: 'مفيش أجهزة محظورة', hint: 'تقدر تحظر أي جهاز من قايمة الأجهزة في تبويب الشبكة', action: OutlinedButton.icon(onPressed: _load, icon: const Icon(Icons.refresh_rounded), label: const Text('حدّث'))),
                 for (final it in items) _row(it),
               ]),
             ),
