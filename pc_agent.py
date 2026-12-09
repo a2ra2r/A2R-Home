@@ -10,6 +10,8 @@
 - v2.0: شكل جديد (PySide6) + ابعت أي ملف للموبايل بالسحب والإفلات أو «اختار ملف» (الصادر — A2R Home بيسحبه
   على واي فاي البيت) + الكود بيظهر مرة واحدة بس (بعد أول ربط بيستخبى، و«اربط موبايل جديد» بيفتحه) + التشغيل مع ويندوز
   بيتفعّل لوحده أول مرة.
+- نقل Link: الكمبيوتر بيظهر في رادار A2R Link (موبايلات البيت) — استقبال وإرسال ملفات وفولدرات كاملة بطلب واحد وقبول واحد
+  (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe).
 """
@@ -984,6 +986,1197 @@ def log(msg):
     State.events.put(time.strftime("%H:%M:%S ") + msg)
 
 
+# ---------------------------------------------------------------- نقل Link: نقل الملفات مع A2R Link (بروتوكول 2 — نفس اللي في آخر A2R Link)
+# الكمبيوتر بيظهر في رادار A2R Link (بيرد على «A2R-LINK?» على UDP 47811) وبيستقبل/يبعت بنفس البروتوكول:
+#   POST /x2/offer {from, fid, files:[{n,r,s,fp}], tt?} → {id, pk, state}   (من غير توكن — شبكة البيت بس، والقبول من الشباك)
+#   GET  /x2/status?id&pk → {state, pos, left, key?, have:[..], trust?}
+#   POST /x2/data?id&key&i&off (البايتات من off) — «كمّل من مكانه»
+#   POST /x2/cancel?id&pk
+# «اقبل دايمًا» مربوطة بـ id الجهاز الثابت (fid) + سر بيتعمل وقت أول قبول — مش بالاسم ولا الـ IP.
+# صادر A2R Home (/outbox) زي ما هو — ده طريق تاني منفصل.
+import hashlib
+import hmac
+
+X2_XV = 2
+X2_CAPS = "multi,cancel,resume,folder,trust,queue"
+LINK_UDP = 47811
+LINK_HTTP = 47810
+X2_MAX_FILES = 2000
+X2_MAX_FILE = 8 * 1024 * 1024 * 1024
+X2_MAX_BODY = 512 * 1024
+X2_ASK_S = 100.0
+X2_QUEUE_S = 600.0
+X2_IDLE_S = 1800.0
+X2_GONE_S = 30.0
+X2_KEEP_S = 180.0
+X2_MAX_WAITING = 12
+LINK_MAGIC = b"A2R-LINK?"
+
+_X2BAD = re.compile(r'[\x00-\x1f\x7f"*:|<>?\\/]')
+
+
+def x2_hex(n):
+    return secrets.token_hex(n)
+
+
+def x2_sha1(s):
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def x2_sha256(s):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def x2_eq(a, b):
+    return hmac.compare_digest((a or "").encode("utf-8"), (b or "").encode("utf-8"))
+
+
+def _win_ok(seg):
+    stem = seg.split(".")[0].upper()
+    return ("_" + seg) if stem in _RESERVED else seg
+
+
+def x2_name(n0):
+    """اسم ملف آمن (من غير مسار) — نفس قواعد Link + أسامي ويندوز الممنوعة"""
+    n = (n0 or "").replace("\\", "/").split("/")[-1]
+    n = _X2BAD.sub("", n).strip().strip(".").strip()
+    if not n:
+        n = "file"
+    if len(n) > 90:
+        dot = n.rfind(".")
+        n = (n[:90 - (len(n) - dot)] + n[dot:]) if (dot > 0 and len(n) - dot < 12) else n[:90]
+    return _win_ok(n)
+
+
+def x2_rel(r0):
+    """فولدر جوه Downloads\\A2R: «..» = مرفوض (None)، 8 مستويات و200 حرف بالكتير"""
+    if not r0:
+        return ""
+    if len(r0) > 1000:
+        return None
+    out = []
+    for raw in r0.replace("\\", "/").split("/"):
+        t = raw.strip()
+        if not t or t == ".":
+            continue
+        if ".." in t and set(t.replace(" ", "")) == {"."}:
+            return None
+        s = _X2BAD.sub("", t).strip().strip(".").strip()
+        if not s:
+            continue
+        s = s[:60].strip()
+        out.append(_win_ok(s))
+    if len(out) > 8:
+        return None
+    j = "/".join(out)
+    return None if len(j) > 200 else j
+
+
+def x2_from(s):
+    t = re.sub(r"[\x00-\x1f\x7f]", " ", s or "").strip()[:30]
+    return t or "جهاز"
+
+
+def x2_id(s):
+    t = (s or "").strip()
+    return t if re.fullmatch(r"[0-9A-Za-z_-]{4,64}", t) else ""
+
+
+def x2_part_key(fid, rel, name, size, fp):
+    return x2_sha1("%s|%s|%s|%d|%s" % (fid, rel, name, size, fp))
+
+
+class X2File:
+    def __init__(self, n, r, s, fp):
+        self.n, self.r, self.s, self.fp = n, r, s, fp
+        self.pk = ""
+        self.have = 0
+        self.done = False
+        self.saved = ""
+        self.path = ""
+
+
+class X2In:
+    def __init__(self, oid, pk, key, fid, frm, ip, files, created):
+        self.id, self.pk, self.key, self.fid, self.frm, self.ip = oid, pk, key, fid, frm, ip
+        self.files = files
+        self.created = created
+        self.state = "queued"
+        self.ask_at = 0.0
+        self.last_seen = created
+        self.trust_tok = None
+        self.auto = False
+        self.busy = False
+        self.cancel_flag = False
+        self.end_at = 0.0
+        self.why = ""
+        self.start_at = 0.0
+        self.speed = 0.0
+        self._lb = -1
+        self._lt = 0.0
+        self.total = sum(f.s for f in files)
+        self.ev = threading.Event()
+
+    def got(self):
+        return sum(min(f.have, f.s) for f in self.files)
+
+    def done_count(self):
+        return sum(1 for f in self.files if f.done)
+
+    def deadline(self):
+        return self.ask_at + X2_ASK_S
+
+    def waiting(self):
+        return self.state in ("queued", "asking")
+
+    def ended(self):
+        return self.state not in ("queued", "asking", "accepted")
+
+    def rate(self, now):
+        g = self.got()
+        if self._lb < 0:
+            self._lb, self._lt = g, now
+            return
+        dt = now - self._lt
+        if dt >= 0.5:
+            inst = (g - self._lb) / dt
+            self.speed = inst if self.speed <= 0 else self.speed * 0.6 + inst * 0.4
+            self._lb, self._lt = g, now
+
+    def eta(self):
+        return -1 if self.speed <= 1 else int((self.total - self.got()) / self.speed)
+
+
+class X2DirStore:
+    """الأجزاء الناقصة في <فولدر>\\.a2r_part — الملف الكامل بيتنقل لـ Downloads\\A2R\\<فولدر>\\<اسم>"""
+
+    def __init__(self, base):
+        self.base = base
+        self.parts = os.path.join(base, ".a2r_part")
+        self.lock = threading.Lock()
+
+    def _pp(self, pk):
+        if not re.fullmatch(r"[0-9a-f]{40}", pk):
+            raise ValueError("bad_pk")
+        return os.path.join(self.parts, pk + ".part")
+
+    def part_size(self, pk):
+        try:
+            return os.path.getsize(self._pp(pk))
+        except (OSError, ValueError):
+            return -1
+
+    def open(self, pk, f, off):
+        os.makedirs(self.parts, exist_ok=True)
+        if IS_WIN:
+            try:
+                ctypes.windll.kernel32.SetFileAttributesW(self.parts, 0x2)  # مستخبي
+            except Exception:
+                pass
+        p = self._pp(pk)
+        fh = open(p, "r+b" if os.path.exists(p) else "w+b")
+        fh.truncate(off)
+        fh.seek(off)
+        return fh
+
+    def finish(self, pk, f):
+        with self.lock:
+            d = os.path.join(self.base, *f.r.split("/")) if f.r else self.base
+            if not inside(self.base, d):
+                raise ValueError("outside")
+            os.makedirs(d, exist_ok=True)
+            dst = unique_path(d, f.n)
+            if not inside(self.base, dst):
+                raise ValueError("outside")
+            os.replace(self._pp(pk), dst)
+            return os.path.basename(dst), dst
+
+    def drop(self, pk):
+        try:
+            os.remove(self._pp(pk))
+        except (OSError, ValueError):
+            pass
+
+    def can_write(self):
+        try:
+            os.makedirs(self.base, exist_ok=True)
+            return os.access(self.base, os.W_OK)
+        except OSError:
+            return False
+
+    def purge(self, max_age=2 * 86400, now=None):
+        now = now or time.time()
+        try:
+            for n in os.listdir(self.parts):
+                p = os.path.join(self.parts, n)
+                if n.endswith(".part") and now - os.path.getmtime(p) > max_age:
+                    os.remove(p)
+        except OSError:
+            pass
+
+
+class X2Recv:
+    """المستقبل: الطابور + القرار + البايتات (نفس XRecv في Link)"""
+
+    def __init__(self, store, now=time.time, trusted_get=None, trusted_set=None, on_ask=None, on_done=None, on_change=None):
+        self.store = store
+        self.now = now
+        self.lock = threading.RLock()
+        self.list = []
+        self.trusted_get = trusted_get or (lambda: {})
+        self.trusted_set = trusted_set or (lambda d: None)
+        self.on_ask = on_ask or (lambda o: None)
+        self.on_done = on_done or (lambda o: None)
+        self.on_change = on_change or (lambda: None)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.list)
+
+    def asking(self):
+        with self.lock:
+            return next((o for o in self.list if o.state == "asking"), None)
+
+    def get(self, oid):
+        with self.lock:
+            return next((o for o in self.list if o.id == oid), None)
+
+    def queued_count(self):
+        with self.lock:
+            return sum(1 for o in self.list if o.state == "queued")
+
+    def offer(self, j, ip):
+        fa = j.get("files") if isinstance(j, dict) else None
+        if not isinstance(fa, list) or not fa or len(fa) > X2_MAX_FILES:
+            return 400, {"error": "bad_files"}
+        fid = x2_id(str(j.get("fid") or ""))
+        files, seen = [], set()
+        for f in fa:
+            if not isinstance(f, dict):
+                return 400, {"error": "bad_files"}
+            try:
+                s = int(f.get("s", -1))
+            except (TypeError, ValueError):
+                return 400, {"error": "bad_size"}
+            if s < 0 or s > X2_MAX_FILE:
+                return 400, {"error": "bad_size"}
+            r = x2_rel(str(f.get("r") or ""))
+            if r is None:
+                return 400, {"error": "bad_path"}
+            n = x2_name(str(f.get("n") or ""))
+            xf = X2File(n, r, s, str(f.get("fp") or "")[:64])
+            pk = x2_part_key(fid or ("anon-" + ip), r, n, s, xf.fp)
+            if not fid:
+                pk = x2_sha1(pk + x2_hex(4))
+            while pk in seen:
+                pk = x2_sha1(pk + "#")
+            seen.add(pk)
+            xf.pk = pk
+            files.append(xf)
+        now = self.now()
+        o = X2In(x2_hex(6), x2_hex(12), x2_hex(16), fid, x2_from(str(j.get("from") or "")), ip, files, now)
+        tt = str(j.get("tt") or "")
+        tr = self.trusted_get().get(fid) if fid else None
+        if isinstance(tr, dict) and len(tt) >= 16 and x2_eq(tr.get("h", ""), x2_sha256(tt)):
+            o.auto = True
+            self._accept(o, now)
+        with self.lock:
+            if not o.auto and sum(1 for x in self.list if x.waiting()) >= X2_MAX_WAITING:
+                return 503, {"error": "queue_full"}
+            self.list.append(o)
+        self.tick()
+        if o.auto:
+            self.on_change()
+        return 200, {"id": o.id, "pk": o.pk, "state": o.state, "xv": X2_XV}
+
+    def _accept(self, o, now):
+        for f in o.files:
+            ps = self.store.part_size(f.pk)
+            if ps > f.s:
+                self.store.drop(f.pk)
+                f.have = 0
+            else:
+                f.have = max(0, ps)
+            if f.s == 0 and not f.done:  # ملف فاضي: مفيش بايتات هتيجي
+                try:
+                    self.store.open(f.pk, f, 0).close()
+                    f.saved, f.path = self.store.finish(f.pk, f)
+                    f.done = True
+                except Exception:
+                    pass
+        o.state = "accepted"
+        o.last_seen = now
+
+    def decide(self, oid, yes, trust=False):
+        o = self.get(oid)
+        if not o:
+            return False
+        now = self.now()
+        with self.lock:
+            if o.state not in ("asking", "queued"):
+                return False
+            if yes:
+                self._accept(o, now)
+                if trust and o.fid:
+                    tok = x2_hex(24)
+                    t = dict(self.trusted_get())
+                    t[o.fid] = {"n": o.frm, "h": x2_sha256(tok), "at": int(now * 1000)}
+                    self.trusted_set(t)
+                    o.trust_tok = tok
+            else:
+                o.state = "rejected"
+                o.end_at = now
+        o.ev.set()
+        if not yes:
+            self.on_done(o)
+        self.tick()
+        self.on_change()
+        return True
+
+    def status(self, oid, pk, ip):
+        o = self.get(oid)
+        if not o:
+            return 404, {"error": "gone"}
+        if not x2_eq(o.pk, pk) or o.ip != ip:
+            return 403, {"error": "bad_key"}
+        o.last_seen = self.now()
+        self.tick()
+        r = {"state": o.state}
+        if o.state == "queued":
+            with self.lock:
+                r["pos"] = [x for x in self.list if x.waiting()].index(o) if o in self.list else 0
+        if o.state == "asking":
+            r["left"] = int(max(0.0, o.deadline() - self.now()) * 1000)
+        if o.state in ("accepted", "done"):
+            r["key"] = o.key
+            r["have"] = [f.s if f.done else f.have for f in o.files]
+            if o.trust_tok:
+                r["trust"] = o.trust_tok
+            if o.auto:
+                r["auto"] = True
+        if o.why:
+            r["why"] = o.why
+        return 200, r
+
+    def data(self, oid, key, i, off, ip, rfile, length):
+        o = self.get(oid)
+        if not o:
+            return 404, {"error": "gone"}
+        if o.ip != ip or not x2_eq(o.key, key):
+            return 403, {"error": "no_offer"}
+        if o.state != "accepted":
+            return 409, {"error": "state", "state": o.state}
+        if i < 0 or i >= len(o.files):
+            return 400, {"error": "bad_index"}
+        f = o.files[i]
+        if f.done:
+            return 200, {"ok": True, "have": f.s, "done": True}
+        if off != f.have:
+            return 409, {"error": "offset", "have": f.have}
+        if length < 0 or off + length > f.s:
+            return 400, {"error": "bad_length"}
+        if not self.store.can_write():
+            return 403, {"error": "no_storage_perm"}
+        with self.lock:
+            if o.busy:
+                return 409, {"error": "busy"}
+            o.busy = True
+        out = None
+        try:
+            t0 = self.now()
+            if not o.start_at:
+                o.start_at = t0
+            o.last_seen = t0
+            o.trust_tok = None
+            out = self.store.open(f.pk, f, off)
+            got, last_p = 0, 0.0
+            while got < length:
+                if o.cancel_flag:
+                    raise IOError("cancelled")
+                b = rfile.read(min(65536, length - got))
+                if not b:
+                    break
+                out.write(b)
+                got += len(b)
+                f.have = off + got
+                t = self.now()
+                o.last_seen = t
+                if t - last_p >= 0.3:
+                    last_p = t
+                    o.rate(t)
+            out.close()
+            out = None
+            if got < length:
+                return 400, {"error": "short"}
+            if f.have == f.s:
+                nm, p = self.store.finish(f.pk, f)
+                f.saved, f.path, f.done = nm, p, True
+                if all(x.done for x in o.files):
+                    o.state = "done"
+                    o.end_at = self.now()
+                    self.on_done(o)
+            o.rate(self.now())
+            return 200, {"ok": True, "have": f.have, "done": f.done, "name": f.saved}
+        except Exception:
+            try:
+                if out:
+                    out.close()
+            except Exception:
+                pass
+            if o.cancel_flag:
+                return 409, {"error": "state", "state": "cancelled"}
+            return 500, {"error": "save_failed"}
+        finally:
+            o.busy = False
+            if o.cancel_flag:
+                self._drop(o)
+            self.on_change()
+
+    def _drop(self, o):
+        for f in o.files:
+            if not f.done:
+                self.store.drop(f.pk)
+                f.have = 0
+
+    def cancel(self, oid, by, pk=None, ip=None):
+        o = self.get(oid)
+        if not o:
+            return 404, {"error": "gone"}
+        if pk is not None and (not x2_eq(o.pk, pk) or o.ip != ip):
+            return 403, {"error": "bad_key"}
+        if not o.ended():
+            o.cancel_flag = True
+            o.state, o.why, o.end_at = "cancelled", by, self.now()
+            o.ev.set()
+            if not o.busy:
+                self._drop(o)
+            self.on_done(o)
+        self.tick()
+        self.on_change()
+        return 200, {"ok": True, "state": o.state}
+
+    def tick(self):
+        now = self.now()
+        new_ask, ended = None, []
+        with self.lock:
+            for o in self.list:
+                if o.state == "queued":
+                    if now - o.last_seen > X2_GONE_S:
+                        o.state, o.why = "cancelled", "sender_gone"
+                    elif now - o.created > X2_QUEUE_S:
+                        o.state = "expired"
+                elif o.state == "asking":
+                    if now - o.last_seen > X2_GONE_S:
+                        o.state, o.why = "cancelled", "sender_gone"
+                    elif now >= o.deadline():
+                        o.state, o.why = "expired", "no_answer"
+                elif o.state == "accepted":
+                    if not o.busy and all(f.done for f in o.files):
+                        o.state = "done"
+                    elif not o.busy and now - o.last_seen > X2_IDLE_S:
+                        o.state, o.why = "expired", "idle"
+                if o.ended() and not o.end_at:
+                    o.end_at = now
+                    o.ev.set()
+                    ended.append(o)
+            self.list = [o for o in self.list if not (o.ended() and now - o.end_at > X2_KEEP_S)]
+            if not any(o.state == "asking" for o in self.list):
+                q = next((o for o in self.list if o.state == "queued"), None)
+                if q:
+                    q.state, q.ask_at, new_ask = "asking", now, q
+        for o in ended:
+            self.on_done(o)
+        if new_ask:
+            self.on_ask(new_ask)
+            self.on_change()
+        elif ended:
+            self.on_change()
+
+
+def x2_route(rx, method, path, q, length, rfile, ip):
+    """/x2/* → (كود، رد). None = مش مسار نقل."""
+    if path == "/x2/offer":
+        if method != "POST":
+            return 405, {"error": "method"}
+        if length <= 0 or length > X2_MAX_BODY:
+            return 413, {"error": "too_big"}
+        try:
+            j = json.loads(rfile.read(length).decode("utf-8"))
+        except Exception:
+            return 400, {"error": "bad_json"}
+        return rx.offer(j, ip)
+    if path == "/x2/status":
+        return rx.status(q.get("id", ""), q.get("pk", ""), ip)
+    if path == "/x2/cancel":
+        if length > 0:
+            rfile.read(min(length, 4096))
+        return rx.cancel(q.get("id", ""), "sender", q.get("pk", ""), ip)
+    if path == "/x2/data":
+        try:
+            i, off = int(q.get("i", "-1")), int(q.get("off", "-1"))
+        except ValueError:
+            i, off = -1, -1
+        if method != "POST" or i < 0 or off < 0:
+            return 400, {"error": "bad_req"}
+        return rx.data(q.get("id", ""), q.get("key", ""), i, off, ip, rfile, length)
+    return None
+
+
+# ---------- المرسل (الكمبيوتر ← موبايل عليه A2R Link) — الجديد بطلب واحد، والقديم (1.6.x) ملف ملف
+class X2Src:
+    def __init__(self, path, n, r, s, fp):
+        self.path, self.n, self.r, self.s, self.fp = path, n, r, s, fp
+
+    def open(self):
+        return open(self.path, "rb")
+
+
+def x2_sources(paths, max_files=X2_MAX_FILES):
+    """ملفات + فولدرات كاملة (بفولدراتها) → قايمة X2Src"""
+    out = []
+    for p in paths:
+        p = os.path.abspath(p)
+        if os.path.isfile(p):
+            st = os.stat(p)
+            out.append(X2Src(p, x2_name(os.path.basename(p)), "", st.st_size, "m%d" % int(st.st_mtime)))
+        elif os.path.isdir(p):
+            root_name = os.path.basename(p.rstrip("\\/")) or "Folder"
+            for dp, dns, fns in os.walk(p):
+                dns[:] = sorted(d for d in dns if not d.startswith("."))
+                relp = os.path.relpath(dp, p)
+                depth = 0 if relp == "." else relp.count(os.sep) + 1
+                if depth > 7:
+                    dns[:] = []
+                    continue
+                rel = x2_rel(root_name + ("" if relp == "." else "/" + relp.replace(os.sep, "/")))
+                if rel is None:
+                    continue
+                for fn in sorted(fns):
+                    fpth = os.path.join(dp, fn)
+                    try:
+                        st = os.stat(fpth)
+                    except OSError:
+                        continue
+                    out.append(X2Src(fpth, x2_name(fn), rel, st.st_size, "m%d" % int(st.st_mtime)))
+                    if len(out) >= max_files:
+                        return out
+        if len(out) >= max_files:
+            break
+    return out
+
+
+class X2Job:
+    def __init__(self, peer, src, my_id, my_name, trust_tok=None, now=time.time, poll=1.0, retry_waits=(1, 2, 3, 4, 5)):
+        self.peer = peer  # {host, port, xv, id, name}
+        self.src = src
+        self.my_id, self.my_name, self.trust_tok = my_id, my_name, trust_tok
+        self.now = now
+        self.poll = poll
+        self.retry_waits = retry_waits
+        self.id = x2_hex(5)
+        self.state = "new"
+        self.pos = -1
+        self.left = 0
+        self.speed = 0.0
+        self.err = ""
+        self.why = ""
+        self.new_trust = None
+        self.auto = False
+        self.v1 = False
+        self.sent = [0] * len(src)
+        self.ok = [False] * len(src)
+        self.ferr = [None] * len(src)
+        self.total = sum(s.s for s in src)
+        self._cancel = False
+        self._oid = self._opk = self._okey = ""
+        self._lb, self._lt = -1, 0.0
+        self.on_change = None
+
+    def got(self):
+        return sum(self.sent)
+
+    def done_count(self):
+        return sum(1 for x in self.ok if x)
+
+    def active(self):
+        return self.state in ("new", "offering", "waiting", "sending")
+
+    def eta(self):
+        return -1 if self.speed <= 1 else int((self.total - self.got()) / self.speed)
+
+    def cancel(self):
+        self._cancel = True
+
+    def _ping(self):
+        t = self.now()
+        g = self.got()
+        if self._lb < 0:
+            self._lb, self._lt = g, t
+        elif t - self._lt >= 0.5:
+            inst = (g - self._lb) / (t - self._lt)
+            self.speed = inst if self.speed <= 0 else self.speed * 0.6 + inst * 0.4
+            self._lb, self._lt = g, t
+        if self.on_change:
+            try:
+                self.on_change(self)
+            except Exception:
+                pass
+
+    def _conn(self, timeout):
+        import http.client
+        return http.client.HTTPConnection(self.peer["host"], int(self.peer.get("port") or LINK_HTTP), timeout=timeout)
+
+    def _http(self, method, path, body=None, timeout=15):
+        c = None
+        try:
+            c = self._conn(timeout)
+            hdr = {"Content-Type": "application/json; charset=utf-8"} if body is not None else {}
+            c.request(method, path, body=body, headers=hdr)
+            r = c.getresponse()
+            txt = r.read()
+            try:
+                j = json.loads(txt.decode("utf-8") or "{}")
+            except Exception:
+                j = {}
+            return r.status, (j if isinstance(j, dict) else {})
+        except Exception:
+            return None
+        finally:
+            try:
+                c and c.close()
+            except Exception:
+                pass
+
+    def _sleep(self, s):
+        t = 0.0
+        while t < s and not self._cancel:
+            time.sleep(min(0.1, s - t))
+            t += 0.1
+
+    def run(self):
+        try:
+            if int(self.peer.get("xv") or 0) >= 2:
+                self._v2()
+            else:
+                self._v1()
+        except Exception as e:
+            self.state = "cancelled" if self._cancel else "failed"
+            self.err = self.err or str(e)
+        if self._cancel and self.state != "done":
+            self.state = "cancelled"
+        self._ping()
+
+    def _v2(self):
+        self.state = "offering"
+        self._ping()
+        body = {"from": self.my_name, "fid": self.my_id, "xv": X2_XV,
+                "files": [{"n": s.n, "r": s.r, "s": s.s, "fp": s.fp} for s in self.src]}
+        if self.trust_tok:
+            body["tt"] = self.trust_tok
+        r = self._http("POST", "/x2/offer", json.dumps(body, ensure_ascii=False).encode("utf-8"), 15)
+        if self._cancel:
+            self.state = "cancelled"
+            return
+        if r is None:
+            self.state, self.err = "failed", "no_reply"
+            return
+        if r[0] == 404 and r[1].get("error") == "no_route":
+            self.v1 = True
+            return self._v1()
+        if r[0] != 200:
+            self.state, self.err = "failed", ("queue_full" if r[0] == 503 else "offer_%d" % r[0])
+            return
+        self._oid, self._opk = r[1].get("id", ""), r[1].get("pk", "")
+        self.state = "waiting"
+        self._ping()
+        have = self._wait()
+        if have is None:
+            return
+        self.state = "sending"
+        for i, s in enumerate(self.src):
+            self.sent[i] = min(int(have[i]) if i < len(have) else 0, s.s)
+        self._ping()
+        for i, s in enumerate(self.src):
+            if self._cancel:
+                break
+            if self.sent[i] >= s.s and i < len(have) and have[i] >= s.s:
+                self.ok[i] = True
+                continue
+            if not self._send_file(i):
+                break
+        if self._cancel:
+            self._send_cancel()
+            self.state = "cancelled"
+            return
+        if self.state == "sending":
+            self.state = "done" if all(self.ok) else "failed"
+
+    def _status(self):
+        r = self._http("GET", "/x2/status?id=%s&pk=%s" % (self._oid, self._opk), None, 10)
+        if r is None:
+            return None
+        if r[0] == 404:
+            return {"state": "gone"}
+        return r[1] if r[0] == 200 else None
+
+    def _send_cancel(self):
+        if self._oid:
+            self._http("POST", "/x2/cancel?id=%s&pk=%s" % (self._oid, self._opk), b"", 5)
+
+    def _wait(self):
+        fails = 0
+        while True:
+            if self._cancel:
+                self._send_cancel()
+                self.state = "cancelled"
+                return None
+            s = self._status()
+            if s is None:
+                fails += 1
+                if fails >= 12:
+                    self.state, self.err = "failed", "no_reply"
+                    return None
+            else:
+                fails = 0
+                st = s.get("state")
+                if st == "queued":
+                    self.pos, self.left = int(s.get("pos", 0)), 0
+                elif st == "asking":
+                    self.pos, self.left = 0, int(s.get("left", 0))
+                elif st in ("accepted", "done"):
+                    self._okey = s.get("key", "")
+                    self.auto = bool(s.get("auto"))
+                    if s.get("trust"):
+                        self.new_trust = s["trust"]
+                    return [int(x) for x in (s.get("have") or [])]
+                elif st == "rejected":
+                    self.state = "rejected"
+                    return None
+                elif st == "expired":
+                    self.state, self.why = "expired", s.get("why", "")
+                    return None
+                elif st == "cancelled":
+                    self.state, self.why = "cancelled", "receiver"
+                    return None
+                else:
+                    self.state, self.err = "failed", st or "gone"
+                    return None
+                self._ping()
+            self._sleep(self.poll)
+
+    def _send_file(self, i):
+        tries = 0
+        while not self._cancel:
+            before = self.sent[i]
+            res = self._post(i, self.sent[i])
+            if res == "ok":
+                self.ok[i] = True
+                self._ping()
+                return True
+            if res == "cancelled":
+                self.state, self.why = "cancelled", "receiver"
+                return False
+            if res == "fatal":
+                self.state = "failed"
+                return False
+            if self._cancel:
+                return False
+            if self.sent[i] > before:
+                tries = 0
+            if tries >= len(self.retry_waits):
+                self.state, self.err = "failed", self.err or "net"
+                return False
+            self._sleep(self.retry_waits[tries])
+            tries += 1
+            s = self._status()
+            if s is None:
+                continue
+            st = s.get("state")
+            if st == "accepted":
+                h = s.get("have") or []
+                self.sent[i] = min(int(h[i]) if i < len(h) else 0, self.src[i].s)
+            elif st == "done":
+                self.ok[i] = True
+                return True
+            elif st == "cancelled":
+                self.state, self.why = "cancelled", "receiver"
+                return False
+            elif st in ("gone", "expired", "failed"):
+                self.state, self.err = "failed", "gone"
+                return False
+        return False
+
+    def _post(self, i, off):
+        s = self.src[i]
+        n = s.s - off
+        c = None
+        try:
+            fh = s.open()
+        except OSError:
+            self.err = self.ferr[i] = "no_source"
+            return "fatal"
+        try:
+            fh.seek(off)
+            c = self._conn(60)
+            c.putrequest("POST", "/x2/data?id=%s&key=%s&i=%d&off=%d" % (self._oid, self._okey, i, off))
+            c.putheader("Content-Type", "application/octet-stream")
+            c.putheader("Content-Length", str(n))
+            c.endheaders()
+            left = n
+            while left > 0:
+                if self._cancel:
+                    raise IOError("cancelled")
+                b = fh.read(min(65536, left))
+                if not b:
+                    self.err = "file_changed"
+                    return "fatal"
+                c.send(b)
+                left -= len(b)
+                self.sent[i] = off + (n - left)
+                self._ping()
+            r = c.getresponse()
+            try:
+                j = json.loads(r.read().decode("utf-8") or "{}")
+            except Exception:
+                j = {}
+            if r.status == 200:
+                self.sent[i] = s.s
+                return "ok"
+            if r.status == 409 and j.get("state") == "cancelled":
+                return "cancelled"
+            if r.status == 409 and "have" in j:
+                self.sent[i] = min(int(j["have"]), s.s)
+                return "retry"
+            if r.status == 409:
+                return "retry"
+            if r.status == 403 and j.get("error") == "no_storage_perm":
+                self.err = self.ferr[i] = "no_storage_perm"
+                return "fatal"
+            if r.status in (403, 404):
+                self.err = "gone"
+                return "fatal"
+            return "retry"
+        except Exception:
+            return "retry"
+        finally:
+            fh.close()
+            try:
+                c and c.close()
+            except Exception:
+                pass
+
+    def _v1(self):
+        """A2R Link قديم (1.6.x): طلب لكل ملف (قبول/رفض لكل واحد)، والفولدرات ملفات جنب بعض"""
+        self.v1 = True
+        any_ok = any_rej = False
+        for i, s in enumerate(self.src):
+            if self._cancel:
+                break
+            if s.s <= 0:
+                self.ferr[i] = "empty"
+                continue
+            self.state = "waiting"
+            self._ping()
+            r = self._http("POST", "/file/offer", json.dumps({"name": s.n, "size": s.s, "from": self.my_name}, ensure_ascii=False).encode("utf-8"), 130)
+            if self._cancel:
+                break
+            if r is None:
+                self.ferr[i] = self.err = "no_reply"
+                break
+            if r[0] == 409:
+                self.ferr[i] = self.err = "busy"
+                continue
+            if r[0] != 200:
+                self.ferr[i] = "http_%d" % r[0]
+                continue
+            if not r[1].get("accept"):
+                self.ferr[i] = "rejected"
+                any_rej = True
+                continue
+            self.state = "sending"
+            c = None
+            try:
+                c = self._conn(120)
+                c.putrequest("POST", "/file?id=%s&key=%s&name=%s" % (r[1].get("id", ""), r[1].get("key", ""), quote(s.n)))
+                c.putheader("Content-Type", "application/octet-stream")
+                c.putheader("Content-Length", str(s.s))
+                c.endheaders()
+                with s.open() as fh:
+                    tot = 0
+                    while tot < s.s:
+                        if self._cancel:
+                            raise IOError("cancelled")
+                        b = fh.read(min(65536, s.s - tot))
+                        if not b:
+                            raise IOError("file_shrank")
+                        c.send(b)
+                        tot += len(b)
+                        self.sent[i] = tot
+                        self._ping()
+                rr = c.getresponse()
+                rr.read()
+                if rr.status == 200:
+                    self.ok[i], any_ok, self.sent[i] = True, True, s.s
+                else:
+                    self.ferr[i] = "http_%d" % rr.status
+            except Exception:
+                self.ferr[i] = "cancelled" if self._cancel else "net"
+            finally:
+                try:
+                    c and c.close()
+                except Exception:
+                    pass
+            self._ping()
+        if self._cancel:
+            self.state = "cancelled"
+        elif all(self.ok):
+            self.state = "done"
+        elif not any_ok and any_rej and all(e in (None, "rejected") for e in self.ferr):
+            self.state = "rejected"
+        elif any_ok:
+            self.state = "partial"
+        else:
+            self.state = "failed"
+
+
+def x2_peer(j, host, my_id):
+    """رد UDP/hello → جهاز يستقبل (A2R Link أو كمبيوتر تاني عليه A2R PC الجديد)"""
+    if not isinstance(j, dict):
+        return None
+    a = j.get("a2r")
+    if a not in ("link", "pc"):
+        return None
+    pid = str(j.get("id") or "")
+    if not pid or pid == my_id:
+        return None
+    if a == "pc" and int(j.get("xv") or 0) < 2:
+        return None
+    try:
+        port = int(j.get("port") or (LINK_HTTP if a == "link" else HTTP_PORT))
+    except (TypeError, ValueError):
+        port = LINK_HTTP
+    return {"id": pid, "name": str(j.get("name") or "جهاز")[:40], "host": host, "port": port, "xv": int(j.get("xv") or 0), "kind": a}
+
+
+# ---------- الحالة (ID ثابت + «اقبل دايمًا» + سجل) — في APP_DIR
+X2_FILE = os.path.join(APP_DIR, "x2.json")
+
+
+class X2:
+    lock = threading.Lock()
+    data = None
+    recv = None
+    jobs = []
+    asks = queue.Queue()  # طلبات جديدة للشباك
+    changed = 0
+
+    @classmethod
+    def load(cls):
+        if cls.data is None:
+            try:
+                with open(X2_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+            except Exception:
+                d = {}
+            if not isinstance(d, dict):
+                d = {}
+            if not x2_id(d.get("id", "")):
+                d["id"] = "pc" + x2_hex(8)
+            d.setdefault("trusted", {})
+            d.setdefault("out", {})
+            d.setdefault("log", [])
+            cls.data = d
+            cls.save()
+        return cls.data
+
+    @classmethod
+    def save(cls):
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            tmp = X2_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cls.data, f, ensure_ascii=False)
+            os.replace(tmp, X2_FILE)
+        except Exception:
+            pass
+
+    @classmethod
+    def my_id(cls):
+        return cls.load()["id"]
+
+    @classmethod
+    def trusted(cls):
+        return dict(cls.load()["trusted"])
+
+    @classmethod
+    def set_trusted(cls, t):
+        with cls.lock:
+            cls.load()["trusted"] = t
+            cls.save()
+        cls.changed += 1
+
+    @classmethod
+    def revoke(cls, fid):
+        t = cls.trusted()
+        t.pop(fid, None)
+        cls.set_trusted(t)
+
+    @classmethod
+    def add_log(cls, d, name, size, other, st="ok", path=""):
+        with cls.lock:
+            lg = cls.load()["log"]
+            lg.append({"t": int(time.time() * 1000), "d": d, "n": name, "s": size, "o": other, "st": st, "p": path})
+            del lg[:-200]
+            cls.save()
+        cls.changed += 1
+
+    @classmethod
+    def start(cls):
+        cls.load()
+
+        def on_ask(o):
+            cls.asks.put(o.id)
+            State.toasts.put(("طلب نقل ملفات", "«%s» عايز يبعتلك %d ملف (%s) — افتح الشباك واقبل" % (o.frm, len(o.files), fmt_size(o.total))))
+
+        def on_done(o):
+            n = o.done_count()
+            for f in o.files:
+                if f.done:
+                    cls.add_log("in", (f.r + "/" if f.r else "") + f.saved, f.s, o.frm, "ok", f.path)
+            if o.state == "done":
+                log("وصل %d ملف من «%s» ✓" % (n, o.frm))
+                State.toasts.put(("وصل من «%s»" % o.frm, "%d ملف في Downloads\\A2R" % n))
+            elif o.state in ("cancelled", "failed", "expired") and o.start_at:
+                log("النقل من «%s» وقف (%s) — وصل %d من %d" % (o.frm, o.state, n, len(o.files)))
+            cls.changed += 1
+
+        def on_change():
+            cls.changed += 1
+
+        cls.recv = X2Recv(X2DirStore(RECV_DIR), trusted_get=cls.trusted, trusted_set=cls.set_trusted,
+                          on_ask=on_ask, on_done=on_done, on_change=on_change)
+
+        def ticker():
+            k = 0
+            while True:
+                time.sleep(1)
+                try:
+                    cls.recv.tick()
+                    k += 1
+                    if k % 3600 == 1:
+                        cls.recv.store.purge()
+                except Exception:
+                    pass
+        threading.Thread(target=ticker, daemon=True, name="a2r-x2").start()
+        threading.Thread(target=x2_udp_loop, daemon=True, name="a2r-x2udp").start()
+
+    @classmethod
+    def send(cls, peer, paths):
+        src = x2_sources(paths)
+        if not src:
+            return None
+        tok = cls.load()["out"].get(peer["id"])
+        j = X2Job(peer, src, cls.my_id(), socket.gethostname(), tok)
+        cls.jobs.append(j)
+        del cls.jobs[:-20]
+
+        def work():
+            j.run()
+            if j.new_trust:
+                with cls.lock:
+                    cls.load()["out"][peer["id"]] = j.new_trust
+                    cls.save()
+            for i, s in enumerate(j.src):
+                if j.ok[i]:
+                    cls.add_log("out", (s.r + "/" if s.r else "") + s.n, s.s, peer["name"])
+            msg = {"done": "اتبعت ✓", "rejected": "رفض", "expired": "مردّش", "cancelled": "اتلغى", "partial": "اتبعت جزء"}.get(j.state, "النقل اتقطع")
+            log("لـ «%s»: %s (%d من %d)" % (peer["name"], msg, j.done_count(), len(j.src)))
+            cls.changed += 1
+        threading.Thread(target=work, daemon=True, name="a2r-x2send").start()
+        return j
+
+
+def x2_hello():
+    return {"a2r": "pc", "name": socket.gethostname(), "id": X2.my_id(), "port": HTTP_PORT, "v": VERSION, "xv": X2_XV, "caps": X2_CAPS}
+
+
+def x2_udp_loop():
+    """بيرد على رادار A2R Link («A2R-LINK?» على 47811) — شبكة البيت بس"""
+    while True:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("", LINK_UDP))
+            while True:
+                data, addr = s.recvfrom(256)
+                if data.strip() == LINK_MAGIC and is_lan(addr[0]):
+                    s.sendto(json.dumps(x2_hello(), ensure_ascii=False).encode("utf-8"), addr)
+        except Exception:
+            time.sleep(3)
+
+
+def x2_scan(wait=1.5):
+    """بيدوّر على موبايلات عليها A2R Link (وأجهزة A2R PC تانية) على نفس الشبكة"""
+    out = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(0.3)
+        targets = {"255.255.255.255"}
+        for ip in local_ips():
+            p = ip.split(".")
+            if len(p) == 4:
+                targets.add(".".join(p[:3]) + ".255")
+        for t in targets:
+            for _ in range(2):
+                try:
+                    s.sendto(LINK_MAGIC, (t, LINK_UDP))
+                except OSError:
+                    pass
+        end = time.time() + wait
+        while time.time() < end:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not is_lan(addr[0]):
+                continue
+            try:
+                p = x2_peer(json.loads(data.decode("utf-8")), addr[0], X2.my_id())
+            except Exception:
+                p = None
+            if p:
+                out[p["id"]] = p
+    finally:
+        s.close()
+    return list(out.values())
+
+
+def x2_hello_ip(ip):
+    """«الجهاز مش ظاهر؟» — بيسأل العنوان على طول"""
+    try:
+        if not is_lan(ip):
+            return None
+    except Exception:
+        return None
+    import http.client
+    for port in (LINK_HTTP, HTTP_PORT):
+        try:
+            c = http.client.HTTPConnection(ip, port, timeout=3)
+            c.request("GET", "/hello")
+            r = c.getresponse()
+            j = json.loads(r.read().decode("utf-8") or "{}")
+            c.close()
+            p = x2_peer(j, ip, X2.my_id())
+            if p:
+                return p
+        except Exception:
+            pass
+    return None
+
+
 # ---------------------------------------------------------------- v2.0: ابعت للموبايل (صندوق صادر — الموبايل هو اللي بيسحب)
 # الموبايل مفيهوش سيرفر، فالكمبيوتر بيحط الملف في «الصادر» وA2R Home بيسأل (/outbox) وينزّله (/outbox/file)
 # ويقول وصل (/outbox/done). كله على شبكة البيت بس وبنفس توكن الربط.
@@ -1328,14 +2521,48 @@ class Handler(BaseHTTPRequestHandler):
     def _tok(self):
         return self.headers.get("X-A2R-Token", "")
 
+    def _x2(self):
+        """نقل Link: نقل الملفات مع A2R Link — من غير توكن، شبكة البيت بس، والقبول من الشباك"""
+        u = urlparse(self.path)
+        if not u.path.startswith("/x2/"):
+            return False
+        ip = self.client_address[0]
+        if not is_lan(ip):
+            self._json(403, {"error": "not_lan"})
+            return True
+        if X2.recv is None:
+            self._json(503, {"error": "not_ready"})
+            return True
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if u.path == "/x2/data":
+            try:
+                self.connection.settimeout(60)
+            except Exception:
+                pass
+        try:
+            r = x2_route(X2.recv, self.command, u.path, q, n, self.rfile, ip)
+        except Exception:
+            r = (500, {"error": "server"})
+        if r is None:
+            self._json(404, {"error": "no_route"})
+        else:
+            self._json(r[0], r[1])
+        return True
+
     def do_GET(self):
+        if self._x2():
+            return
         if not self._guard():
             return
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path == "/hello":
-                return self._json(200, {"a2r": "pc", "name": socket.gethostname(), "v": VERSION})
+                return self._json(200, x2_hello())
             if u.path == "/info":
                 x0, y0, w, h = screen_rect()
                 return self._json(200, {"name": socket.gethostname(), "w": w, "h": h, "v": VERSION, "recv": RECV_DIR, "home": HOME, "macs": pc_macs(),
@@ -1446,6 +2673,8 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def do_POST(self):
+        if self._x2():
+            return
         if not self._guard():
             return
         u = urlparse(self.path)
@@ -1942,10 +3171,10 @@ def exe_path():
 
 def firewall_cmd(exe):
     """أمر واحد (cmd /c) بيمسح قواعد A2R القديمة ويضيف قاعدتين للبرنامج ده بس وللشبكة الداخلية بس
-    (remoteip=localsubnet) — TCP 47800 و UDP 47801. بيشتغل في أي نوع شبكة (Private/Public)."""
+    (remoteip=localsubnet) — TCP 47800 و UDP 47801 و UDP 47811 (نقل Link: رادار A2R Link). بيشتغل في أي نوع شبكة (Private/Public)."""
     q = '"%s"' % exe
     parts = ['netsh advfirewall firewall delete rule name="%s"' % FW_RULE]
-    for proto, port in (("TCP", HTTP_PORT), ("UDP", UDP_PORT)):
+    for proto, port in (("TCP", HTTP_PORT), ("UDP", UDP_PORT), ("UDP", LINK_UDP)):
         parts.append('netsh advfirewall firewall add rule name="%s" dir=in action=allow program=%s protocol=%s localport=%d '
                      'remoteip=localsubnet profile=any enable=yes' % (FW_RULE, q, proto, port))
     return " & ".join(parts)
@@ -1957,7 +3186,8 @@ def firewall_ok():
     try:
         r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + FW_RULE], capture_output=True,
                            timeout=10, creationflags=0x08000000)
-        return r.returncode == 0
+        # نقل Link: القاعدة القديمة (من غير 47811) = لازم تتظبط تاني علشان موبايلات A2R Link تشوف الكمبيوتر
+        return r.returncode == 0 and str(LINK_UDP).encode() in (r.stdout or b"")
     except Exception:
         return None
 
@@ -2337,6 +3567,226 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.x.setToolTip("")
             self.x.setEnabled(bool(self.x.text()))
 
+    # ================= نقل Link: نقل الملفات مع A2R Link
+    def _fmt_eta(sec):
+        if sec is None or sec < 0:
+            return "--:--"
+        sec = min(int(sec), 359999)
+        return ("%d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60)) if sec >= 3600 else ("%02d:%02d" % (sec // 60, sec % 60))
+
+    class AskDlg(QtWidgets.QDialog):
+        """طلب نقل ملفات — قبول/رفض + «اقبل دايمًا» + العد التنازلي"""
+
+        def __init__(self, o):
+            super().__init__(None, Qt.WindowStaysOnTopHint | Qt.Dialog)
+            self.o = o
+            self.setWindowTitle("A2R PC — طلب نقل ملفات")
+            self.setWindowIcon(icon)
+            self.setLayoutDirection(Qt.RightToLeft)
+            self.setObjectName("root")
+            self.setMinimumWidth(440)
+            v = QtWidgets.QVBoxLayout(self)
+            v.setContentsMargins(22, 18, 22, 18)
+            v.setSpacing(8)
+            h = QtWidgets.QLabel("طلب نقل ملفات")
+            h.setObjectName("muted")
+            h.setAlignment(Qt.AlignCenter)
+            v.addWidget(h)
+            n = QtWidgets.QLabel(o.frm)
+            n.setObjectName("title")
+            n.setAlignment(Qt.AlignCenter)
+            v.addWidget(n)
+            ip = QtWidgets.QLabel(o.ip + " • عايز يبعتلك")
+            ip.setObjectName("muted")
+            ip.setAlignment(Qt.AlignCenter)
+            v.addWidget(ip)
+            sz = QtWidgets.QLabel("%d %s • %s" % (len(o.files), "ملف" if len(o.files) == 1 else "ملفات", fmt_size(o.total)))
+            sz.setStyleSheet("color:%s; font-size:22px; font-weight:700;" % GOLD)
+            sz.setAlignment(Qt.AlignCenter)
+            v.addWidget(sz)
+            card = QtWidgets.QFrame()
+            card.setObjectName("card")
+            cl = QtWidgets.QVBoxLayout(card)
+            cl.setContentsMargins(14, 10, 14, 10)
+            for f in o.files[:4]:
+                r = QtWidgets.QHBoxLayout()
+                b = QtWidgets.QLabel(ext_badge(f.n))
+                b.setStyleSheet("background:#20242D; color:%s; border-radius:6px; padding:2px 6px; font-size:11px; font-weight:700;" % GOLD)
+                r.addWidget(b)
+                t = QtWidgets.QLabel((f.r + "/" if f.r else "") + f.n)
+                t.setWordWrap(False)
+                r.addWidget(t, 1)
+                s2 = QtWidgets.QLabel(fmt_size(f.s))
+                s2.setObjectName("muted")
+                r.addWidget(s2)
+                cl.addLayout(r)
+            if len(o.files) > 4:
+                m = QtWidgets.QLabel("+ %d كمان" % (len(o.files) - 4))
+                m.setObjectName("muted")
+                m.setAlignment(Qt.AlignCenter)
+                cl.addWidget(m)
+            dirs = sorted({f.r.split("/")[0] for f in o.files if f.r})
+            if dirs:
+                d = QtWidgets.QLabel("هيتحفظ في Downloads\\A2R\\" + "، ".join(dirs[:2]))
+                d.setObjectName("muted")
+                cl.addWidget(d)
+            v.addWidget(card)
+            self.trust = QtWidgets.QCheckBox("اقبل دايمًا من الجهاز ده (من غير ما يسأل)")
+            self.trust.setVisible(bool(o.fid))
+            v.addWidget(self.trust)
+            row = QtWidgets.QHBoxLayout()
+            rej = QtWidgets.QPushButton("رفض")
+            rej.setObjectName("danger")
+            rej.clicked.connect(lambda: self._decide(False))
+            acc = QtWidgets.QPushButton("قبول")
+            acc.setObjectName("gold")
+            acc.setDefault(True)
+            acc.clicked.connect(lambda: self._decide(True))
+            row.addWidget(rej, 1)
+            row.addWidget(acc, 1)
+            v.addLayout(row)
+            self.cd = QtWidgets.QLabel("")
+            self.cd.setObjectName("muted")
+            self.cd.setAlignment(Qt.AlignCenter)
+            v.addWidget(self.cd)
+            self.t = QtCore.QTimer(self)
+            self.t.timeout.connect(self._tick)
+            self.t.start(500)
+            self._tick()
+
+        def _decide(self, yes):
+            X2.recv.decide(self.o.id, yes, yes and self.trust.isChecked())
+            if yes:
+                log("قبلت من «%s» — %d ملف" % (self.o.frm, len(self.o.files)))
+            self.t.stop()
+            self.accept()
+
+        def _tick(self):
+            if self.o.state != "asking":
+                self.t.stop()
+                self.accept()
+                return
+            q = X2.recv.queued_count()
+            self.cd.setText("بيترفض لوحده بعد %s لو مردتش" % _fmt_eta(self.o.deadline() - time.time())
+                            + ("\nوفيه %d طلب تاني مستني بعده" % q if q else ""))
+
+        def closeEvent(self, e):
+            # قفل الشباك = رفض (زي ما الموبايل بيعمل)
+            if self.o.state == "asking":
+                X2.recv.decide(self.o.id, False)
+            self.t.stop()
+            e.accept()
+
+    class PeerDlg(QtWidgets.QDialog):
+        """ابعت لمين؟ — الموبايلات اللي عليها A2R Link على نفس الشبكة (بيدوّر كل 3 ثواني) + اكتب الرقم"""
+
+        def __init__(self, parent, count, size):
+            super().__init__(parent)
+            self.setWindowTitle("ابعت لمين؟")
+            self.setLayoutDirection(Qt.RightToLeft)
+            self.setObjectName("root")
+            self.setMinimumSize(420, 380)
+            self.peer = None
+            self.found = {}
+            self._res = None
+            self._busy = False
+            v = QtWidgets.QVBoxLayout(self)
+            v.setContentsMargins(18, 14, 18, 14)
+            h = QtWidgets.QLabel("ابعت لمين؟  •  %d %s • %s" % (count, "ملف" if count == 1 else "ملفات", fmt_size(size)))
+            h.setObjectName("h2")
+            v.addWidget(h)
+            self.msg = QtWidgets.QLabel("بيدوّر على الواي فاي…")
+            self.msg.setObjectName("muted")
+            v.addWidget(self.msg)
+            self.lst = QtWidgets.QListWidget()
+            self.lst.itemDoubleClicked.connect(lambda it: self._go())
+            v.addWidget(self.lst, 1)
+            r = QtWidgets.QHBoxLayout()
+            self.ip = QtWidgets.QLineEdit()
+            self.ip.setPlaceholderText("الجهاز مش ظاهر؟ اكتب رقمه على الشبكة (مثلاً 192.168.1.20)")
+            self.ip.setLayoutDirection(Qt.LeftToRight)
+            r.addWidget(self.ip, 1)
+            fb = QtWidgets.QPushButton("دوّر")
+            fb.setObjectName("ghost")
+            fb.clicked.connect(self._by_ip)
+            r.addWidget(fb)
+            v.addLayout(r)
+            br = QtWidgets.QHBoxLayout()
+            c = QtWidgets.QPushButton("إلغاء")
+            c.setObjectName("ghost")
+            c.clicked.connect(self.reject)
+            ok = QtWidgets.QPushButton("ابعت")
+            ok.setObjectName("gold")
+            ok.clicked.connect(self._go)
+            br.addWidget(c)
+            br.addWidget(ok, 1)
+            v.addLayout(br)
+            n = QtWidgets.QLabel("الموبايل لازم يكون عليه آخر نسخة من A2R Link (النسخ القديمة بتسأل على كل ملف لوحده) وعلى نفس الواي فاي.")
+            n.setObjectName("muted")
+            n.setWordWrap(True)
+            v.addWidget(n)
+            self.t = QtCore.QTimer(self)
+            self.t.timeout.connect(self._poll)
+            self.t.start(400)
+            self._scan()
+
+        def _scan(self):
+            if self._busy:
+                return
+            self._busy = True
+
+            def work():
+                try:
+                    self._res = x2_scan(1.2)
+                except Exception:
+                    self._res = []
+                self._busy = False
+            threading.Thread(target=work, daemon=True).start()
+            QtCore.QTimer.singleShot(3000, lambda: self.isVisible() and self._scan())
+
+        def _poll(self):
+            r, self._res = self._res, None
+            if r is None:
+                return
+            now = time.time()
+            for p in r:
+                self.found[p["id"]] = (p, now)
+            self._fill()
+
+        def _fill(self):
+            now = time.time()
+            live = [p for p, t in self.found.values() if now - t < 10]
+            cur = self.lst.currentItem().data(Qt.UserRole)["id"] if self.lst.currentItem() else None
+            self.lst.clear()
+            for p in live:
+                it = QtWidgets.QListWidgetItem(("💻 " if p["kind"] == "pc" else "📱 ") + p["name"] + "   (" + p["host"] + ")"
+                                               + ("" if p["xv"] >= 2 else "  — نسخة قديمة"))
+                it.setData(Qt.UserRole, p)
+                self.lst.addItem(it)
+                if p["id"] == cur:
+                    self.lst.setCurrentItem(it)
+            if live and not self.lst.currentItem():
+                self.lst.setCurrentRow(0)
+            self.msg.setText("دوس على الجهاز وبعدين «ابعت»" if live else "بيدوّر على الواي فاي…")
+
+        def _by_ip(self):
+            ip = self.ip.text().strip()
+            p = x2_hello_ip(ip)
+            if not p:
+                QtWidgets.QMessageBox.information(self, "A2R PC", "مفيش A2R Link بيرد على %s — اتأكد من الرقم وإن التطبيق فاتح." % ip)
+                return
+            self.found[p["id"]] = (p, time.time() + 3600)
+            self._fill()
+
+        def _go(self):
+            it = self.lst.currentItem()
+            if not it:
+                return
+            self.peer = it.data(Qt.UserRole)
+            self.t.stop()
+            self.accept()
+
+
     class Win(QtWidgets.QWidget):
         def __init__(self):
             super().__init__()
@@ -2461,7 +3911,107 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.grid.addWidget(tile, 0, i)
                 self.grid.setColumnStretch(i, 1)
             v.addWidget(self.tiles_box)
+            # نقل Link: ابعت لموبايل عليه A2R Link (مباشرة — مش صادر A2R Home)
+            xr = QtWidgets.QHBoxLayout()
+            xb = QtWidgets.QPushButton("📱  ابعت لموبايل عليه A2R Link")
+            xb.setObjectName("ghost")
+            xb.setCursor(Qt.PointingHandCursor)
+            xb.clicked.connect(self.x2_pick)
+            xr.addWidget(xb)
+            self.x2_l = QtWidgets.QLabel("")
+            self.x2_l.setObjectName("muted")
+            self.x2_l.setWordWrap(True)
+            xr.addWidget(self.x2_l, 1)
+            self.x2_c = QtWidgets.QPushButton("إلغاء")
+            self.x2_c.setObjectName("danger")
+            self.x2_c.setVisible(False)
+            self.x2_c.clicked.connect(self.x2_cancel)
+            xr.addWidget(self.x2_c)
+            v.addLayout(xr)
+            self._x2_ask = None
+            self._x2_changed = -1
             return w
+
+        # ---- نقل Link: A2R Link
+        def x2_pick(self):
+            m = QtWidgets.QMenu(self)
+            a1 = m.addAction("ملفات…")
+            a2 = m.addAction("فولدر كامل (بفولدراته)…")
+            a = m.exec(QtGui.QCursor.pos())
+            paths = []
+            if a == a1:
+                paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "اختار اللي هتبعته", HOME)
+            elif a == a2:
+                d = QtWidgets.QFileDialog.getExistingDirectory(self, "اختار الفولدر", HOME)
+                paths = [d] if d else []
+            if paths:
+                self.x2_send(paths)
+
+        def x2_send(self, paths):
+            src = x2_sources(paths)
+            if not src:
+                QtWidgets.QMessageBox.information(self, "A2R PC", "مفيش ملفات تتبعت")
+                return
+            d = PeerDlg(self, len(src), sum(x.s for x in src))
+            if d.exec() and d.peer:
+                X2.send(d.peer, paths)
+                self.refresh(force=True)
+
+        def x2_cancel(self):
+            j = next((j for j in reversed(X2.jobs) if j.active()), None)
+            if j:
+                j.cancel()
+                return
+            o = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted"), None)
+            if o and QtWidgets.QMessageBox.question(self, "A2R PC", "توقف الاستقبال من «%s»؟" % o.frm) == QtWidgets.QMessageBox.Yes:
+                X2.recv.cancel(o.id, "me")
+
+        def x2_status(self):
+            j = next((j for j in reversed(X2.jobs) if j.active()), None)
+            o = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted" and o.start_at), None)
+            if j:
+                pct = int(j.got() * 100 / j.total) if j.total else 0
+                if j.state == "waiting":
+                    t = "مستني «%s» يقبل" % j.peer["name"] + (" — في الطابور (قبلك %d)" % j.pos if j.pos > 0 else "")
+                else:
+                    t = "بيبعت لـ «%s»: %d%% • %d من %d • %s/s • فاضل %s" % (j.peer["name"], pct, j.done_count(), len(j.src), fmt_size(j.speed), _fmt_eta(j.eta()))
+                self.x2_l.setText(t)
+                self.x2_c.setVisible(True)
+            elif o:
+                pct = int(o.got() * 100 / o.total) if o.total else 0
+                self.x2_l.setText("بيستقبل من «%s»: %d%% • %d من %d • %s/s • فاضل %s" % (o.frm, pct, o.done_count(), len(o.files), fmt_size(o.speed), _fmt_eta(o.eta())))
+                self.x2_c.setVisible(True)
+            else:
+                self.x2_c.setVisible(False)
+                last = X2.jobs[-1] if X2.jobs else None
+                if last:
+                    msg = {"done": "اتبعت ✓", "rejected": "رفض", "expired": "مردّش", "cancelled": "اتلغى", "partial": "اتبعت جزء"}.get(last.state, "النقل اتقطع")
+                    self.x2_l.setText("آخر إرسال لـ «%s»: %s (%d من %d)" % (last.peer["name"], msg, last.done_count(), len(last.src)))
+                else:
+                    self.x2_l.setText("الكمبيوتر ظاهر في «إرسال» على موبايلات A2R Link باسم «%s»" % socket.gethostname())
+
+        def x2_trust_rebuild(self):
+            while self.tr_box.count():
+                it = self.tr_box.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            t = X2.trusted() if X2.data is not None else {}
+            if not t:
+                e = QtWidgets.QLabel("مفيش — لما يوصلك طلب علّم «اقبل دايمًا من الجهاز ده».")
+                e.setObjectName("muted")
+                self.tr_box.addWidget(e)
+            for fid, e in t.items():
+                rw = QtWidgets.QWidget()
+                rl = QtWidgets.QHBoxLayout(rw)
+                rl.setContentsMargins(0, 0, 0, 0)
+                lb = QtWidgets.QLabel("✓ " + str(e.get("n", "جهاز")))
+                lb.setStyleSheet("color:#5BD38E;")
+                rl.addWidget(lb, 1)
+                b = QtWidgets.QPushButton("شيل")
+                b.setObjectName("ghost")
+                b.clicked.connect(lambda _=False, k=fid: (X2.revoke(k), self.x2_trust_rebuild()))
+                rl.addWidget(b)
+                self.tr_box.addWidget(rw)
 
         def pick(self):
             files, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "اختار الملفات اللي هتتبعت للموبايل", HOME)
@@ -2621,6 +4171,22 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             rr.addWidget(ob)
             cl.addLayout(rr)
             v.addWidget(card)
+            # نقل Link: الأجهزة اللي بتقبل منها على طول (A2R Link)
+            tcard = QtWidgets.QFrame()
+            tcard.setObjectName("card")
+            tl2 = QtWidgets.QVBoxLayout(tcard)
+            tl2.setContentsMargins(18, 14, 18, 14)
+            th = QtWidgets.QLabel("الأجهزة اللي بتقبل منها على طول")
+            th.setObjectName("h2")
+            tl2.addWidget(th)
+            self.tr_box = QtWidgets.QVBoxLayout()
+            tl2.addLayout(self.tr_box)
+            tn = QtWidgets.QLabel("مربوطة برقم الجهاز الثابت + سر اتعمل وقت أول قبول — مش بالاسم ولا الـ IP.")
+            tn.setObjectName("muted")
+            tn.setWordWrap(True)
+            tl2.addWidget(tn)
+            v.addWidget(tcard)
+            self._tr_changed = -1
             self.log_l = QtWidgets.QLabel("")
             self.log_l.setObjectName("muted")
             self.log_l.setWordWrap(True)
@@ -2736,6 +4302,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 i = self.target.findData(cur)
                 self.target.setCurrentIndex(i if i >= 0 else 0)
                 self.target.blockSignals(False)
+            self.x2_status()
+            if X2.changed != self._tr_changed:
+                self._tr_changed = X2.changed
+                self.x2_trust_rebuild()
             if force or State.outbox.changed != self._last_changed:
                 self._last_changed = State.outbox.changed
                 items = State.outbox.snapshot()[:3]
@@ -2757,6 +4327,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
     menu = QtWidgets.QMenu()
     menu.addAction("افتح الشباك", win.show_front)
     menu.addAction("ابعت ملف للموبايل…", lambda: (win.show_front(), win.pick()))
+    menu.addAction("ابعت لموبايل عليه A2R Link…", lambda: (win.show_front(), win.x2_pick()))
     menu.addSeparator()
     menu.addAction("اقفل البرنامج خالص", win.really_quit)
     tray.setContextMenu(menu)
@@ -2786,6 +4357,20 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
         if State.show_req:
             State.show_req = False
             win.show_front()
+        # نقل Link: طلب نقل ملفات من A2R Link → شباك قبول/رفض فوق كل الشبابيك
+        try:
+            while True:
+                X2.asks.get_nowait()
+        except queue.Empty:
+            pass
+        a = X2.recv.asking() if X2.recv else None
+        if a and (win._x2_ask is None or win._x2_ask.o is not a):
+            d = AskDlg(a)
+            win._x2_ask = d
+            d.finished.connect(lambda _=0, dd=d: setattr(win, "_x2_ask", None) if win._x2_ask is dd else None)
+            d.show()
+            d.raise_()
+            d.activateWindow()
         win.refresh()
 
     timer = QtCore.QTimer()
@@ -2822,6 +4407,7 @@ def start_services():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     threading.Thread(target=udp_loop, daemon=True).start()
     threading.Thread(target=Usage.loop, daemon=True, name="a2r-usage").start()
+    X2.start()
     return srv
 
 
