@@ -1229,6 +1229,12 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       ]);
       if (router != null) {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
+        // v1.0.81: «Data Plan» بتاع الراوتر في طلب صغير لوحده (قراية بس) — لو فشل نكمّل بالعداد بس
+        try {
+          await Quota.saveRouter(await router!.get(['monthly_tx_bytes', 'monthly_rx_bytes', ...kRouterPlanKeys]));
+        } catch (_) {
+          await Quota.saveRouter(st);
+        }
         await Quota.sample(total);
         if (Schedule.rules.isNotEmpty || TimeLimit.rules.isNotEmpty) {
           final m = await Schedule.syncRouter(router: router);
@@ -1591,7 +1597,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       ToolItem(Icons.devices_other_rounded, 'استهلاك الأجهزة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LinkUsagePage())), group: top),
       ToolItem(Icons.data_usage_rounded, 'باقة النت', () {
         final total = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
-        Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : total)));
+        Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : total, st: router == null ? null : st)));
       }, group: top),
       ToolItem(Icons.speed, 'سرعة النت', _speed, group: top),
       ToolItem(Icons.dns_rounded, 'DNS الراوتر', _needRouter('dns'), group: top),
@@ -1627,13 +1633,15 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   /// شكل 1: دايرة الباقة + حالة النت بكلام بسيط + 4 زراير كبيرة + «كل الأدوات»
   Widget _dashboard(List<LanHost> all, Map<String, String> routes) {
     final ns = netDashStatus(st, router: router != null);
-    final gb = Quota.gb;
-    final used = Quota.used;
+    // v1.0.81: الدايرة على نفس رقم صفحة الباقة (عداد الراوتر لو اتقرا — بيتحفظ مع كل تحديث للصفحة)
+    final gb = Quota.mainGb;
+    final used = Quota.mainUsed;
+    final qLim = Quota.mainLimit;
     final routerMonth = (int.tryParse('${st['monthly_tx_bytes'] ?? ''}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes'] ?? ''}') ?? 0);
     final now = DateTime.now();
     final days = quotaNextStart(now, Quota.resetDay).difference(DateTime(now.year, now.month, now.day)).inDays;
-    final pct = gb <= 0 ? 0.0 : (used / (gb * 1e9)).clamp(0.0, 1.0);
-    void openQuota() => Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : routerMonth)));
+    final pct = qLim <= 0 ? 0.0 : (used / qLim).clamp(0.0, 1.0);
+    void openQuota() => Navigator.push(context, MaterialPageRoute(builder: (_) => QuotaPage(routerTotal: router == null ? null : routerMonth, st: router == null ? null : st)));
     final rules = Schedule.rules.length + TimeLimit.rules.length;
     final sp = SpeedLog.all;
     final tools = _tools();
@@ -1670,7 +1678,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                     child: CircularProgressIndicator(value: gb <= 0 ? 0 : pct, strokeWidth: 10, backgroundColor: kSurface2, color: pct >= 0.95 ? kBad : kGold, strokeCap: StrokeCap.round),
                   ),
                   Column(mainAxisSize: MainAxisSize.min, children: [
-                    Text(gb > 0 ? (used / 1e9).toStringAsFixed(used >= 1e10 ? 0 : 1) : (routerMonth > 0 ? fmtBytes(routerMonth) : '—'), style: TextStyle(fontSize: gb > 0 ? 24 : 15, fontWeight: FontWeight.w800)),
+                    Text(gb > 0 ? (used / (Quota.fromRouter ? 1073741824 : 1e9)).toStringAsFixed(used >= 1e10 ? 0 : 1) : (routerMonth > 0 ? fmtBytes(routerMonth) : '—'), style: TextStyle(fontSize: gb > 0 ? 24 : 15, fontWeight: FontWeight.w800)),
                     Text(gb > 0 ? 'من ${gb.toStringAsFixed(gb % 1 == 0 ? 0 : 1)} GB' : 'الشهر ده', style: const TextStyle(fontSize: 11, color: kMuted)),
                   ]),
                 ]),
@@ -21795,6 +21803,53 @@ int? quotaAlertDue(double pct, int alreadyAlerted) {
   return null;
 }
 
+/// v1.0.81: مفاتيح «Data Plan» في صفحة Statistics بتاعة الراوتر (ZTE) — قراية بس، عمرنا ما بنبعت set.
+/// يوم التصفير: أسماء محتملة حسب السوفت وير (لو مفيش ولا واحد = مش معروف)
+const List<String> kRouterResetDayKeys = ['traffic_clear_date', 'data_volume_clear_date', 'monthly_clear_date'];
+const List<String> kRouterPlanKeys = ['data_volume_limit_switch', 'data_volume_limit_size', 'data_volume_limit_unit', 'data_volume_alert_percent', ...kRouterResetDayKeys];
+
+/// عداد الراوتر للشهر (monthly tx+rx). null = مش متقري (القيمتين فاضيين). (pure)
+int? routerCounterOf(Map st) {
+  final tx = '${st['monthly_tx_bytes'] ?? ''}'.trim(), rx = '${st['monthly_rx_bytes'] ?? ''}'.trim();
+  if (tx.isEmpty && rx.isEmpty) return null;
+  final a = int.tryParse(tx), b = int.tryParse(rx);
+  if (a == null && b == null) return null;
+  return (a ?? 0) + (b ?? 0);
+}
+
+/// إعدادات «Data Plan» بتاعة الراوتر. size زي "140_1024" = 140 × 1024 ميجا. (pure)
+({bool on, int? limitBytes, int? resetDay}) routerPlanParse(Map st) {
+  String g(String k) => '${st[k] ?? ''}'.trim();
+  final on = g('data_volume_limit_switch') == '1' && g('data_volume_limit_unit') != 'time';
+  int? lim;
+  final sz = g('data_volume_limit_size');
+  if (sz.isNotEmpty) {
+    final p = sz.split('_');
+    final a = double.tryParse(p[0]);
+    final b = p.length > 1 ? double.tryParse(p[1]) : (a != null && a < 1024 ? 1024.0 : 1.0); // من غير وحدة: أقل من 1024 = جيجا، غير كده ميجا
+    if (a != null && b != null && a > 0 && b > 0) lim = (a * b * 1024 * 1024).round();
+  }
+  int? rd;
+  for (final k in kRouterResetDayKeys) {
+    final v = int.tryParse(g(k));
+    if (v != null && v >= 1 && v <= 31) {
+      rd = v;
+      break;
+    }
+  }
+  return (on: on, limitBytes: on ? lim : null, resetDay: rd);
+}
+
+/// الرقم الأساسي للباقة: عداد الراوتر لو اتقرا في آخر 3 ساعات، غير كده عداد التطبيق + اليدوي.
+/// الحجم: حجم «Data Plan» بتاع الراوتر لو شغال، غير كده الحجم اللي في ⚙. limitBytes = 0 → مفيش حجم. (pure)
+({int used, int limitBytes, bool fromRouter, bool routerPlan}) quotaMain(
+    {required int? routerTotal, required int routerAtMs, required int nowMs, required bool planOn, required int? planBytes, required int appUsed, required double gb}) {
+  final fromRouter = routerTotal != null && routerAtMs > 0 && nowMs - routerAtMs < 3 * 3600000;
+  final rp = fromRouter && planOn && (planBytes ?? 0) > 0;
+  final lim = rp ? planBytes! : (gb > 0 ? (gb * 1e9).round() : 0);
+  return (used: fromRouter ? routerTotal : appUsed, limitBytes: lim, fromRouter: fromRouter, routerPlan: rp);
+}
+
 class Quota {
   static double get gb => Store.p.getDouble('quota_gb') ?? 0;
   static int get resetDay => Store.p.getInt('quota_day') ?? 1;
@@ -21822,7 +21877,44 @@ class Quota {
   }
 
   static int get used => quotaUsedSince(daily, quotaPeriodStart(DateTime.now(), resetDay)) + offset;
-  static double get pct => gb <= 0 ? 0 : used * 100 / (gb * 1e9);
+
+  // ---- v1.0.81: عداد + «Data Plan» بتاع الراوتر (آخر قراية) ----
+  static int? get routerTotal => Store.p.getInt('quota_rt_total');
+  static int get routerAt => Store.p.getInt('quota_rt_at') ?? 0;
+  static bool get routerPlanOn => Store.p.getBool('quota_rt_on') ?? false;
+  static int? get routerPlanBytes => Store.p.getInt('quota_rt_lim');
+  static int? get routerResetDay => Store.p.getInt('quota_rt_day');
+
+  static Future<void> saveRouter(Map st) async {
+    final t = routerCounterOf(st);
+    if (t == null) return;
+    await Store.p.setInt('quota_rt_total', t);
+    await Store.p.setInt('quota_rt_at', DateTime.now().millisecondsSinceEpoch);
+    if (!st.containsKey('data_volume_limit_switch')) return; // القراية دي مفيهاش «Data Plan» → نسيب آخر إعدادات اتقرت
+    final p = routerPlanParse(st);
+    await Store.p.setBool('quota_rt_on', p.on);
+    if (p.limitBytes != null) {
+      await Store.p.setInt('quota_rt_lim', p.limitBytes!);
+    } else {
+      await Store.p.remove('quota_rt_lim');
+    }
+    if (p.resetDay != null) {
+      await Store.p.setInt('quota_rt_day', p.resetDay!);
+    } else {
+      await Store.p.remove('quota_rt_day');
+    }
+  }
+
+  static ({int used, int limitBytes, bool fromRouter, bool routerPlan}) get main => quotaMain(
+      routerTotal: routerTotal, routerAtMs: routerAt, nowMs: DateTime.now().millisecondsSinceEpoch, planOn: routerPlanOn, planBytes: routerPlanBytes, appUsed: used, gb: gb);
+  static int get mainUsed => main.used;
+  static int get mainLimit => main.limitBytes;
+  static bool get fromRouter => main.fromRouter;
+  /// الحجم بالجيجا للعرض
+  static double get mainGb => main.routerPlan ? mainLimit / 1073741824 : gb;
+  static bool get hasAnyPlan => gb > 0 || (routerPlanOn && (routerPlanBytes ?? 0) > 0);
+  static double get pct => mainLimit <= 0 ? 0 : mainUsed * 100 / mainLimit;
+  static int get _alertDay => fromRouter && routerResetDay != null ? routerResetDay! : resetDay;
 
   static Future<void> sample(int total) async {
     if (total <= 0) return;
@@ -21833,18 +21925,18 @@ class Quota {
   }
 
   static Future<void> _alert() async {
-    if (gb <= 0) return;
-    final period = dayKey(quotaPeriodStart(DateTime.now(), resetDay));
+    if (mainLimit <= 0) return;
+    final period = dayKey(quotaPeriodStart(DateTime.now(), _alertDay));
     final saved = (Store.p.getString('quota_alert') ?? '').split(':');
     final already = saved.length == 2 && saved[0] == period ? int.tryParse(saved[1]) ?? 0 : 0;
     final due = quotaAlertDue(pct, already);
     if (due == null) return;
     await Store.p.setString('quota_alert', '$period:$due');
-    Native.notify('باقة النت: $due%', 'استهلكت ${fmtBytes(used)} من ${gb.toStringAsFixed(0)} جيجا${due >= 95 ? ' — الباقة قربت تخلص!' : ''}');
+    Native.notify('باقة النت: $due%', 'استهلكت ${fmtBytes(mainUsed)} من ${mainGb.toStringAsFixed(0)} جيجا${fromRouter ? ' (من الراوتر)' : ''}${due >= 95 ? ' — الباقة قربت تخلص!' : ''}');
   }
 
   static Future<String> rearm() async {
-    if (gb <= 0) {
+    if (!hasAnyPlan) {
       await Native4.cancelAlarm(1002);
       return 'مفيش باقة';
     }
@@ -21853,12 +21945,18 @@ class Quota {
   }
 
   static Future<String> backgroundCheck() async {
-    if (gb <= 0) return 'مفيش باقة';
+    if (!hasAnyPlan) return 'مفيش باقة';
     final r = await Bg.router();
     if (r == null) return 'مقدرتش أدخل الراوتر';
     try {
-      final st = await r.get(['monthly_tx_bytes', 'monthly_rx_bytes']);
+      Map<String, dynamic> st;
+      try {
+        st = await r.get(['monthly_tx_bytes', 'monthly_rx_bytes', ...kRouterPlanKeys]);
+      } catch (_) {
+        st = await r.get(['monthly_tx_bytes', 'monthly_rx_bytes']);
+      }
       final total = (int.tryParse('${st['monthly_tx_bytes']}') ?? 0) + (int.tryParse('${st['monthly_rx_bytes']}') ?? 0);
+      await saveRouter(st); // v1.0.81: قبل sample علشان التنبيه يبقى على رقم الراوتر
       await sample(total);
       // سجل الأجهزة كمان (كل ساعة)
       try {
@@ -21867,7 +21965,7 @@ class Quota {
             shared: sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.learnAp(list)), groups: DevAlias.groups, meMacs: DevAlias.me, apart: DevAlias.apart,
             nameOf: (k) => NameCache.of(k)?.name ?? ''));
       } catch (_) {}
-      return 'استهلاك ${fmtBytes(used)} (${pct.toStringAsFixed(0)}%)';
+      return 'استهلاك ${fmtBytes(mainUsed)} (${pct.toStringAsFixed(0)}%)${fromRouter ? ' من الراوتر' : ''}';
     } finally {
       r.close();
     }
@@ -22286,12 +22384,20 @@ class _SchedulePageState extends State<SchedulePage> {
 
 class QuotaPage extends StatefulWidget {
   final int? routerTotal;
-  const QuotaPage({super.key, this.routerTotal});
+  final Map<String, dynamic>? st; // v1.0.81: آخر قراية من الراوتر (فيها «Data Plan»)
+  const QuotaPage({super.key, this.routerTotal, this.st});
   @override
   State<QuotaPage> createState() => _QuotaPageState();
 }
 
 class _QuotaPageState extends State<QuotaPage> {
+  @override
+  void initState() {
+    super.initState();
+    final st = widget.st;
+    if (st != null) Quota.saveRouter(st).then((_) => mounted ? setState(() {}) : null);
+  }
+
   Future<void> settings() async {
     final gC = TextEditingController(text: Quota.gb > 0 ? Quota.gb.toStringAsFixed(0) : '');
     final dC = TextEditingController(text: '${Quota.resetDay}');
@@ -22348,6 +22454,8 @@ class _QuotaPageState extends State<QuotaPage> {
     final days = List.generate(30, (i) => DateTime.now().subtract(Duration(days: 29 - i)));
     final maxV = max(1, days.map((t) => d[dayKey(t)] ?? 0).fold(0, max));
     final pct = Quota.pct;
+    final q = Quota.main;
+    final rd = Quota.routerResetDay;
     return Scaffold(
       appBar: AppBar(title: const Text('باقة النت'), actions: [IconButton(icon: const Icon(Icons.tune_rounded), onPressed: settings)]),
       body: ListView(padding: const EdgeInsets.all(12), children: [
@@ -22355,18 +22463,31 @@ class _QuotaPageState extends State<QuotaPage> {
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(Quota.gb <= 0 ? 'حدد حجم الباقة من ⚙ علشان التنبيهات' : 'استهلكت ${fmtBytes(Quota.used)} من ${Quota.gb.toStringAsFixed(0)} جيجا',
+              Text(
+                  q.limitBytes <= 0
+                      ? (q.fromRouter ? 'استهلكت ${fmtBytes(q.used)} (من الراوتر) — حدد حجم الباقة من ⚙ علشان التنبيهات' : 'حدد حجم الباقة من ⚙ علشان التنبيهات')
+                      : 'استهلكت ${fmtBytes(q.used)} من ${Quota.mainGb.toStringAsFixed(Quota.mainGb % 1 == 0 ? 0 : 1)} جيجا${q.fromRouter ? ' (من الراوتر)' : ''}',
                   style: const TextStyle(fontWeight: FontWeight.w700)),
               const SizedBox(height: 8),
-              if (Quota.gb > 0) LinearProgressIndicator(value: (pct / 100).clamp(0, 1), minHeight: 10, color: pct >= 95 ? kBad : (pct >= 80 ? Colors.orange : kGold), borderRadius: BorderRadius.circular(6)),
+              if (q.limitBytes > 0) LinearProgressIndicator(value: (pct / 100).clamp(0, 1), minHeight: 10, color: pct >= 95 ? kBad : (pct >= 80 ? Colors.orange : kGold), borderRadius: BorderRadius.circular(6)),
               const SizedBox(height: 6),
-              Text('من ${dayKey(quotaPeriodStart(DateTime.now(), Quota.resetDay))} • تنبيه عند 80% و 95% (بيتشيك كل ساعة تقريبًا لما الموبايل على واي فاي البيت)',
+              Text(
+                  q.fromRouter
+                      ? 'الرقم ده من عداد الراوتر نفسه (Data Plan)${rd != null ? ' • بيتصفّر يوم $rd' : ''}${q.routerPlan ? ' • الحجم من الراوتر' : ' • الحجم من ⚙'} • تنبيه عند 80% و 95%'
+                      : 'من ${dayKey(quotaPeriodStart(DateTime.now(), Quota.resetDay))} • تنبيه عند 80% و 95% (بيتشيك كل ساعة تقريبًا لما الموبايل على واي فاي البيت)',
                   style: const TextStyle(fontSize: 11, color: kMuted)),
-              if (widget.routerTotal != null) Text('عداد الراوتر للشهر: ${fmtBytes(widget.routerTotal!)}', style: const TextStyle(fontSize: 11, color: kMuted)),
+              if (q.fromRouter && rd != null && rd != Quota.resetDay)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text('⚠ عداد الراوتر بيتصفّر يوم $rd، و«يوم بداية الباقة» عندك ${Quota.resetDay} — لو مش نفس اليوم، الأرقام هتختلف عن عداد اتصالات.',
+                      style: const TextStyle(fontSize: 11.5, color: Colors.orange, height: 1.4)),
+                ),
+              if (q.fromRouter) Text('عدّاد التطبيق (احتياطي): ${fmtBytes(Quota.used)}', style: const TextStyle(fontSize: 11, color: kMuted)),
+              if (!q.fromRouter && widget.routerTotal != null) Text('عداد الراوتر للشهر: ${fmtBytes(widget.routerTotal!)}', style: const TextStyle(fontSize: 11, color: kMuted)),
             ]),
           ),
         ),
-        if (quotaLooksLate(used: Quota.used, routerTotal: widget.routerTotal, offset: Quota.offset)) _lateCard(),
+        if (!q.fromRouter && quotaLooksLate(used: Quota.used, routerTotal: widget.routerTotal, offset: Quota.offset)) _lateCard(), // v1.0.81: بس لما رقم الراوتر مش متاح
         const SectionTitle('استهلاك آخر 30 يوم', icon: Icons.bar_chart_rounded),
         SizedBox(
           height: 170,
