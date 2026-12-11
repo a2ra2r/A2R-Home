@@ -21773,6 +21773,21 @@ int quotaUsedSince(Map<String, int> daily, DateTime start) {
   return daily.entries.where((e) => e.key.compareTo(s) >= 0).fold(0, (a, e) => a + e.value);
 }
 
+/// v1.0.80: عداد التطبيق أقل بوضوح من عداد الراوتر (التطبيق بدأ يعدّ متأخر)؟ — فرق 1 جيجا على الأقل و10% على الأقل.
+/// لو اتكتب رقم يدوي للفترة دي (offset > 0) مبنقولش حاجة (عداد الراوتر ممكن يتصفّر في يوم غير يوم الباقة)
+bool quotaLooksLate({required int used, required int? routerTotal, required int offset}) {
+  if (routerTotal == null || offset > 0) return false;
+  final gap = routerTotal - used;
+  return gap >= 1000000000 && gap >= used * 0.10;
+}
+
+/// أول يوم فيه عدّ في الفترة دي (null = مفيش)
+String? quotaFirstCountedDay(Map<String, int> daily, DateTime start) {
+  final s = dayKey(start);
+  final ks = daily.entries.where((e) => e.value > 0 && e.key.compareTo(s) >= 0).map((e) => e.key).toList()..sort();
+  return ks.isEmpty ? null : ks.first;
+}
+
 /// التنبيه اللي لازم يطلع (80 أو 95) لو لسه مطلعش في الفترة دي
 int? quotaAlertDue(double pct, int alreadyAlerted) {
   if (pct >= 95 && alreadyAlerted < 95) return 95;
@@ -22307,6 +22322,26 @@ class _QuotaPageState extends State<QuotaPage> {
     if (mounted) setState(() {});
   }
 
+  // v1.0.80: التطبيق بدأ يعدّ متأخر → التنبيهات على رقم أقل من الحقيقي. منكتبش رقم الراوتر لوحدنا (ممكن يتصفّر في يوم غير يوم الباقة)
+  Widget _lateCard() {
+    final first = quotaFirstCountedDay(Quota.daily, quotaPeriodStart(DateTime.now(), Quota.resetDay));
+    final fp = first?.split('-');
+    final from = fp != null && fp.length == 3 ? ' من ${int.parse(fp[2])}/${int.parse(fp[1])}' : '';
+    return Card(
+      color: const Color(0x33FFA726),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('⚠ التطبيق بدأ يعدّ متأخر$from — عداد الراوتر أكبر بـ ${fmtBytes(widget.routerTotal! - Quota.used)}.\nيعني تنبيهات 80% و95% شغالة على رقم أقل من الحقيقي.',
+              style: const TextStyle(height: 1.5)),
+          const SizedBox(height: 4),
+          const Text('اكتب استهلاكك الحقيقي من عداد اتصالات (مش رقم الراوتر — ممكن يكون بيتصفّر في يوم غير يوم باقتك).', style: TextStyle(fontSize: 11.5, color: kMuted, height: 1.4)),
+          Align(alignment: AlignmentDirectional.centerEnd, child: TextButton.icon(onPressed: settings, icon: const Icon(Icons.edit_rounded, size: 18), label: const Text('اكتب الاستهلاك الحقيقي'))),
+        ]),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final d = Quota.daily;
@@ -22331,6 +22366,7 @@ class _QuotaPageState extends State<QuotaPage> {
             ]),
           ),
         ),
+        if (quotaLooksLate(used: Quota.used, routerTotal: widget.routerTotal, offset: Quota.offset)) _lateCard(),
         const SectionTitle('استهلاك آخر 30 يوم', icon: Icons.bar_chart_rounded),
         SizedBox(
           height: 170,
@@ -36279,6 +36315,43 @@ String? linkFirstDataDay(Map<String, dynamic>? snap) {
   return (todayW: tw, todayM: tm, monthW: mw, monthM: mm);
 }
 
+/// v1.0.80: تطبيقات شغلها جوه البيت بس (الريسيفر/الكاست/نقل الملفات) — الواي فاي بتاعها مبياكلش من باقة النت
+const Set<String> kLinkLocalPkgs = {'com.a2r.a2r_home', 'com.a2r.home', 'com.a2r.a2r_sat', 'com.a2r.link'};
+bool linkIsLocalPkg(String p) => kLinkLocalPkgs.contains(p);
+
+/// واي فاي «جوه البيت» النهارده والفترة دي (من تفاصيل التطبيقات). null = مفيش تفاصيل تطبيقات لليوم/الفترة دي (نسخة قديمة أو الصلاحية مقفولة)
+({int? todayL, int? monthL}) linkLocal(Map<String, dynamic>? snap, DateTime now, {int startDay = 1}) {
+  final today = dayKey(now);
+  final range = linkCycleRange(now, startDay);
+  var tl = 0, ml = 0;
+  var hasT = false, hasM = false;
+  for (final a in (snap?['apps'] as List? ?? const [])) {
+    final m = a as Map;
+    final k = '${m['d']}';
+    final inT = k == today, inM = linkInRange(k, range);
+    if (!inT && !inM) continue;
+    if (inT) hasT = true;
+    if (inM) hasM = true;
+    if (!linkIsLocalPkg('${m['p']}')) continue;
+    final w = (m['w'] as num?)?.toInt() ?? 0;
+    if (inT) tl += w;
+    if (inM) ml += w;
+  }
+  return (todayL: hasT ? tl : null, monthL: hasM ? ml : null);
+}
+
+/// v1.0.80: الاستهلاك اللي بيتحسب على الحد الشهري — من غير «جوه البيت» (الريسيفر/الكاست/نقل الملفات).
+/// mobileOnly = «احسب خط الموبايل بس». split=false = مفيش تفاصيل تطبيقات (نسخة قديمة/الصلاحية مقفولة) → الواي فاي كله زي الأول. (pure)
+({int used, bool split, int local}) linkLimitUsed(Map<String, dynamic>? snap, DateTime now, {int startDay = 1, bool mobileOnly = false, bool pc = false}) {
+  final t = linkTotals(snap, now, startDay: startDay);
+  if (mobileOnly) return (used: t.monthM, split: true, local: 0);
+  if (pc) return (used: t.monthW + t.monthM, split: true, local: 0);
+  final l = linkLocal(snap, now, startDay: startDay).monthL;
+  if (l == null) return (used: t.monthW + t.monthM, split: false, local: 0);
+  final loc = min(l, t.monthW);
+  return (used: t.monthW - loc + t.monthM, split: true, local: loc);
+}
+
 /// استهلاك كل يوم لآخر n يوم (الأيام اللي مفيهاش بيانات = صفر) — للرسم
 List<({String day, int w, int m})> linkDaily(Map<String, dynamic>? snap, DateTime now, int n) {
   final by = <String, Map>{for (final d in (snap?['days'] as List? ?? const [])) '${(d as Map)['d']}': d};
@@ -36754,8 +36827,7 @@ class LinkUsage {
     final gb = LinkStore.limitGb(d.id);
     if (gb <= 0) return;
     final now = DateTime.now();
-    final t = linkTotals(snap, now, startDay: LinkStore.cycleDay);
-    final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
+    final used = linkLimitUsed(snap, now, startDay: LinkStore.cycleDay, mobileOnly: LinkStore.countMobileOnly(d.id), pc: d.kind == 'pc').used; // v1.0.80: من غير «جوه البيت»
     final period = linkCycleKey(now, LinkStore.cycleDay);
     final s = (Store.p.getString('link_alert_${d.id}') ?? '').split(':');
     final already = s.length == 2 && s[0] == period ? int.tryParse(s[1]) ?? 0 : 0;
@@ -37114,8 +37186,7 @@ class LinkCut {
 
   static ({int used, int limit}) _usage(LinkDev d, Map<String, dynamic>? snap, DateTime now) {
     final gb = LinkStore.limitGb(d.id);
-    final t = linkTotals(snap, now, startDay: LinkStore.cycleDay);
-    final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
+    final used = linkLimitUsed(snap, now, startDay: LinkStore.cycleDay, mobileOnly: LinkStore.countMobileOnly(d.id), pc: d.kind == 'pc').used; // v1.0.80: من غير «جوه البيت»
     return (used: used, limit: (gb * 1024 * 1024 * 1024).round());
   }
 
@@ -37766,6 +37837,12 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
                       style: const TextStyle(color: kMuted, fontSize: 12)),
                 ),
               ),
+            if (devs.any((d) => d.kind != 'pc'))
+              const Padding(
+                padding: EdgeInsets.fromLTRB(4, 0, 4, 6),
+                child: Text('الرقم الكبير = النت (تقريبي). «جوه البيت» = الريسيفر والكاست ونقل الملفات بين أجهزة البيت — بيعدّي على الواي فاي بس ومبياكلش من باقة النت. «خط الموبايل» = بيانات الشريحة اللي في الجهاز نفسه.',
+                    style: TextStyle(color: kMuted, fontSize: 11.5, height: 1.4)),
+              ),
             for (final d in devs) _card(d, now),
           ]),
         ),
@@ -37776,11 +37853,13 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
   Widget _card(LinkDev d, DateTime now) {
     final s = snaps[d.id];
     final t = linkTotals(s, now, startDay: LinkStore.cycleDay);
+    final ({int? todayL, int? monthL}) loc = d.kind == 'pc' ? (todayL: null, monthL: null) : linkLocal(s, now, startDay: LinkStore.cycleDay);
     final seen = LinkStore.seen(d.id);
     final online = errs[d.id] == null && seen > 0 && now.millisecondsSinceEpoch - seen < 5 * 60000;
     final miss = d.kind == 'pc' ? const <String>[] : linkPermMissing(s?['perm'] as Map?);
     final gb = LinkStore.limitGb(d.id);
-    final used = LinkStore.countMobileOnly(d.id) ? t.monthM : t.monthW + t.monthM;
+    final lu = linkLimitUsed(s, now, startDay: LinkStore.cycleDay, mobileOnly: LinkStore.countMobileOnly(d.id), pc: d.kind == 'pc'); // v1.0.80: الحد من غير «جوه البيت»
+    final used = lu.used;
     final lim = gb * 1024 * 1024 * 1024;
     return Card(
       child: InkWell(
@@ -37804,14 +37883,16 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
             ]),
             const SizedBox(height: 8),
             Row(children: [
-              Expanded(child: _num('النهارده', t.todayW, t.todayM, d.kind == 'pc')),
-              Expanded(child: _num(linkCycleLabel(now, LinkStore.cycleDay), t.monthW, t.monthM, d.kind == 'pc')),
+              Expanded(child: _num('النهارده', t.todayW, t.todayM, d.kind == 'pc', loc.todayL)),
+              Expanded(child: _num(linkCycleLabel(now, LinkStore.cycleDay), t.monthW, t.monthM, d.kind == 'pc', loc.monthL)),
             ]),
+            if (d.kind != 'pc' && loc.monthL == null && t.monthW > 0)
+              const Padding(padding: EdgeInsets.only(top: 4), child: Text('مش قادر أفصل «جوه البيت» على الجهاز ده (محتاج تفاصيل التطبيقات) — الواي فاي ظاهر كله', style: TextStyle(color: kMuted, fontSize: 11.5))),
             if (gb > 0) ...[
               const SizedBox(height: 8),
               LinearProgressIndicator(value: (used / lim).clamp(0, 1).toDouble(), color: used >= lim ? kBad : (used >= lim * 0.8 ? Colors.orange : kGold), backgroundColor: kSurface2),
               const SizedBox(height: 2),
-              Text('الحد: ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا', style: const TextStyle(color: kMuted, fontSize: 12)),
+              Text('الحد: ${fmtBytes(used)} من ${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} جيجا${lu.split ? '' : ' (محسوب بالواي فاي كله)'}', style: const TextStyle(color: kMuted, fontSize: 12)),
             ],
             if (LinkCut.isCut(d.id))
               Padding(
@@ -37834,11 +37915,16 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
     );
   }
 
-  Widget _num(String label, int w, int m, bool pc) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(label, style: const TextStyle(color: kMuted, fontSize: 12)),
-        Text(fmtBytes(w + m), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kGold)),
-        Text(pc ? 'كابل/واي فاي ${fmtBytes(w)}${m > 0 ? ' • مودم ${fmtBytes(m)}' : ''}' : 'واي فاي ${fmtBytes(w)} • باقة ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 11.5)),
-      ]);
+  // v1.0.80: الرقم الكبير = النت (تقريبي) — من غير «جوه البيت» (الريسيفر/الكاست/نقل الملفات) لو تفاصيل التطبيقات موجودة
+  Widget _num(String label, int w, int m, bool pc, [int? local]) {
+    final l = local == null ? 0 : min(local, w);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label, style: const TextStyle(color: kMuted, fontSize: 12)),
+      Text(fmtBytes(w - l + m), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kGold)),
+      Text(pc ? 'كابل/واي فاي ${fmtBytes(w)}${m > 0 ? ' • مودم ${fmtBytes(m)}' : ''}' : '${local == null ? 'واي فاي' : 'نت واي فاي ≈'} ${fmtBytes(w - l)} • خط الموبايل ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 11.5)),
+      if (!pc && l > 0) Text('جوه البيت ${fmtBytes(l)}', style: const TextStyle(color: kMuted, fontSize: 11.5)),
+    ]);
+  }
 }
 
 class LinkDevicePage extends StatefulWidget {
@@ -37901,6 +37987,9 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     return '${p[2]}/${p[1]}';
   }
 
+  /// v1.0.80: الجهاز ده بيبعت تفاصيل التطبيقات؟ (علشان الحد يفصل «جوه البيت»)
+  bool get _limSplit => linkLimitUsed(snap, DateTime.now(), startDay: LinkStore.cycleDay, pc: pc).split;
+
   Future<void> _limit() async {
     final c = TextEditingController(text: LinkStore.limitGb(d.id) > 0 ? LinkStore.limitGb(d.id).toString() : '');
     var mob = LinkStore.countMobileOnly(d.id);
@@ -37913,8 +38002,17 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
           content: Column(mainAxisSize: MainAxisSize.min, children: [
             TextField(controller: c, autofocus: true, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'كام جيجا في الشهر؟ (فاضي = من غير حد)')),
             if (!pc)
-              CheckboxListTile(contentPadding: EdgeInsets.zero, value: mob, onChanged: (v) => ss(() => mob = v ?? false), title: const Text('احسب الباقة بس (من غير الواي فاي)')),
+              CheckboxListTile(contentPadding: EdgeInsets.zero, value: mob, onChanged: (v) => ss(() => mob = v ?? false), title: const Text('احسب خط الموبايل بس (من غير الواي فاي)')),
             SwitchListTile(contentPadding: EdgeInsets.zero, value: cut, onChanged: (v) => ss(() => cut = v), title: const Text('اقطع النت لما يخلص الحد')),
+            if (!pc)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                    _limSplit
+                        ? 'الحد مبيحسبش «جوه البيت» (الريسيفر والكاست ونقل الملفات بين أجهزة البيت) — بيحسب النت بس.'
+                        : 'الجهاز ده مبيبعتش تفاصيل التطبيقات (Link قديم أو الصلاحية مقفولة) — فالحد هيتحسب بالواي فاي كله، ومعاه «جوه البيت».',
+                    style: TextStyle(color: _limSplit ? kMuted : Colors.orange, fontSize: 12.5, height: 1.5)),
+              ),
             Text(
                 cut
                     ? 'هيجيلك إشعار عند 80%، وعند 100% النت هيتقطع عنه من واي فاي البيت — بيتحظر على الراوتر والأكسس مع بعض، فلو اتنقل بينهم برضه مقطوع — ويرجع لوحده ${LinkStore.cycleDay == 1 ? 'أول الشهر' : 'يوم ${LinkStore.cycleDay} (بداية الباقة)'}.\n⚠ باقة الموبايل (بيانات الشريحة) مقدرش أقطعها — القطع على واي فاي البيت بس. (تجريبي)'
@@ -38010,6 +38108,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     final now = DateTime.now();
     final cd = LinkStore.cycleDay;
     final t = linkTotals(snap, now, startDay: cd);
+    final ({int? todayL, int? monthL}) loc = pc ? (todayL: null, monthL: null) : linkLocal(snap, now, startDay: cd);
     final perm = snap?['perm'] as Map?;
     final miss = pc ? const <String>[] : linkPermMissing(perm);
     final month = linkCycleRange(now, cd);
@@ -38044,9 +38143,17 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
               padding: const EdgeInsets.all(12),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Row(children: [
-                  Expanded(child: _big('النهارده', t.todayW, t.todayM)),
-                  Expanded(child: _big(linkCycleLabel(now, cd), t.monthW, t.monthM)),
+                  Expanded(child: _big('النهارده', t.todayW, t.todayM, loc.todayL)),
+                  Expanded(child: _big(linkCycleLabel(now, cd), t.monthW, t.monthM, loc.monthL)),
                 ]),
+                if (!pc)
+                  Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                          loc.monthL == null
+                              ? (t.monthW > 0 ? 'مش قادر أفصل «جوه البيت» هنا (محتاج تفاصيل التطبيقات) — الواي فاي ظاهر كله، وفيه الريسيفر والكاست ونقل الملفات.${LinkStore.limitGb(d.id) > 0 ? ' والحد الشهري بيتحسب بالواي فاي كله.' : ''}' : '')
+                              : 'الرقم الكبير = النت (تقريبي). «جوه البيت» = A2R Home وA2R-SAT وA2R Link (الريسيفر/الكاست/نقل الملفات) — مبياكلش من باقة النت، والحد الشهري مبيحسبوش. لو بتتفرج بمشغل تاني (زي VLC) بيتحسب نت.',
+                          style: const TextStyle(color: kMuted, fontSize: 11.5))),
                 if (lateStart)
                   Padding(padding: const EdgeInsets.only(top: 6), child: Text('الجهاز ده بيعد من وقت ما اتسطب (من ${_dayLabel(first)}) — اللي قبل كده مش محسوب', style: const TextStyle(color: Colors.orange, fontSize: 11.5))),
                 const SizedBox(height: 10),
@@ -38055,7 +38162,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                   const Spacer(),
                   _legend(kGold, pc ? 'كابل/واي فاي' : 'واي فاي'),
                   const SizedBox(width: 10),
-                  _legend(const Color(0xFF5AA9FF), pc ? 'مودم' : 'باقة'),
+                  _legend(const Color(0xFF5AA9FF), pc ? 'مودم' : 'خط الموبايل'),
                   const SizedBox(width: 6),
                   DropdownButton<int>(
                       value: chartDays,
@@ -38065,7 +38172,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                 ]),
                 LinkBarChart(data: linkDaily(snap, now, chartDays), selected: day, onTap: (k) => setState(() => day = day == k ? null : k)),
                 const SizedBox(height: 4),
-                Text('${perm?['mobileApps'] == false && !pc ? 'الباقة لكل تطبيق مش متاحة على الجهاز ده (بيظهر إجمالي الباقة بس). ' : ''}دوس على أي يوم في الرسم علشان تشوف تفاصيله.',
+                Text('${perm?['mobileApps'] == false && !pc ? 'خط الموبايل لكل تطبيق مش متاح على الجهاز ده (بيظهر إجمالي خط الموبايل بس). ' : ''}دوس على أي يوم في الرسم علشان تشوف تفاصيله.',
                     style: const TextStyle(color: kMuted, fontSize: 11.5)),
               ]),
             )),
@@ -38097,12 +38204,16 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
 
   Widget _legend(Color c, String l) => Row(mainAxisSize: MainAxisSize.min, children: [Container(width: 10, height: 10, decoration: BoxDecoration(color: c, borderRadius: BorderRadius.circular(3))), const SizedBox(width: 4), Text(l, style: const TextStyle(fontSize: 11.5, color: kMuted))]);
 
-  Widget _big(String label, int w, int m) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(label, style: const TextStyle(color: kMuted)),
-        Text(fmtBytes(w + m), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: kGold)),
-        Text('${pc ? 'كابل/واي فاي' : 'واي فاي'} ${fmtBytes(w)}', style: const TextStyle(color: kMuted, fontSize: 12)),
-        Text('${pc ? 'مودم' : 'باقة'} ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 12)),
-      ]);
+  Widget _big(String label, int w, int m, [int? local]) {
+    final l = local == null ? 0 : min(local, w);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label, style: const TextStyle(color: kMuted)),
+      Text(fmtBytes(w - l + m), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: kGold)),
+      Text('${pc ? 'كابل/واي فاي' : (local == null ? 'واي فاي' : 'نت واي فاي ≈')} ${fmtBytes(w - l)}', style: const TextStyle(color: kMuted, fontSize: 12)),
+      Text('${pc ? 'مودم' : 'خط الموبايل'} ${fmtBytes(m)}', style: const TextStyle(color: kMuted, fontSize: 12)),
+      if (!pc && l > 0) Text('جوه البيت ${fmtBytes(l)}', style: const TextStyle(color: kMuted, fontSize: 12)),
+    ]);
+  }
 
   List<Widget> _apps(({String from, String to}) month, bool byTime) {
     if (pc && !byTime) {
@@ -38146,7 +38257,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
               const SizedBox(height: 4),
               ClipRRect(borderRadius: BorderRadius.circular(4), child: LinearProgressIndicator(value: top <= 0 ? 0 : (byTime ? a.fg : a.w + a.m) / top, minHeight: 5, color: kGold, backgroundColor: kSurface2)),
               const SizedBox(height: 2),
-              Text(byTime ? (a.w + a.m > 0 ? 'استهلك ${fmtBytes(a.w + a.m)}' : '') : 'واي فاي ${fmtBytes(a.w)} • باقة ${fmtBytes(a.m)}${a.fg > 0 ? ' • ${linkDur(a.fg)} شاشة' : ''}',
+              Text(byTime ? (a.w + a.m > 0 ? 'استهلك ${fmtBytes(a.w + a.m)}' : '') : 'واي فاي ${fmtBytes(a.w)} • خط الموبايل ${fmtBytes(a.m)}${a.fg > 0 ? ' • ${linkDur(a.fg)} شاشة' : ''}${!pc && linkIsLocalPkg(a.pkg) ? ' • جوه البيت' : ''}',
                   style: const TextStyle(color: kMuted, fontSize: 11.5)),
             ]),
           ),
@@ -38733,7 +38844,7 @@ const List<BlockChip> kBlockChips = [
 
 /// تطبيقات A2R Link عمره ما يقفلها (حتى لو اتكتبت غلط) — الإعدادات، التليفون، الطوارئ، شاشة النظام، Link نفسه
 const Set<String> kBlockNeverApps = {
-  'com.a2r.link', 'com.a2r.home', 'android', 'com.android.settings', 'com.android.systemui', 'com.android.phone', 'com.android.dialer',
+  'com.a2r.link', 'com.a2r.home', 'com.a2r.a2r_home', 'android', 'com.android.settings', 'com.android.systemui', 'com.android.phone', 'com.android.dialer',
   'com.google.android.dialer', 'com.samsung.android.dialer', 'com.android.server.telecom', 'com.android.emergency', 'com.google.android.apps.safetyhub',
   'com.android.contacts', 'com.samsung.android.app.contacts', 'com.android.packageinstaller', 'com.google.android.packageinstaller',
   'com.android.launcher', 'com.android.launcher3', 'com.google.android.apps.nexuslauncher', 'com.sec.android.app.launcher', 'com.miui.home',
