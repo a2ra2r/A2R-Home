@@ -1661,6 +1661,20 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                   ]),
                   if (ns.line.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(ns.line, style: const TextStyle(fontSize: 13))),
                   if (ns.speed.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 2), child: Text(ns.speed, style: const TextStyle(fontSize: 13, color: kMuted))),
+                  // v1.0.82: سطر المتبقي من الباقة (+ متوسط المسموح في اليوم لحد التجديد)
+                  if (gb > 0 && qLim > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Builder(builder: (_) {
+                        final unit = Quota.fromRouter ? 1073741824 : 1e9;
+                        final left = (qLim - used) / unit;
+                        if (left <= 0) return Text('الباقة خلصت', style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: kBad));
+                        final perDay = days > 0 ? left / days : left;
+                        final ls = left.toStringAsFixed(left >= 10 ? 0 : 1);
+                        final ds = perDay.toStringAsFixed(perDay >= 10 ? 0 : 1);
+                        return Text('فاضل $ls جيجا${days > 1 ? ' • حوالي $ds جيجا في اليوم' : ''}', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: pct >= 0.95 ? kBad : kGold));
+                      }),
+                    ),
                   Padding(
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(gb > 0 ? (days <= 0 ? 'الباقة بتتجدد النهارده' : 'الباقة بتتجدد بعد $days ${days == 1 ? 'يوم' : (days <= 10 ? 'أيام' : 'يوم')}') : 'اكتب حجم الباقة علشان أحسبلك الباقي', style: const TextStyle(fontSize: 12.5, color: kMuted)),
