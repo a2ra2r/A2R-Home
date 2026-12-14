@@ -15,6 +15,7 @@
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe).
 """
+import errno
 import io
 import ipaddress
 import json
@@ -22,6 +23,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -31,11 +33,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote
 import urllib.request
 
-VERSION = "2.0.12"  # pc.yml بيكتب رقم البناء الحقيقي هنا (2.0.N) وقت البناء
+VERSION = "2.0.13"  # pc.yml بيكتب رقم البناء الحقيقي هنا (2.0.N) وقت البناء
 HTTP_PORT = 47800
 UDP_PORT = 47801
 IS_WIN = sys.platform == "win32"
-MAX_UPLOAD = 4 * 1024 * 1024 * 1024  # 4 جيجا
+# حد حجم الملف 1 تيرا (كان 4 جيجا وبيقطع أي ملف أكبر فورًا بـ bad_size من غير ما يقول ليه —
+# أيزو 8.43 جيجا اترفض عند 0 بايت). الحد الحقيقي عمليًا هو مساحة القرص، ودي بتتفحص قبل النقل
+# ولو مش كفاية الرد بيبقى disk_full بسبب واضح. البايتات بتتكتب حتت حتت، مش في الرام.
+MAX_UPLOAD = 1024 * 1024 * 1024 * 1024  # 1 تيرا
 
 # ---------------------------------------------------------------- منطق صافي (عليه اختبارات)
 
@@ -64,21 +69,70 @@ def safe_name(name):
     stem = name.split(".")[0].upper()
     if stem in _RESERVED:
         name = "_" + name
-    return name[:180]
+    if len(name) > 180:  # نقص من الاسم مش من الامتداد (كان ممكن يطير .iso)
+        stem2, ext = os.path.splitext(name)
+        name = stem2[:180 - len(ext)] + ext if 0 < len(ext) < 20 else name[:180]
+    return name
 
 
 def unique_path(folder, name):
     """لو الاسم موجود: name (1).ext ، name (2).ext ..."""
     p = os.path.join(folder, name)
-    if not os.path.exists(p):
+    if not os.path.exists(p) and not os.path.exists(p + ".part"):
         return p
     stem, ext = os.path.splitext(name)
     i = 1
     while True:
         p = os.path.join(folder, "%s (%d)%s" % (stem, i, ext))
-        if not os.path.exists(p):
+        if not os.path.exists(p) and not os.path.exists(p + ".part"):
             return p
         i += 1
+
+
+def free_space(path):
+    """المساحة الفاضية على قرص فولدر الحفظ. None = معرفناش (ساعتها منمنعش النقل)."""
+    p = os.path.abspath(path or ".")
+    while not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return None
+
+
+def disk_full_body(need, path):
+    """لو اللي فاضل من الملف مش هيكفيه القرص: جسم رد صادق بسبب واضح، وإلا None.
+    need = البايتات اللي لسه هتتكتب فعلًا (بعد خصم اللي وصل قبل كده في الاستكمال)."""
+    free = free_space(path)
+    if free is None or need <= free:
+        return None
+    return {"error": "disk_full", "need": int(need), "free": int(free),
+            "why": "مفيش مساحة كفاية على الكمبيوتر: محتاج %s والفاضي %s — فضّي مساحة وجرّب تاني"
+                   % (fmt_size(need), fmt_size(free))}
+
+
+def tune_data_socket(sock):
+    """بفرات كبيرة + من غير تأخير Nagle على اتصال نقل الملفات."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def write_error_body(e):
+    """خطأ كتابة أثناء الاستقبال → (كود، جسم) بسبب يفهمه اللي بيبعت، مش save_failed صامتة."""
+    if getattr(e, "errno", None) == errno.ENOSPC:
+        return 507, {"error": "disk_full",
+                     "why": "القرص اتملى أثناء النقل — فضّي مساحة وجرّب تاني (اللي وصل محفوظ وهيكمل من مكانه في نقل Link)"}
+    if getattr(e, "errno", None) == errno.EFBIG:
+        return 507, {"error": "file_too_large_for_disk",
+                     "why": "القرص اللي بيتحفظ عليه مبيقبلش ملفات بالحجم ده (غالبًا FAT32 وحدّه 4 جيجا) — انقل فولدر الحفظ لقرص NTFS"}
+    return 500, {"error": "save_failed", "why": "الكمبيوتر مقدرش يحفظ الملف: %s" % str(e)[:160]}
 
 
 def inside(base, path):
@@ -1005,6 +1059,8 @@ class Inbox:
                 return
             it["got"] = int(got)
             now = self.now()
+            if now - it["_lt"] < 0.25 and got < it["size"]:
+                return  # تحديث الواجهة/السرعة 4 مرات في الثانية كفاية
             dt = now - it["_lt"]
             if dt >= 0.5:
                 inst = max(0.0, (got - it["_lg"]) / dt)
@@ -1035,6 +1091,7 @@ class Inbox:
 
 
 _INBOX = None
+_UPLOAD_LOCK = threading.Lock()  # حجز اسم الملف اللي بيترفع من A2R Home
 
 
 def inbox():
@@ -1075,9 +1132,11 @@ X2_CAPS = "multi,cancel,resume,folder,trust,queue"
 LINK_UDP = 47811
 LINK_HTTP = 47810
 X2_MAX_FILES = 2000
-X2_MAX_FILE = 8 * 1024 * 1024 * 1024
+# حد حجم الملف 1 تيرا (كان 8 جيجا — أيزو 8.43 جيجا كان بيترفض في الـ offer قبل ما يظهر
+# شباك القبول أصلًا، والموبايل يقول «اتقطع» عند 0 بايت). الحد العملي هو مساحة القرص.
+X2_MAX_FILE = 1024 * 1024 * 1024 * 1024  # 1 تيرا
 X2_MAX_BODY = 512 * 1024
-X2_ASK_S = 100.0
+X2_ASK_S = 300.0  # 5 دقايق لقبول الطلب (كانت 100 ثانية) — والعد التنازلي باين في الشباك، وانتهاؤه بيطلع إشعار
 X2_QUEUE_S = 600.0
 X2_IDLE_S = 1800.0
 X2_GONE_S = 30.0
@@ -1247,7 +1306,7 @@ class X2DirStore:
             except Exception:
                 pass
         p = self._pp(pk)
-        fh = open(p, "r+b" if os.path.exists(p) else "w+b")
+        fh = open(p, "r+b" if os.path.exists(p) else "w+b", buffering=1024 * 1024)
         fh.truncate(off)
         fh.seek(off)
         return fh
@@ -1332,7 +1391,8 @@ class X2Recv:
             except (TypeError, ValueError):
                 return 400, {"error": "bad_size"}
             if s < 0 or s > X2_MAX_FILE:
-                return 400, {"error": "bad_size"}
+                return 400, {"error": "bad_size",
+                             "why": "حجم الملف أكبر من الحد المسموح (1 تيرا)" if s > X2_MAX_FILE else "حجم ملف غلط في الطلب"}
             r = x2_rel(str(f.get("r") or ""))
             if r is None:
                 return 400, {"error": "bad_path"}
@@ -1346,6 +1406,12 @@ class X2Recv:
             seen.add(pk)
             xf.pk = pk
             files.append(xf)
+        # مساحة القرص قبل شباك القبول: لو مش هتكفي نقولها صريحة بدل ما النقل يبدأ ويتقطع في النص.
+        # اللي وصل قبل كده (.part) مش بيتحسب — الاستكمال محتاج اللي فاضل بس.
+        need = sum(max(0, f.s - min(f.s, max(0, self.store.part_size(f.pk)))) for f in files)
+        full = disk_full_body(need, getattr(self.store, "base", RECV_DIR))
+        if full:
+            return 507, full
         now = self.now()
         o = X2In(x2_hex(6), x2_hex(12), x2_hex(16), fid, x2_from(str(j.get("from") or "")), ip, files, now)
         tt = str(j.get("tt") or "")
@@ -1449,7 +1515,12 @@ class X2Recv:
         if length < 0 or off + length > f.s:
             return 400, {"error": "bad_length"}
         if not self.store.can_write():
-            return 403, {"error": "no_storage_perm"}
+            return 403, {"error": "no_storage_perm", "why": "الكمبيوتر مقدرش يكتب في فولدر الحفظ"}
+        full = disk_full_body(length, getattr(self.store, "base", RECV_DIR))
+        if full:
+            o.why = "disk_full"
+            full["have"] = f.have
+            return 507, full
         with self.lock:
             if o.busy:
                 return 409, {"error": "busy"}
@@ -1466,7 +1537,7 @@ class X2Recv:
             while got < length:
                 if o.cancel_flag:
                     raise IOError("cancelled")
-                b = rfile.read(min(65536, length - got))
+                b = rfile.read(min(1024 * 1024, length - got))
                 if not b:
                     break
                 out.write(b)
@@ -1480,8 +1551,12 @@ class X2Recv:
             out.close()
             out = None
             if got < length:
-                return 400, {"error": "short"}
+                return 400, {"error": "short", "have": f.have,
+                             "why": "النقل اتقطع — وصل %s من %s وهيكمل من مكانه" % (fmt_size(f.have), fmt_size(f.s))}
             if f.have == f.s:
+                if self.store.part_size(f.pk) != f.s:
+                    return 500, {"error": "save_failed", "have": f.have,
+                                 "why": "الحجم اللي على القرص مش زي اللي اتبعت — جرّب تاني"}
                 nm, p = self.store.finish(f.pk, f)
                 f.saved, f.path, f.done = nm, p, True
                 if all(x.done for x in o.files):
@@ -1490,7 +1565,7 @@ class X2Recv:
                     self.on_done(o)
             o.rate(self.now())
             return 200, {"ok": True, "have": f.have, "done": f.done, "name": f.saved}
-        except Exception:
+        except Exception as e:
             try:
                 if out:
                     out.close()
@@ -1498,7 +1573,12 @@ class X2Recv:
                 pass
             if o.cancel_flag:
                 return 409, {"error": "state", "state": "cancelled"}
-            return 500, {"error": "save_failed"}
+            # خطأ كتابة (قرص اتملى مثلًا): الـ .part يفضل زي ما هو علشان الاستكمال، والسبب يرجع صريح
+            code, body = write_error_body(e)
+            if code == 507:
+                o.why = body["error"]
+            body["have"] = f.have
+            return code, body
         finally:
             o.busy = False
             if o.cancel_flag:
@@ -1757,7 +1837,8 @@ class X2Job:
             self.v1 = True
             return self._v1()
         if r[0] != 200:
-            self.state, self.err = "failed", ("queue_full" if r[0] == 503 else "offer_%d" % r[0])
+            self.state = "failed"
+            self.err = r[1].get("why") or r[1].get("error") or ("queue_full" if r[0] == 503 else "offer_%d" % r[0])
             return
         self._oid, self._opk = r[1].get("id", ""), r[1].get("pk", "")
         self.state = "waiting"
@@ -1895,11 +1976,13 @@ class X2Job:
             c.putheader("Content-Type", "application/octet-stream")
             c.putheader("Content-Length", str(n))
             c.endheaders()
+            if c.sock:
+                tune_data_socket(c.sock)
             left = n
             while left > 0:
                 if self._cancel:
                     raise IOError("cancelled")
-                b = fh.read(min(65536, left))
+                b = fh.read(min(1024 * 1024, left))
                 if not b:
                     self.err = "file_changed"
                     return "fatal"
@@ -1922,6 +2005,9 @@ class X2Job:
                 return "retry"
             if r.status == 409:
                 return "retry"
+            if r.status == 507 or j.get("error") in ("disk_full", "file_too_large_for_disk"):
+                self.err = self.ferr[i] = j.get("why") or "disk_full"
+                return "fatal"
             if r.status == 403 and j.get("error") == "no_storage_perm":
                 self.err = self.ferr[i] = "no_storage_perm"
                 return "fatal"
@@ -1979,7 +2065,7 @@ class X2Job:
                     while tot < s.s:
                         if self._cancel:
                             raise IOError("cancelled")
-                        b = fh.read(min(65536, s.s - tot))
+                        b = fh.read(min(1024 * 1024, s.s - tot))
                         if not b:
                             raise IOError("file_shrank")
                         c.send(b)
@@ -2119,6 +2205,11 @@ class X2:
             if o.state == "done":
                 log("وصل %d ملف من «%s» ✓" % (n, o.frm))
                 State.toasts.put(("وصل من «%s»" % o.frm, "%d ملف في Downloads\\A2R" % n))
+            elif o.state == "expired" and not o.start_at:
+                # طلب القبول خلص من غير رد (أو اللي بيبعت مشي) — مكانش بيطلع أي تنبيه قبل كده
+                why = "محدش رد على طلب القبول" if o.why == "no_answer" else "الجهاز اللي بيبعت مبقاش بيرد"
+                log("طلب نقل من «%s» انتهى: %s (%s)" % (o.frm, why, fmt_size(o.total)))
+                State.toasts.put(("طلب نقل من «%s» انتهى" % o.frm, why + " — خليه يبعت تاني واقبل من الشباك"))
             elif o.state in ("cancelled", "failed", "expired") and o.start_at:
                 log("النقل من «%s» وقف (%s) — وصل %d من %d" % (o.frm, o.state, n, len(o.files)))
                 State.toasts.put(("النقل من «%s» مكمّلش" % o.frm, "وصل %d من %d ملف" % (n, len(o.files))))
@@ -2573,6 +2664,8 @@ def queue_paths(outbox, paths, target="*", on_err=None):
 class Handler(BaseHTTPRequestHandler):
     server_version = "A2R-PC/" + VERSION
     protocol_version = "HTTP/1.1"
+    rbufsize = 1024 * 1024  # الافتراضي 8 كيلو — بيخنق استقبال الملفات الكبيرة
+    wbufsize = 1024 * 1024
 
     def log_message(self, fmt, *args):
         pass
@@ -2637,6 +2730,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(60)
             except Exception:
                 pass
+            tune_data_socket(self.connection)
         try:
             r = x2_route(X2.recv, self.command, u.path, q, n, self.rfile, ip)
         except Exception:
@@ -2644,6 +2738,10 @@ class Handler(BaseHTTPRequestHandler):
         if r is None:
             self._json(404, {"error": "no_route"})
         else:
+            if r[0] >= 400 and u.path in ("/x2/offer", "/x2/data") and r[1].get("why"):
+                # الرفض مكانش بيبان على الكمبيوتر خالص — الموبايل بس يقول «اتقطع»
+                log("نقل Link اترفض/وقف: " + str(r[1]["why"]))
+                State.toasts.put(("النقل مكمّلش", str(r[1]["why"])))
             self._json(r[0], r[1])
         return True
 
@@ -2659,7 +2757,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, x2_hello())
             if u.path == "/info":
                 x0, y0, w, h = screen_rect()
-                return self._json(200, {"name": socket.gethostname(), "w": w, "h": h, "v": VERSION, "recv": RECV_DIR, "home": HOME, "macs": pc_macs(),
+                return self._json(200, {"name": socket.gethostname(), "w": w, "h": h, "v": VERSION, "recv": RECV_DIR, "disk_free": free_space(RECV_DIR), "home": HOME, "macs": pc_macs(),
                                         "mons": GRAB.monitors(), "admin": SELF_ADMIN})
             if u.path == "/sysinfo":
                 return self._json(200, sysinfo())
@@ -2871,38 +2969,70 @@ class Handler(BaseHTTPRequestHandler):
                     log("الموبايل مقدرش يحفظ %s: %s" % (it["name"], d.get("err") or ""))
                 return self._json(200, {"ok": True})
             if u.path == "/upload":
-                n = int(self.headers.get("Content-Length") or 0)
-                if n <= 0 or n > MAX_UPLOAD:
-                    return self._json(400, {"error": "bad_size"})
+                # حد الملف 1 تيرا، والحد العملي مساحة القرص. البايتات بتتكتب حتت حتت على طول.
+                try:
+                    n = int(self.headers.get("Content-Length"))
+                except (TypeError, ValueError):
+                    log("رفع من الموبايل اترفض: مفيش حجم ملف في الطلب")
+                    return self._json(411, {"error": "bad_length", "why": "الطلب جاي من غير حجم الملف"})
+                if n < 0:
+                    return self._json(400, {"error": "bad_length", "why": "حجم الملف في الطلب غلط"})
+                if n > MAX_UPLOAD:
+                    log("رفع من الموبايل اترفض: الملف أكبر من 1 تيرا")
+                    return self._json(413, {"error": "bad_size", "why": "حجم الملف أكبر من الحد المسموح (1 تيرا)"})
                 os.makedirs(RECV_DIR, exist_ok=True)
-                dst = unique_path(RECV_DIR, safe_name(q.get("name", "file")))
-                part = dst + ".part"
+                with _UPLOAD_LOCK:  # رفعين بنفس الاسم في نفس الوقت ميكتبوش فوق بعض
+                    dst = unique_path(RECV_DIR, safe_name(q.get("name", "file")))
+                    part = dst + ".part"
+                    open(part, "wb").close()  # حجز الاسم لحد ما يخلص
                 frm = State.pairing.tokens.get(self._tok(), "الموبايل")
                 iid = inbox().start(os.path.basename(dst), n, frm)
+                full = disk_full_body(n, RECV_DIR)
+                if full:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    inbox().finish(iid, False, full["why"])
+                    log("استقبال %s اترفض: %s" % (os.path.basename(dst), full["why"]))
+                    State.toasts.put(("الاستقبال مكمّلش", full["why"]))
+                    return self._json(507, full)
                 log("بيستلم من «%s»: %s (%s)" % (frm, os.path.basename(dst), fmt_size(n)))
                 State.toasts.put(("بيستلم من «%s»" % frm, "%s (%s)" % (os.path.basename(dst), fmt_size(n))))
-                left = n
                 try:
-                    with open(part, "wb") as f:
+                    self.connection.settimeout(60)  # سكوت 60 ثانية = اتقطع، مش تعليق للأبد
+                except Exception:
+                    pass
+                tune_data_socket(self.connection)
+                left, werr = n, None
+                try:
+                    with open(part, "wb", buffering=1024 * 1024) as f:
                         while left > 0:
-                            b = self.rfile.read(min(256 * 1024, left))
+                            b = self.rfile.read(min(1024 * 1024, left))
                             if not b:
                                 break
                             f.write(b)
                             left -= len(b)
                             inbox().progress(iid, n - left)
-                except Exception:
-                    left = left or 1
+                except OSError as e:
+                    werr = e
                 # تأكيد صادق: الحجم اللي على القرص لازم يساوي اللي اتبعت (البروتوكول مفيهوش هاش)
-                if left or not os.path.exists(part) or os.path.getsize(part) != n:
+                if werr is not None or left or not os.path.exists(part) or os.path.getsize(part) != n:
                     try:
                         os.remove(part)
                     except OSError:
                         pass
-                    inbox().finish(iid, False, "النقل اتقطع — وصل %s من %s" % (fmt_size(n - left), fmt_size(n)))
-                    log("استقبال %s مكمّلش — وصل %s من %s" % (os.path.basename(dst), fmt_size(n - left), fmt_size(n)))
-                    State.toasts.put(("الاستقبال مكمّلش", os.path.basename(dst)))
-                    return self._json(400, {"error": "incomplete"})
+                    if werr is not None and not isinstance(werr, (TimeoutError, ConnectionError)):
+                        code, body = write_error_body(werr)
+                    else:
+                        code = 400
+                        body = {"error": "incomplete",
+                                "why": "النقل اتقطع — وصل %s من %s" % (fmt_size(n - left), fmt_size(n))}
+                    body["got"], body["size"] = n - left, n
+                    inbox().finish(iid, False, body["why"])
+                    log("استقبال %s مكمّلش: %s" % (os.path.basename(dst), body["why"]))
+                    State.toasts.put(("الاستقبال مكمّلش", body["why"]))
+                    return self._json(code, body)
                 os.replace(part, dst)
                 inbox().finish(iid, True)
                 log("وصل من الموبايل: " + os.path.basename(dst))
@@ -3955,6 +4085,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             sz.setStyleSheet("color:%s; font-size:22px; font-weight:700;" % GOLD)
             sz.setAlignment(Qt.AlignCenter)
             v.addWidget(sz)
+            free = free_space(RECV_DIR)
+            if free is not None:
+                fl = QtWidgets.QLabel("الفاضي على القرص: %s" % fmt_size(free)
+                                      + (" — مش هيكفي!" if o.total > free else ""))
+                fl.setObjectName("muted")
+                fl.setAlignment(Qt.AlignCenter)
+                if o.total > free:
+                    fl.setStyleSheet("color:#FF8A7A;")
+                v.addWidget(fl)
             card = QtWidgets.QFrame()
             card.setObjectName("card")
             cl = QtWidgets.QVBoxLayout(card)
@@ -4388,7 +4527,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             elif x2o:
                 self.in_bar.setValue(int(1000 * x2o.got() / max(1, x2o.total)))
                 self.in_bar.setVisible(True)
-                self.in_l.setText("")
+                cur = next((f.n for f in x2o.files if not f.done), "")
+                pct = int(x2o.got() * 100 / x2o.total) if x2o.total else 0
+                self.in_l.setText("⬇ بيستقبل من «%s»: %s — %d%% (%s من %s) • %s/s • فاضل %s"
+                                  % (x2o.frm, cur, pct, fmt_size(x2o.got()), fmt_size(x2o.total),
+                                     fmt_size(x2o.speed), _fmt_eta(x2o.eta())))
             elif items:
                 last = items[0]
                 self.in_bar.setVisible(False)
@@ -4838,8 +4981,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             d.activateWindow()
         win.refresh()
         act = next((x for x in inbox().snapshot() if x["state"] == "receiving"), None)
+        x2act = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted" and o.start_at), None)
         if act:
             tray.setToolTip("A2R PC — بيستلم %s: %d%%" % (act["name"], int(act["got"] * 100 / max(1, act["size"]))))
+        elif x2act:
+            cur = next((f.n for f in x2act.files if not f.done), "")
+            tray.setToolTip("A2R PC — بيستقبل %s: %d%%" % (cur, int(x2act.got() * 100 / max(1, x2act.total))))
         else:
             u = Updater.snapshot()
             tray.setToolTip("A2R PC — في تحديث جديد v%s" % u["avail"]["version"] if u["avail"] else "A2R PC — شغال")
