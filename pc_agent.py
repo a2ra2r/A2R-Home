@@ -29,8 +29,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote
+import urllib.request
 
-VERSION = "2.0.10"  # pc.yml بيكتب رقم البناء الحقيقي هنا (2.0.N) وقت البناء
+VERSION = "2.0.12"  # pc.yml بيكتب رقم البناء الحقيقي هنا (2.0.N) وقت البناء
 HTTP_PORT = 47800
 UDP_PORT = 47801
 IS_WIN = sys.platform == "win32"
@@ -969,6 +970,78 @@ def save_tokens(t):
         os.replace(tmp, TOKENS_FILE)
     except Exception:
         pass
+
+
+
+class Inbox:
+    """اللي جاي من A2R Home بـ /upload — علشان الشباك يورّي تقدّم الاستقبال (اسم/%/سرعة/فاضل)
+    بدل ما كان صامت لحد ما يخلص. آخر 6 بس."""
+
+    def __init__(self, now=time.time):
+        self.now = now
+        self.lock = threading.Lock()
+        self.items = []
+        self.seq = 0
+        self.changed = 0
+
+    def start(self, name, size, frm):
+        with self.lock:
+            self.seq += 1
+            it = {"id": self.seq, "name": name, "size": int(size), "got": 0, "from": frm or "الموبايل",
+                  "state": "receiving", "err": "", "t0": self.now(), "speed": 0.0,
+                  "_lt": self.now(), "_lg": 0, "done_at": 0.0}
+            self.items.append(it)
+            del self.items[:-6]
+            self.changed += 1
+            return it["id"]
+
+    def _get(self, iid):
+        return next((x for x in self.items if x["id"] == iid), None)
+
+    def progress(self, iid, got):
+        with self.lock:
+            it = self._get(iid)
+            if not it or it["state"] != "receiving":
+                return
+            it["got"] = int(got)
+            now = self.now()
+            dt = now - it["_lt"]
+            if dt >= 0.5:
+                inst = max(0.0, (got - it["_lg"]) / dt)
+                it["speed"] = inst if it["speed"] <= 0 else it["speed"] * 0.6 + inst * 0.4
+                it["_lt"], it["_lg"] = now, got
+            self.changed += 1
+
+    def finish(self, iid, ok, err=""):
+        with self.lock:
+            it = self._get(iid)
+            if not it:
+                return
+            it["state"] = "done" if ok else "failed"
+            it["err"] = err
+            if ok:
+                it["got"] = it["size"]
+            it["done_at"] = self.now()
+            self.changed += 1
+
+    def snapshot(self):
+        with self.lock:
+            out = []
+            for it in reversed(self.items):
+                d = {k: v for k, v in it.items() if not k.startswith("_")}
+                d["eta"] = int((d["size"] - d["got"]) / d["speed"]) if d["speed"] > 1 and d["state"] == "receiving" else -1
+                out.append(d)
+            return out
+
+
+_INBOX = None
+
+
+def inbox():
+    global _INBOX
+    if _INBOX is None:
+        _INBOX = Inbox()
+    return _INBOX
 
 
 class State:
@@ -2048,6 +2121,7 @@ class X2:
                 State.toasts.put(("وصل من «%s»" % o.frm, "%d ملف في Downloads\\A2R" % n))
             elif o.state in ("cancelled", "failed", "expired") and o.start_at:
                 log("النقل من «%s» وقف (%s) — وصل %d من %d" % (o.frm, o.state, n, len(o.files)))
+                State.toasts.put(("النقل من «%s» مكمّلش" % o.frm, "وصل %d من %d ملف" % (n, len(o.files))))
             cls.changed += 1
 
         def on_change():
@@ -2101,14 +2175,34 @@ def x2_hello():
 
 
 def x2_udp_loop():
-    """بيرد على رادار A2R Link («A2R-LINK?» على 47811) — شبكة البيت بس"""
+    """بيرد على رادار A2R Link («A2R-LINK?» على 47811) + بيعلن عن نفسه كل 5 ثواني (broadcast)
+    علشان Link يسجّله حتى لو طلب البحث اتفلتر في الطريق — شبكة البيت بس."""
     while True:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             s.bind(("", LINK_UDP))
+            s.settimeout(1.0)
+            last_ann = 0.0
             while True:
-                data, addr = s.recvfrom(256)
+                if time.time() - last_ann >= 5.0:
+                    last_ann = time.time()
+                    msg = json.dumps(x2_hello(), ensure_ascii=False).encode("utf-8")
+                    targets = {"255.255.255.255"}
+                    for ip in local_ips():
+                        q = ip.split(".")
+                        if len(q) == 4:
+                            targets.add(".".join(q[:3]) + ".255")
+                    for t in targets:
+                        try:
+                            s.sendto(msg, (t, LINK_UDP))
+                        except OSError:
+                            pass
+                try:
+                    data, addr = s.recvfrom(256)
+                except socket.timeout:
+                    continue
                 if data.strip() == LINK_MAGIC and is_lan(addr[0]):
                     s.sendto(json.dumps(x2_hello(), ensure_ascii=False).encode("utf-8"), addr)
         except Exception:
@@ -2783,21 +2877,37 @@ class Handler(BaseHTTPRequestHandler):
                 os.makedirs(RECV_DIR, exist_ok=True)
                 dst = unique_path(RECV_DIR, safe_name(q.get("name", "file")))
                 part = dst + ".part"
+                frm = State.pairing.tokens.get(self._tok(), "الموبايل")
+                iid = inbox().start(os.path.basename(dst), n, frm)
+                log("بيستلم من «%s»: %s (%s)" % (frm, os.path.basename(dst), fmt_size(n)))
+                State.toasts.put(("بيستلم من «%s»" % frm, "%s (%s)" % (os.path.basename(dst), fmt_size(n))))
                 left = n
-                with open(part, "wb") as f:
-                    while left > 0:
-                        b = self.rfile.read(min(256 * 1024, left))
-                        if not b:
-                            break
-                        f.write(b)
-                        left -= len(b)
-                if left:
-                    os.remove(part)
+                try:
+                    with open(part, "wb") as f:
+                        while left > 0:
+                            b = self.rfile.read(min(256 * 1024, left))
+                            if not b:
+                                break
+                            f.write(b)
+                            left -= len(b)
+                            inbox().progress(iid, n - left)
+                except Exception:
+                    left = left or 1
+                # تأكيد صادق: الحجم اللي على القرص لازم يساوي اللي اتبعت (البروتوكول مفيهوش هاش)
+                if left or not os.path.exists(part) or os.path.getsize(part) != n:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    inbox().finish(iid, False, "النقل اتقطع — وصل %s من %s" % (fmt_size(n - left), fmt_size(n)))
+                    log("استقبال %s مكمّلش — وصل %s من %s" % (os.path.basename(dst), fmt_size(n - left), fmt_size(n)))
+                    State.toasts.put(("الاستقبال مكمّلش", os.path.basename(dst)))
                     return self._json(400, {"error": "incomplete"})
                 os.replace(part, dst)
+                inbox().finish(iid, True)
                 log("وصل من الموبايل: " + os.path.basename(dst))
-                State.toasts.put(("وصل من الموبايل", os.path.basename(dst)))
-                return self._json(200, {"ok": True, "path": dst})
+                State.toasts.put(("وصل من الموبايل ✓", os.path.basename(dst)))
+                return self._json(200, {"ok": True, "path": dst, "size": n})
             self._json(404, {"error": "no_route"})
         except ValueError as e:
             self._json(400, {"error": str(e)})
@@ -3180,14 +3290,23 @@ def firewall_cmd(exe):
     return " & ".join(parts)
 
 
+def firewall_rule_ok(text, exe):
+    """القاعدة سليمة بس لو فيها البورتات التلاتة ومسار البرنامج الحالي نفسه —
+    لو الـ exe اتنقل/اتحدّث لمكان تاني القاعدة القديمة بتشاور على مكان فاضي وويندوز بيمنع
+    من غير ما يبان (كان بيقول «مسموح ✓» والكمبيوتر مش ظاهر في Link)."""
+    t = (text or "").lower().replace("/", "\\")
+    if not all(str(port) in t for port in (HTTP_PORT, UDP_PORT, LINK_UDP)):
+        return False
+    return (exe or "").lower().replace("/", "\\") in t
+
+
 def firewall_ok():
     if not IS_WIN:
         return None
     try:
-        r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + FW_RULE], capture_output=True,
-                           timeout=10, creationflags=0x08000000)
-        # نقل Link: القاعدة القديمة (من غير 47811) = لازم تتظبط تاني علشان موبايلات A2R Link تشوف الكمبيوتر
-        return r.returncode == 0 and str(LINK_UDP).encode() in (r.stdout or b"")
+        r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + FW_RULE, "verbose"],
+                           capture_output=True, timeout=10, creationflags=0x08000000)
+        return r.returncode == 0 and firewall_rule_ok((r.stdout or b"").decode("utf-8", "ignore"), exe_path())
     except Exception:
         return None
 
@@ -3228,6 +3347,238 @@ def startup_set(on):
                 winreg.DeleteValue(k, RUN_NAME)
             except OSError:
                 pass
+
+
+
+# ---------------------------------------------------------------- التحديث التلقائي (GitHub Releases pc-v*)
+# بيشيك على آخر إصدار pc-v* في a2ra2r/A2R-Home أول ما يفتح وكل 6 ساعات، ويورّي «في تحديث جديد».
+# التنزيل بيكمّل من مكانه وبيتأكد من الحجم (+ sha256 لو الريليز مديه). التركيب: مساعد صغير بيستنى
+# البرنامج يقفل، يبدّل الـ exe (الإعدادات والربط في APPDATA مش بيتلمسوا)، ويشغّل الجديد؛
+# لو الجديد مفتحش في 30 ثانية (مكتبش علامة «اشتغلت») بيرجّع القديم لوحده.
+UPDATE_REPO = "a2ra2r/A2R-Home"
+UPDATE_DIR = os.path.join(APP_DIR, "update")
+UPDATE_PENDING = os.path.join(UPDATE_DIR, "pending.json")
+UPDATE_OK = os.path.join(UPDATE_DIR, "started.ok")
+
+
+def parse_version(v):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def pick_pc_release(releases, current=VERSION):
+    """من رد GitHub releases: أحدث pc-vX.Y.Z أكبر من الحالي وفيه A2R-PC.exe. None لو مفيش."""
+    cur = parse_version(current) or (0, 0, 0)
+    best = None
+    for r in releases or []:
+        if not isinstance(r, dict) or r.get("draft"):
+            continue
+        m = re.fullmatch(r"pc-v(\d+\.\d+\.\d+)", str(r.get("tag_name") or ""))
+        if not m:
+            continue
+        ver = parse_version(m.group(1))
+        if not ver or ver <= cur or (best and ver <= best[0]):
+            continue
+        for a in r.get("assets") or []:
+            if not isinstance(a, dict) or a.get("name") != "A2R-PC.exe":
+                continue
+            url = str(a.get("browser_download_url") or "")
+            size = int(a.get("size") or 0)
+            if size <= 0 or not url.startswith("https://github.com/" + UPDATE_REPO + "/releases/download/"):
+                continue
+            digest = str(a.get("digest") or "")
+            best = (ver, {"version": m.group(1), "url": url, "size": size,
+                          "sha256": digest[7:].lower() if digest.startswith("sha256:") else ""})
+    return best[1] if best else None
+
+
+def update_helper_bat(exe, new_exe, pid, ok_file):
+    """نص المساعد اللي بيبدّل الـ exe بعد ما البرنامج يقفل وبيرجّع القديم لو الجديد مفتحش."""
+    esc = lambda x: str(x).replace("%", "%%")
+    lines = [
+        "@echo off",
+        "setlocal",
+        'set "EXE=' + esc(exe) + '"',
+        'set "NEW=' + esc(new_exe) + '"',
+        'set "OK=' + esc(ok_file) + '"',
+        'set "BAK=%EXE%.bak"',
+        ":wait",
+        'tasklist /FI "PID eq %d" 2>nul | find "%d" >nul && (timeout /t 1 /nobreak >nul & goto wait)' % (pid, pid),
+        'copy /Y "%EXE%" "%BAK%" >nul',
+        'del "%OK%" 2>nul',
+        'copy /Y "%NEW%" "%EXE%" >nul || goto rollback',
+        'start "" "%EXE%"',
+        "set /a n=0",
+        ":check",
+        'if exist "%OK%" goto done',
+        "timeout /t 1 /nobreak >nul",
+        "set /a n+=1",
+        "if %n% LSS 30 goto check",
+        'taskkill /IM "' + esc(os.path.basename(exe)) + '" /F >nul 2>nul',
+        "timeout /t 2 /nobreak >nul",
+        ":rollback",
+        'copy /Y "%BAK%" "%EXE%" >nul',
+        'start "" "%EXE%"',
+        ":done",
+        'del "%BAK%" 2>nul',
+        'del "%NEW%" 2>nul',
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def update_mark_started():
+    """أول ما النسخة الجديدة تفتح وتشغّل خدماتها: علامة للمساعد إن التحديث نجح.
+    لو اللي فتح هو القديم (بعد رجوع): بنمسح الانتظار وبس."""
+    try:
+        with open(UPDATE_PENDING, "r", encoding="utf-8") as f:
+            pend = json.load(f)
+    except Exception:
+        return
+    try:
+        if parse_version(pend.get("version")) == parse_version(VERSION):
+            os.makedirs(UPDATE_DIR, exist_ok=True)
+            with open(UPDATE_OK, "w", encoding="utf-8") as f:
+                f.write(VERSION)
+            State.toasts.put(("اتحدّث ✓", "A2R PC بقى v" + VERSION))
+            log("التحديث لـ v%s نجح ✓" % VERSION)
+        os.remove(UPDATE_PENDING)
+    except Exception:
+        pass
+
+
+class Updater:
+    lock = threading.Lock()
+    avail = None        # {version,url,size,sha256}
+    state = "idle"      # idle|checking|downloading|ready|failed
+    got = 0
+    speed = 0.0
+    err = ""
+    ready_path = ""
+    _told = ""
+
+    @classmethod
+    def snapshot(cls):
+        with cls.lock:
+            return {"avail": dict(cls.avail) if cls.avail else None, "state": cls.state,
+                    "got": cls.got, "speed": cls.speed, "err": cls.err}
+
+    @classmethod
+    def check(cls, opener=None):
+        with cls.lock:
+            if cls.state in ("checking", "downloading"):
+                return cls.avail
+            cls.state = "checking"
+        try:
+            req = urllib.request.Request(
+                "https://api.github.com/repos/%s/releases?per_page=30" % UPDATE_REPO,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "A2R-PC/" + VERSION})
+            with (opener or urllib.request.urlopen)(req, timeout=20) as r:
+                releases = json.loads(r.read().decode("utf-8"))
+            found = pick_pc_release(releases)
+        except Exception:
+            found = None
+        with cls.lock:
+            cls.state = "idle" if cls.state == "checking" else cls.state
+            if found:
+                cls.avail = found
+                if cls._told != found["version"]:
+                    cls._told = found["version"]
+                    State.toasts.put(("في تحديث جديد", "A2R PC v%s — افتح الشباك ونزّله" % found["version"]))
+                    log("في تحديث جديد: v" + found["version"])
+        return found
+
+    @classmethod
+    def start(cls):
+        def loop():
+            time.sleep(20)
+            while True:
+                cls.check()
+                time.sleep(6 * 3600)
+        threading.Thread(target=loop, daemon=True, name="a2r-update").start()
+
+    @classmethod
+    def download(cls):
+        """بينزّل الـ exe الجديد (بيكمّل من مكانه) وبيتأكد من الحجم والهاش. على ثريد."""
+        with cls.lock:
+            if not cls.avail or cls.state == "downloading":
+                return
+            info = dict(cls.avail)
+            cls.state, cls.err, cls.got, cls.speed = "downloading", "", 0, 0.0
+        dst = os.path.join(UPDATE_DIR, "A2R-PC-%s.exe" % info["version"])
+        part = dst + ".part"
+        try:
+            os.makedirs(UPDATE_DIR, exist_ok=True)
+            have = os.path.getsize(part) if os.path.exists(part) else 0
+            if have > info["size"]:
+                os.remove(part)
+                have = 0
+            if have < info["size"]:
+                req = urllib.request.Request(info["url"], headers={"User-Agent": "A2R-PC/" + VERSION})
+                if have:
+                    req.add_header("Range", "bytes=%d-" % have)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    if have and getattr(r, "status", 200) != 206:
+                        have = 0  # السيرفر تجاهل الـ Range: نبدأ من الأول
+                    with open(part, "ab" if have else "wb") as f:
+                        got, lt, lg = have, time.time(), have
+                        while True:
+                            b = r.read(256 * 1024)
+                            if not b:
+                                break
+                            f.write(b)
+                            got += len(b)
+                            now = time.time()
+                            if now - lt >= 0.5:
+                                with cls.lock:
+                                    cls.got, cls.speed = got, (got - lg) / (now - lt)
+                                lt, lg = now, got
+            size = os.path.getsize(part)
+            if size != info["size"]:
+                raise IOError("الحجم مش مظبوط (%s من %s) — هيكمّل لوحده المرة الجاية" % (fmt_size(size), fmt_size(info["size"])))
+            if info.get("sha256"):
+                h = hashlib.sha256()
+                with open(part, "rb") as f:
+                    for b in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(b)
+                if h.hexdigest().lower() != info["sha256"]:
+                    os.remove(part)
+                    raise IOError("الهاش مش مطابق — الملف اتمسح، جرّب تاني")
+            with open(part, "rb") as f:
+                if f.read(2) != b"MZ":
+                    os.remove(part)
+                    raise IOError("اللي نزل مش برنامج ويندوز — اتمسح")
+            os.replace(part, dst)
+            with cls.lock:
+                cls.state, cls.ready_path, cls.got = "ready", dst, info["size"]
+            log("التحديث v%s نزل وجاهز للتركيب" % info["version"])
+            State.toasts.put(("التحديث جاهز", "v%s — افتح الشباك ودوس «ركّبه»" % info["version"]))
+        except Exception as e:
+            with cls.lock:
+                cls.state, cls.err = "failed", str(e)[:160]
+            log("تنزيل التحديث فشل: %s" % e)
+
+    @classmethod
+    def install(cls):
+        """بيشغّل المساعد وبيرجع True — اللي بينادي يقفل البرنامج بعدها على طول."""
+        with cls.lock:
+            if cls.state != "ready" or not cls.ready_path or not cls.avail:
+                return False
+            info, new_exe = dict(cls.avail), cls.ready_path
+        if not (IS_WIN and getattr(sys, "frozen", False)):
+            return False
+        exe = exe_path()
+        os.makedirs(UPDATE_DIR, exist_ok=True)
+        with open(UPDATE_PENDING, "w", encoding="utf-8") as f:
+            json.dump({"version": info["version"], "exe": exe}, f)
+        try:
+            os.remove(UPDATE_OK)
+        except OSError:
+            pass
+        bat = os.path.join(UPDATE_DIR, "apply-update.bat")
+        with open(bat, "w", encoding="utf-8", newline="") as f:
+            f.write(update_helper_bat(exe, new_exe, os.getpid(), UPDATE_OK))
+        subprocess.Popen(["cmd.exe", "/c", bat], creationflags=0x08000000, close_fds=True)
+        return True
 
 
 # ---------------------------------------------------------------- v2.0: الإعدادات + الأيقونة
@@ -3833,6 +4184,28 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             top.addWidget(self.pill)
             root.addLayout(top)
 
+            # ---- شريط التحديث (بيظهر بس لو في نسخة أحدث على GitHub)
+            self.upd_box = QtWidgets.QFrame()
+            self.upd_box.setObjectName("card")
+            ul = QtWidgets.QHBoxLayout(self.upd_box)
+            ul.setContentsMargins(14, 8, 14, 8)
+            self.upd_l = QtWidgets.QLabel("")
+            self.upd_l.setWordWrap(True)
+            ul.addWidget(self.upd_l, 1)
+            self.upd_bar = QtWidgets.QProgressBar()
+            self.upd_bar.setTextVisible(False)
+            self.upd_bar.setRange(0, 1000)
+            self.upd_bar.setFixedWidth(140)
+            self.upd_bar.setVisible(False)
+            ul.addWidget(self.upd_bar)
+            self.upd_b = QtWidgets.QPushButton("نزّله")
+            self.upd_b.setObjectName("gold")
+            self.upd_b.setCursor(Qt.PointingHandCursor)
+            self.upd_b.clicked.connect(self.upd_action)
+            ul.addWidget(self.upd_b)
+            self.upd_box.setVisible(False)
+            root.addWidget(self.upd_box)
+
             # ---- التابات
             tabs = QtWidgets.QFrame()
             tabs.setObjectName("tabs")
@@ -3911,6 +4284,16 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.grid.addWidget(tile, 0, i)
                 self.grid.setColumnStretch(i, 1)
             v.addWidget(self.tiles_box)
+            # اللي جاي من A2R Home: اسم الملف + شريط تقدّم + سرعة/فاضل (كان صامت لحد ما يخلص)
+            self.in_l = QtWidgets.QLabel("")
+            self.in_l.setObjectName("muted")
+            self.in_l.setWordWrap(True)
+            v.addWidget(self.in_l)
+            self.in_bar = QtWidgets.QProgressBar()
+            self.in_bar.setTextVisible(False)
+            self.in_bar.setRange(0, 1000)
+            self.in_bar.setVisible(False)
+            v.addWidget(self.in_bar)
             # نقل Link: ابعت لموبايل عليه A2R Link (مباشرة — مش صادر A2R Home)
             xr = QtWidgets.QHBoxLayout()
             xb = QtWidgets.QPushButton("📱  ابعت لموبايل عليه A2R Link")
@@ -3979,7 +4362,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.x2_c.setVisible(True)
             elif o:
                 pct = int(o.got() * 100 / o.total) if o.total else 0
-                self.x2_l.setText("بيستقبل من «%s»: %d%% • %d من %d • %s/s • فاضل %s" % (o.frm, pct, o.done_count(), len(o.files), fmt_size(o.speed), _fmt_eta(o.eta())))
+                cur = next((f.n for f in o.files if not f.done), "")
+                self.x2_l.setText("بيستقبل من «%s»: %s — %d%% • %d من %d • %s/s • فاضل %s" % (o.frm, cur, pct, o.done_count(), len(o.files), fmt_size(o.speed), _fmt_eta(o.eta())))
                 self.x2_c.setVisible(True)
             else:
                 self.x2_c.setVisible(False)
@@ -3989,6 +4373,76 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                     self.x2_l.setText("آخر إرسال لـ «%s»: %s (%d من %d)" % (last.peer["name"], msg, last.done_count(), len(last.src)))
                 else:
                     self.x2_l.setText("الكمبيوتر ظاهر في «إرسال» على موبايلات A2R Link باسم «%s»" % socket.gethostname())
+
+        def inbox_status(self):
+            items = inbox().snapshot()
+            act = next((x for x in items if x["state"] == "receiving"), None)
+            x2o = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted" and o.start_at), None)
+            if act:
+                pct = int(act["got"] * 100 / act["size"]) if act["size"] else 0
+                self.in_l.setText("⬇ بيستلم من «%s»: %s — %d%% (%s من %s) • %s/s • فاضل %s"
+                                  % (act["from"], act["name"], pct, fmt_size(act["got"]), fmt_size(act["size"]),
+                                     fmt_size(act["speed"]), _fmt_eta(act["eta"])))
+                self.in_bar.setValue(int(1000 * act["got"] / max(1, act["size"])))
+                self.in_bar.setVisible(True)
+            elif x2o:
+                self.in_bar.setValue(int(1000 * x2o.got() / max(1, x2o.total)))
+                self.in_bar.setVisible(True)
+                self.in_l.setText("")
+            elif items:
+                last = items[0]
+                self.in_bar.setVisible(False)
+                self.in_l.setText(("✓ وصل من «%s»: %s (%s) في Downloads\\A2R" % (last["from"], last["name"], fmt_size(last["size"])))
+                                  if last["state"] == "done" else
+                                  ("✕ مكمّلش من «%s»: %s — %s" % (last["from"], last["name"], last["err"])))
+            else:
+                self.in_bar.setVisible(False)
+                self.in_l.setText("")
+
+        def upd_action(self):
+            u = Updater.snapshot()
+            if u["state"] == "ready":
+                if QtWidgets.QMessageBox.question(
+                        self, "A2R PC",
+                        "نركّب v%s دلوقتي؟ البرنامج هيقفل ويفتح لوحده، والربط والإعدادات زي ما هي.\n"
+                        "لو النسخة الجديدة مفتحتش هيرجع للقديمة لوحده." % u["avail"]["version"]) == QtWidgets.QMessageBox.Yes:
+                    if Updater.install():
+                        self.really_quit()
+                    else:
+                        QtWidgets.QMessageBox.information(self, "A2R PC", "التركيب بيشتغل من الـ exe بس.")
+            elif u["avail"]:
+                threading.Thread(target=Updater.download, daemon=True).start()
+                self.refresh(force=True)
+
+        def upd_status(self):
+            u = Updater.snapshot()
+            if not u["avail"]:
+                self.upd_box.setVisible(False)
+                return
+            self.upd_box.setVisible(True)
+            v, size = u["avail"]["version"], u["avail"]["size"]
+            if u["state"] == "downloading":
+                pct = int(u["got"] * 100 / size) if size else 0
+                self.upd_l.setText("بينزّل التحديث v%s: %d%% (%s من %s) • %s/s" % (v, pct, fmt_size(u["got"]), fmt_size(size), fmt_size(u["speed"])))
+                self.upd_bar.setValue(int(1000 * u["got"] / max(1, size)))
+                self.upd_bar.setVisible(True)
+                self.upd_b.setEnabled(False)
+                self.upd_b.setText("بينزّل…")
+            elif u["state"] == "ready":
+                self.upd_l.setText("في تحديث جديد v%s — نزل وجاهز ✓" % v)
+                self.upd_bar.setVisible(False)
+                self.upd_b.setEnabled(True)
+                self.upd_b.setText("ركّبه وريستارت")
+            elif u["state"] == "failed":
+                self.upd_l.setText("في تحديث جديد v%s — التنزيل فشل: %s" % (v, u["err"]))
+                self.upd_bar.setVisible(False)
+                self.upd_b.setEnabled(True)
+                self.upd_b.setText("جرّب تاني")
+            else:
+                self.upd_l.setText("في تحديث جديد: A2R PC v%s (%s)" % (v, fmt_size(size)))
+                self.upd_bar.setVisible(False)
+                self.upd_b.setEnabled(True)
+                self.upd_b.setText("نزّله")
 
         def x2_trust_rebuild(self):
             while self.tr_box.count():
@@ -4151,6 +4605,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.auto.setChecked(startup_get())
             self.auto.toggled.connect(self.set_auto)
             cl.addWidget(self.auto)
+            ur = QtWidgets.QHBoxLayout()
+            self.ver_l = QtWidgets.QLabel("النسخة: v" + VERSION)
+            self.ver_l.setObjectName("muted")
+            ur.addWidget(self.ver_l, 1)
+            chk = QtWidgets.QPushButton("شيك على تحديث")
+            chk.setObjectName("ghost")
+            chk.clicked.connect(lambda: threading.Thread(target=Updater.check, daemon=True).start())
+            ur.addWidget(chk)
+            cl.addLayout(ur)
             fr = QtWidgets.QHBoxLayout()
             self.fw_l = QtWidgets.QLabel("")
             self.fw_l.setWordWrap(True)
@@ -4303,6 +4766,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.target.setCurrentIndex(i if i >= 0 else 0)
                 self.target.blockSignals(False)
             self.x2_status()
+            self.inbox_status()
+            self.upd_status()
             if X2.changed != self._tr_changed:
                 self._tr_changed = X2.changed
                 self.x2_trust_rebuild()
@@ -4372,6 +4837,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             d.raise_()
             d.activateWindow()
         win.refresh()
+        act = next((x for x in inbox().snapshot() if x["state"] == "receiving"), None)
+        if act:
+            tray.setToolTip("A2R PC — بيستلم %s: %d%%" % (act["name"], int(act["got"] * 100 / max(1, act["size"]))))
+        else:
+            u = Updater.snapshot()
+            tray.setToolTip("A2R PC — في تحديث جديد v%s" % u["avail"]["version"] if u["avail"] else "A2R PC — شغال")
 
     timer = QtCore.QTimer()
     timer.timeout.connect(tick)
@@ -4434,6 +4905,8 @@ def main():
                                                               "لو مظهرش: البورت 47800 مستخدم من برنامج تاني.")
         return
     srv = start_services()
+    update_mark_started()
+    Updater.start()
     win = build_ui(QtWidgets, QtGui, QtCore, start_hidden="--tray" in sys.argv)
     app.exec()
     del win
