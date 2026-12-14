@@ -91,8 +91,18 @@ jobs:
           cat > /tmp/a2rkt/MainActivity.kt <<'KT_END'
           package com.a2r.a2r_home
 
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
           import android.content.Intent
+          import android.content.pm.ServiceInfo
           import android.net.Uri
+          import android.net.wifi.WifiManager
+          import android.os.IBinder
+          import android.os.PowerManager
           import android.os.Build
           import android.os.Handler
           import android.os.Looper
@@ -165,6 +175,24 @@ jobs:
                                       .putExtra("pin", call.argument<String>("pin") ?: "")
                                       .putExtra("control", call.argument<Boolean>("control") ?: false)
                                   startActivity(si)
+                                  result.success(true)
+                              }
+                              "transferStart" -> {
+                                  // نقل ملف كبير للكمبيوتر: خدمة أمامية علشان الخروج من التطبيق ميقطعش النقل
+                                  val ti = Intent(this, A2RTransferService::class.java)
+                                      .putExtra("text", call.argument<String>("text") ?: "بيبعت للكمبيوتر…")
+                                  try {
+                                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(ti) else startService(ti)
+                                      result.success(true)
+                                  } catch (e: Exception) { result.success(false) }
+                              }
+                              "transferUpdate" -> {
+                                  A2RTransferService.update(this, call.argument<String>("text") ?: "",
+                                      call.argument<Int>("pct") ?: -1)
+                                  result.success(true)
+                              }
+                              "transferStop" -> {
+                                  stopService(Intent(this, A2RTransferService::class.java))
                                   result.success(true)
                               }
                               "screenStop" -> {
@@ -302,6 +330,80 @@ jobs:
               override fun onDestroy() {
                   live = null
                   A2RNative.releaseLock()
+                  super.onDestroy()
+              }
+          }
+
+          // خدمة أمامية أثناء إرسال ملف للكمبيوتر: إشعار تقدّم + قفل يقظة + قفل واي فاي.
+          // من غيرها أندرويد بيجمّد التطبيق لما يطلع من الشاشة والنقل الكبير يتقطع في النص.
+          class A2RTransferService : Service() {
+              companion object {
+                  const val NOTIF_ID = 4713
+                  @Volatile var running = false
+                  fun notif(ctx: Context, text: String, pct: Int): Notification {
+                      val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          nm.createNotificationChannel(NotificationChannel("transfer", "نقل الملفات", NotificationManager.IMPORTANCE_LOW))
+                      }
+                      val open = PendingIntent.getActivity(ctx, 4713,
+                          Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                      val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, "transfer") else Notification.Builder(ctx)
+                      b.setSmallIcon(android.R.drawable.stat_sys_upload)
+                          .setContentTitle("A2R Home — بيبعت للكمبيوتر")
+                          .setContentText(text)
+                          .setContentIntent(open)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                      if (pct in 0..100) b.setProgress(100, pct, false) else b.setProgress(0, 0, true)
+                      return b.build()
+                  }
+                  fun update(ctx: Context, text: String, pct: Int) {
+                      if (!running) return
+                      try {
+                          (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                              .notify(NOTIF_ID, notif(ctx, text, pct))
+                      } catch (e: Exception) {}
+                  }
+              }
+              private var wake: PowerManager.WakeLock? = null
+              private var wifi: WifiManager.WifiLock? = null
+              override fun onBind(intent: Intent?): IBinder? = null
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val text = intent?.getStringExtra("text") ?: "بيبعت للكمبيوتر…"
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(NOTIF_ID, notif(this, text, -1), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                      } else {
+                          startForeground(NOTIF_ID, notif(this, text, -1))
+                      }
+                  } catch (e: Exception) {
+                      // أندرويد رفض الخدمة الأمامية (نوع/صلاحية) — النقل يمشي من غيرها بدل ما يقع
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  running = true
+                  try {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "a2r:transfer").apply {
+                          setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L)
+                      }
+                  } catch (e: Exception) {}
+                  try {
+                      val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                      val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                 else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                      wifi = wm.createWifiLock(mode, "a2r:transfer").apply {
+                          setReferenceCounted(false); acquire()
+                      }
+                  } catch (e: Exception) {}
+                  return START_NOT_STICKY
+              }
+              override fun onDestroy() {
+                  running = false
+                  try { if (wake?.isHeld == true) wake?.release() } catch (e: Exception) {}
+                  try { if (wifi?.isHeld == true) wifi?.release() } catch (e: Exception) {}
+                  wake = null; wifi = null
                   super.onDestroy()
               }
           }
@@ -1265,6 +1367,7 @@ jobs:
               'INTERNET', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE',
               'POST_NOTIFICATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'WAKE_LOCK',
               'RECEIVE_BOOT_COMPLETED', 'USE_EXACT_ALARM', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION',
+              'FOREGROUND_SERVICE_DATA_SYNC',
               'REQUEST_INSTALL_PACKAGES'])
           # منبه دقيق لمواعيد الحظر: أندرويد 12 بيطلب SCHEDULE_EXACT_ALARM، و13+ بيكفيه USE_EXACT_ALARM
           perms += '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>\n'
@@ -1295,11 +1398,12 @@ jobs:
           s = s[:i] + share + '        ' + s[i:]
           screen = (
               '        <service android:name="%s.A2RScreenService" android:exported="false" android:foregroundServiceType="mediaProjection"/>\n'
+              '        <service android:name="%s.A2RTransferService" android:exported="false" android:foregroundServiceType="dataSync"/>\n'
               '        <activity android:name="%s.A2RProjectionActivity" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>\n'
               '        <service android:name="%s.A2RAccessService" android:exported="true" android:label="A2R Home" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">\n'
               '            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>\n'
               '            <meta-data android:name="android.accessibilityservice" android:resource="@xml/a2r_access"/>\n'
-              '        </service>\n' % (pkg, pkg, pkg))
+              '        </service>\n' % (pkg, pkg, pkg, pkg))
           # التحديث من جوه التطبيق: FileProvider لملف الـ APK في كاش التطبيق بس
           upd = ('        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.a2r_updprovider" android:exported="false" android:grantUriPermissions="true">\n'
                  '            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/a2r_upd_paths"/>\n'
