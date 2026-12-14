@@ -23732,6 +23732,38 @@ String pcUniquePath(String dir, String name, bool Function(String) exists) {
 /// نفس الكمبيوتر؟ (بالاسم — العنوان ممكن يتغير من الراوتر)
 bool pcSameName(String a, String b) => a.trim().toLowerCase() == b.trim().toLowerCase() && a.trim().isNotEmpty;
 
+/// إبقاء الإرسال شغال في الخلفية: خدمة أمامية أصلية (إشعار تقدّم + قفل يقظة + قفل واي فاي)
+/// علشان الخروج من التطبيق أو قفل الشاشة ميقطعش نقل ملف كبير. من غيرها أندرويد بيجمّد
+/// العملية بعد شوية والسوكت يموت. عدّاد مرجعي: كذا ملف ورا بعض = خدمة واحدة.
+class TransferKeepAlive {
+  static const _ch = MethodChannel('a2r/native');
+  static int _refs = 0;
+  static DateTime _lastUpd = DateTime.fromMillisecondsSinceEpoch(0);
+
+  static Future<void> start(String text) async {
+    _refs++;
+    if (_refs > 1) return;
+    try {
+      await _ch.invokeMethod('transferStart', {'text': text});
+    } catch (_) {} // نسخة مبنية من غير الجزء الأصلي: النقل يمشي زي قبل كده من غير حماية
+  }
+
+  static void update(String text, double frac) {
+    final now = DateTime.now();
+    if (now.difference(_lastUpd).inMilliseconds < 1500) return;
+    _lastUpd = now;
+    _ch.invokeMethod('transferUpdate', {'text': text, 'pct': (frac.clamp(0.0, 1.0) * 100).round()}).catchError((_) => null);
+  }
+
+  static Future<void> stop() async {
+    if (_refs > 0) _refs--;
+    if (_refs > 0) return;
+    try {
+      await _ch.invokeMethod('transferStop');
+    } catch (_) {}
+  }
+}
+
 class PcClient {
   final String host;
   final int port;
@@ -23799,17 +23831,35 @@ class PcClient {
 
   Future<void> upload(File f, void Function(double) progress) async {
     // نتأكد الأول إن الربط لسه شغال (قبل كده كان بيطلع خطأ سوكت غريب في نص الرفع)
-    await info();
+    final inf = await info();
+    // مفيش حد عملي لحجم الملف عندنا، وعند الكمبيوتر الحد بقى 1 تيرا (الحد القديم 4 جيجا كان بيقطع
+    // أي ملف أكبر عند 0%). الحد الحقيقي مساحة قرص الكمبيوتر — نفحصها قبل ما نبعت أي بايت،
+    // لأن الرفض في نص البث بيبان هنا كأنه قطع اتصال ومبيوصلش سببه.
+    await TransferKeepAlive.start('بيبعت للكمبيوتر: ${f.uri.pathSegments.last}');
+    try {
+      return await _uploadInner(f, inf, progress);
+    } finally {
+      await TransferKeepAlive.stop();
+    }
+  }
+
+  Future<void> _uploadInner(File f, Map<String, dynamic> inf, void Function(double) progress) async {
     final len = await f.length();
+    final free = (inf['disk_free'] as num?)?.toInt();
+    if (free != null && len > free) {
+      throw StateError('مفيش مساحة كفاية على الكمبيوتر: الملف ${fmtBytes(len)} والفاضي ${fmtBytes(free)} — فضّي مساحة وجرّب تاني');
+    }
     HttpClientResponse res;
     try {
       final r = await _h.openUrl('POST', _u('/upload', {'name': f.uri.pathSegments.last}));
       r.headers.set('X-A2R-Token', token ?? '');
       r.contentLength = len;
       var sent = 0;
-      await r.addStream(f.openRead().map((c) {
+      await r.addStream(_bigChunks(f.openRead()).map((c) {
         sent += c.length;
-        progress(sent / max(1, len));
+        final frac = sent / max(1, len);
+        progress(frac);
+        TransferKeepAlive.update('${f.uri.pathSegments.last} — ${(frac * 100).toStringAsFixed(0)}% (${fmtBytes(sent)} من ${fmtBytes(len)})', frac);
         return c;
       }));
       res = await r.close();
@@ -23819,11 +23869,25 @@ class PcClient {
       } on PcAuthError {
         rethrow;
       } catch (_) {}
-      throw StateError('الاتصال بالكمبيوتر اتقطع أثناء الرفع — جرّب تاني');
+      throw StateError('الرفع اتقطع — الاتصال وقع أو الكمبيوتر رفضه (مساحة؟). بص على شباك A2R PC، هيبقى مكتوب السبب، وجرّب تاني');
     }
     final t = await utf8.decoder.bind(res).join();
     if (res.statusCode == 401) throw const PcAuthError();
-    if (res.statusCode != 200) throw StateError('الرفع فشل: ${pcErrAr(_errCode(t))}');
+    if (res.statusCode != 200) throw StateError('الرفع فشل: ${_errWhy(t)}');
+  }
+
+  /// تجميع حتت قراءة الملف في حتت 1 ميجا قبل الإرسال (الافتراضي صغير وبيعمل كتابات
+  /// سوكت كتير صغيرة — مع Nagle وتأخير ACK على الواي فاي بيخنق السرعة)
+  static Stream<List<int>> _bigChunks(Stream<List<int>> src) async* {
+    var buf = BytesBuilder(copy: false);
+    await for (final c in src) {
+      buf.add(c);
+      if (buf.length >= 1024 * 1024) {
+        yield buf.takeBytes();
+        buf = BytesBuilder(copy: false);
+      }
+    }
+    if (buf.length > 0) yield buf.takeBytes();
   }
 
   static String _errCode(String t) {
@@ -23832,6 +23896,16 @@ class PcClient {
     } catch (_) {
       return t;
     }
+  }
+
+  /// سبب الرفض زي ما الكمبيوتر كتبه (why) لو موجود، وإلا ترجمة كود الخطأ
+  static String _errWhy(String t) {
+    try {
+      final m = jsonDecode(t) as Map;
+      final why = '${m['why'] ?? ''}'.trim();
+      if (why.isNotEmpty) return why;
+    } catch (_) {}
+    return pcErrAr(_errCode(t));
   }
 
   Future<File> download(String path, String name, void Function(double) progress) async {
@@ -23999,6 +24073,12 @@ String pcErrAr(String e) {
   if (e == 'not_lan') return 'لازم تكون على نفس الشبكة';
   if (e == 'outside_home') return 'الفولدر ده برة ملفات المستخدم';
   if (e == 'no_route') return 'نسخة A2R-PC.exe قديمة — نزّل الأحدث من Releases';
+  if (e == 'disk_full') return 'مفيش مساحة كفاية على الكمبيوتر — فضّي مساحة وجرّب تاني';
+  if (e == 'file_too_large_for_disk') return 'القرص اللي بيتحفظ عليه على الكمبيوتر مبيقبلش ملفات بالحجم ده (غالبًا FAT32) — بص على شباك A2R PC';
+  if (e == 'bad_size') return 'نسخة A2R PC اللي على الكمبيوتر قديمة وبتقفل عند حجم معين — حدّثها وجرّب تاني';
+  if (e == 'incomplete') return 'النقل اتقطع قبل ما يكمل — جرّب تاني (الملفات الكبيرة أحسن من A2R Link علشان بيكمّل من مكانه)';
+  if (e == 'bad_length') return 'الكمبيوتر معرفش حجم الملف — جرّب تاني';
+  if (e == 'save_failed' || e == 'no_storage_perm') return 'الكمبيوتر مقدرش يحفظ الملف — بص على شباك A2R PC هيبقى مكتوب السبب';
   if (e == 'protected') return 'دي عملية نظام ومحمية';
   if (e == 'no_such_pid') return 'العملية دي اتقفلت قبل كده';
   if (e == 'kill_failed') return 'ويندوز رفض يقفلها';
@@ -26069,9 +26149,13 @@ class _PcFilesViewState extends State<PcFilesView> {
       }
       final len = await file.length();
       final t0 = DateTime.now();
+      var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
       try {
         await widget.pc.upload(file, (p) {
           if (!mounted) return;
+          final nowUi = DateTime.now();
+          if (p < 1 && nowUi.difference(lastUi).inMilliseconds < 250) return; // الواجهة 4 مرات/ثانية كفاية
+          lastUi = nowUi;
           final dt = DateTime.now().difference(t0).inMilliseconds / 1000;
           final speed = dt > 0.3 ? len * p / dt : 0;
           final eta = speed > 1 ? ((len * (1 - p)) / speed).round() : -1;
