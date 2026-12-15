@@ -620,6 +620,7 @@ class _ShellState extends State<Shell> {
       ),
       body: Column(children: [
         const StatusStrip(),
+        const UpdBanner(),
         Expanded(child: IndexedStack(index: tab, children: const [NetworkPage(), CastPage(), ReceiverPage(), PcPage()])),
       ]),
       bottomNavigationBar: NavigationBar(
@@ -16326,14 +16327,343 @@ class _UpdDl {
   }
 }
 
+
+// ===== شريط التحديث الثابت في الشاشة الرئيسية (زي A2R Contacts بالظبط) =====
+// كامل: «التحديث vX اتنزل» + «تثبيت»؛ ناقص: «نزل منه X%» + «استكمال التحميل X%»؛
+// جديد: «فيه نسخة جديدة vX» + «تحديث». ✕ بيخفيه للجلسة دي بس (مش بيمسح الملف
+// ولا الحالة) وبيرجع مع فتح التطبيق تاني. الحالة والملف في التنزيلات زي ما هما.
+class UpdBannerState {
+  final UpdInfo info;
+  final bool downloading;
+  final bool ready;
+  final bool partial;
+  final double? progress;
+  final int received;
+  final int total;
+  final String? error;
+  const UpdBannerState(this.info,
+      {this.downloading = false,
+      this.ready = false,
+      this.partial = false,
+      this.progress,
+      this.received = 0,
+      this.total = 0,
+      this.error});
+  UpdBannerState copy(
+          {bool? downloading,
+          bool? ready,
+          bool? partial,
+          double? progress,
+          int? received,
+          int? total,
+          String? error,
+          bool clearError = false}) =>
+      UpdBannerState(info,
+          downloading: downloading ?? this.downloading,
+          ready: ready ?? this.ready,
+          partial: partial ?? this.partial,
+          progress: progress ?? this.progress,
+          received: received ?? this.received,
+          total: total ?? this.total,
+          error: clearError ? null : (error ?? this.error));
+}
+
+String _updMbText(int bytes) {
+  if (bytes <= 0) return '0 كيلو';
+  final mb = bytes / (1024 * 1024);
+  if (mb >= 1) return '${mb.toStringAsFixed(1)} ميجا';
+  return '${(bytes / 1024).toStringAsFixed(0)} كيلو';
+}
+
+class UpdBanner extends StatelessWidget {
+  const UpdBanner({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<UpdBannerState?>(
+      valueListenable: AppUpdate.banner,
+      builder: (context, st, _) {
+        if (st == null) return const SizedBox.shrink();
+        final version = updLabel(st.info.tag);
+        final String title;
+        if (st.downloading) {
+          final percent =
+              st.progress == null ? null : '${(st.progress! * 100).round()}%';
+          title = percent == null
+              ? 'بينزل التحديث $version…'
+              : 'بينزل التحديث $version… $percent من الحجم';
+        } else if (st.ready) {
+          title = 'التحديث $version اتنزل';
+        } else if (st.partial) {
+          final percent = st.total > 0
+              ? '${((st.received * 100) ~/ st.total).clamp(0, 100)}%'
+              : '';
+          title = 'التحديث $version نزل منه $percent وموجود في التنزيلات';
+        } else {
+          title = 'فيه نسخة جديدة $version';
+        }
+        final sizeLine = st.total > 0
+            ? '${_updMbText(st.received)} من ${_updMbText(st.total)}'
+            : _updMbText(st.received);
+        return Container(
+          width: double.infinity,
+          color: kGold.withValues(alpha: 0.16),
+          padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    st.downloading
+                        ? Icons.downloading
+                        : (st.ready
+                            ? Icons.check_circle_outline
+                            : Icons.system_update),
+                    size: 16,
+                    color: kGold,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: kGold,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: st.downloading ? null : AppUpdate.dismissBanner,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close,
+                        size: 16,
+                        color: st.downloading ? kMuted : kGold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (st.downloading) ...[
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: st.progress,
+                    minHeight: 5,
+                    backgroundColor: kGold.withValues(alpha: 0.25),
+                    color: kGold,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        sizeLine,
+                        style: const TextStyle(fontSize: 11, color: kMuted),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: AppUpdate.cancelDownload,
+                      child: const Text(
+                        'إلغاء',
+                        style: TextStyle(fontSize: 12, color: kGold),
+                      ),
+                    ),
+                  ],
+                ),
+              ] else if (st.ready) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    FilledButton(
+                      onPressed: () =>
+                          AppUpdate.downloadAndInstall(context, st.info),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: kGold,
+                        foregroundColor: const Color(0xFF1A1405),
+                        minimumSize: const Size(96, 36),
+                      ),
+                      child: const Text('تثبيت'),
+                    ),
+                    const SizedBox(width: 8),
+                    if (st.error != null)
+                      TextButton(
+                        onPressed: () =>
+                            AppUpdate.openInBrowser(context, st.info),
+                        child: const Text(
+                          'فتح في المتصفح',
+                          style: TextStyle(fontSize: 12, color: kGold),
+                        ),
+                      ),
+                  ],
+                ),
+                if (st.error != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    st.error!,
+                    style: const TextStyle(fontSize: 11, color: kMuted),
+                  ),
+                ],
+              ] else if (st.partial) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    FilledButton(
+                      onPressed: () =>
+                          AppUpdate.downloadAndInstall(context, st.info),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: kGold,
+                        foregroundColor: const Color(0xFF1A1405),
+                        minimumSize: const Size(96, 36),
+                      ),
+                      child: Text(st.total > 0
+                          ? 'استكمال التحميل ${((st.received * 100) ~/ st.total).clamp(0, 100)}%'
+                          : 'استكمال التحميل'),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton(
+                      onPressed: () =>
+                          AppUpdate.openInBrowser(context, st.info),
+                      child: const Text(
+                        'فتح في المتصفح',
+                        style: TextStyle(fontSize: 12, color: kGold),
+                      ),
+                    ),
+                  ],
+                ),
+                if (st.error != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    st.error!,
+                    style: const TextStyle(fontSize: 11, color: kMuted),
+                  ),
+                ],
+              ] else ...[
+                if (st.error != null) ...[
+                  const SizedBox(height: 4),
+                  Text(st.error!,
+                      style: const TextStyle(fontSize: 11, color: kBad)),
+                ],
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () =>
+                        AppUpdate.downloadAndInstall(context, st.info),
+                    child: Text(
+                      st.error == null ? 'تحديث' : 'حاول تاني',
+                      style: const TextStyle(fontSize: 12, color: kGold),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
 class AppUpdate {
   static DateTime? _lastCheck;
-  static bool _skipped = false; // «بعدين» = منسألش تاني لحد ما التطبيق يتفتح من جديد
   static bool _checking = false;
-  static bool _dialogOpen = false;
   static bool _downloading = false;
+  static bool _cancelled = false;
+  static HttpClient? _hc;
   static UpdInfo? _pending;
-  static Timer? _wait;
+  // ✕ في الشريط: إخفاء للجلسة دي بس (زي Contacts) — الملف والحالة بيفضلوا،
+  // والشريط بيرجع مع فتح التطبيق تاني أو «دوّر على تحديث» أو نسخة أحدث.
+  static String? _dismissedTag;
+  static final ValueNotifier<UpdBannerState?> banner =
+      ValueNotifier<UpdBannerState?>(null);
+
+  static void dismissBanner() {
+    _dismissedTag = banner.value?.info.tag ?? _pending?.tag;
+    banner.value = null;
+  }
+
+  static void cancelDownload() {
+    _cancelled = true; // وقف آمن: اللي نزل بيتحفظ وبيتكمل بعدين
+    _hc?.close(force: true);
+  }
+
+  static void _setBanner(UpdBannerState st) {
+    _pending = st.info;
+    if (_dismissedTag == st.info.tag && !st.downloading) {
+      banner.value = null;
+      return;
+    }
+    banner.value = st;
+  }
+
+  /// فحص الملف الكامل قبل ما نقول «تثبيت» (زي verifyApk في Contacts):
+  /// نفس التطبيق + أحدث + نفس التوقيع. المعالج الأصلي في build.yml
+  /// (updVerifyApk) — لو مش موجود (build.yml ما اترفعش) منكسّرش الشريط.
+  static Future<({bool ok, String message})> _verifyApk(String path) async {
+    try {
+      final r = await _updCh.invokeMethod('updVerifyApk', {'path': path});
+      if (r is Map) {
+        return (
+          ok: r['ok'] == true,
+          message: (r['message'] ?? '').toString()
+        );
+      }
+      return (ok: false, message: 'الملف مش APK سليم');
+    } on MissingPluginException {
+      AppLog.add('UPD', 'updVerifyApk مش موجود في الجزء الأصلي — حدّث build.yml');
+      return (ok: true, message: '');
+    } catch (e) {
+      return (ok: false, message: '$e');
+    }
+  }
+
+  /// عرض الشريط لحالة نسخة معينة: كامل متفحص = «تثبيت»، ناقص = «استكمال X%».
+  static Future<void> _showBanner(UpdInfo r, {String? error}) async {
+    await _UpdDl.pruneOlderThan(r.tag, (a, b) => updIsNewer(a, b));
+    final st = await _UpdDl.status(r.tag, r.apkUrl, r.size);
+    if (st.done && st.path != null) {
+      final v = await _verifyApk(st.path!);
+      if (!v.ok) {
+        // الملف الكامل طلع مش صالح: نمسحه علشان ميعرضش «تثبيت» تاني (زي Contacts)
+        await _UpdDl._clear();
+        _setBanner(UpdBannerState(r,
+            total: r.size,
+            error: 'الملف اللي نزل مش هيتسطب: ${v.message}'));
+        return;
+      }
+      _setBanner(UpdBannerState(r,
+          ready: true,
+          progress: 1,
+          received: st.got,
+          total: st.total,
+          error: error));
+      return;
+    }
+    _setBanner(UpdBannerState(r,
+        partial: st.got > 0,
+        progress: st.total > 0 ? st.got / st.total : null,
+        received: st.got,
+        total: st.total,
+        error: error));
+  }
+
+  /// اللي نزل قبل كده الأول (حتى لو مفيش نت) — قبل سؤال GitHub، زي Contacts.
+  static Future<bool> _restoreBanner() async {
+    await _UpdDl.pruneInstalled(appVersion, (a, b) => updIsNewer(a, b));
+    final st = await _UpdDl.stored();
+    if (st == null || !updIsNewer(st.tag, appVersion)) return false;
+    await _showBanner(UpdInfo(
+        tag: st.tag,
+        apkUrl: st.url,
+        pageUrl: 'https://github.com/$kUpdRepo/releases/tag/${st.tag}',
+        size: st.total));
+    return true;
+  }
 
   /// طلب واحد بس للـ API (من غير تسجيل دخول). لو فشل: صفحة releases/latest وبنقرا التاج من التحويل.
   static Future<UpdInfo?> fetchLatest() async {
@@ -16389,72 +16719,44 @@ class AppUpdate {
   }
 
   /// فحص هادي: أول ما التطبيق يفتح، وبعد كده مرة كل ~6 ساعات بالكتير لما يرجع قدام.
-  /// [busy] = المستخدم وسط شغل (صفحة/مشغل/ديالوج مفتوح…) → العرض بيستنى لحد ما يفضى.
+  /// الشريط ثابت في الشاشة الرئيسية ومبيقاطعش شغل، فمش محتاجين نستنى الفراغ.
+  /// [busy] فضلت في التوقيع علشان أماكن النداء زي ما هي.
   static Future<void> autoCheck(BuildContext context, bool Function() busy) async {
-    if (!Platform.isAndroid || _checking || _downloading || _skipped) return;
+    if (!Platform.isAndroid || _checking || _downloading) return;
     if (updParseVersion(appVersion) == null) return; // نسخة تجريبية من غير رقم
-    final now = DateTime.now();
-    if (_lastCheck != null && now.difference(_lastCheck!) < const Duration(hours: 6)) {
-      _offerWhenFree(context, busy);
-      return;
-    }
     _checking = true;
-    _lastCheck = now;
     try {
-      await _UpdDl.pruneInstalled(appVersion, (a, b) => updIsNewer(a, b));
+      await _restoreBanner(); // اللي نزل قبل كده الأول (حتى لو مفيش نت)
+      final now = DateTime.now();
+      if (_lastCheck != null &&
+          now.difference(_lastCheck!) < const Duration(hours: 6)) {
+        return;
+      }
+      _lastCheck = now;
       final r = await fetchLatest();
       if (r != null && r.apkUrl != null && updIsNewer(r.tag, appVersion)) {
-        _pending = r;
         AppLog.add('UPD', 'في نسخة جديدة ${r.tag}');
+        await _showBanner(r); // أحدث من اللي نازلة = هي اللي بتتعرض
       } else if (r != null) {
         _pending = null;
-      } else {
-        // GitHub مش واصل بس في تحديث نازل/بيتنزّل على الموبايل → نعرضه برضو
-        final st = await _UpdDl.stored();
-        if (st != null && updIsNewer(st.tag, appVersion)) {
-          _pending = UpdInfo(
-              tag: st.tag,
-              apkUrl: st.url,
-              pageUrl: 'https://github.com/$kUpdRepo/releases/tag/${st.tag}',
-              size: st.total);
-        }
+        banner.value = null; // اتثبّت خلاص أو مفيش أحدث
       }
+      // r == null: GitHub مش واصل — الشريط المسترجع بيفضل زي ما هو
     } finally {
       _checking = false;
     }
-    if (context.mounted) _offerWhenFree(context, busy);
   }
 
-  /// مانقاطعش شغل: لو مشغول بنبص تاني كل 20 ثانية لحد ما يفضى (من غير ما نسأل GitHub تاني)
-  static void _offerWhenFree(BuildContext context, bool Function() busy) {
-    _wait?.cancel();
-    _wait = null;
-    if (_pending == null || _skipped) return;
-    void tryNow() {
-      final r = _pending;
-      if (!context.mounted || r == null || _skipped) {
-        _wait?.cancel();
-        _wait = null;
-        return;
-      }
-      if (busy() || _dialogOpen || _downloading) return;
-      _wait?.cancel();
-      _wait = null;
-      _offer(context, r);
-    }
-
-    _wait = Timer.periodic(const Duration(seconds: 20), (_) => tryNow());
-    tryNow();
-  }
-
-  /// زرار «دوّر على تحديث» في الإعدادات.
+  /// زرار «دوّر على تحديث» في الإعدادات: بيظهر الشريط من جديد حتى لو اتقفل بـ✕.
   static Future<void> manualCheck(BuildContext context) async {
-    if (_downloading || _dialogOpen || _checking) return;
+    if (_downloading || _checking) return;
+    _dismissedTag = null;
     final m = ScaffoldMessenger.maybeOf(context);
     m?.showSnackBar(const SnackBar(content: Text('بدوّر على تحديث…'), duration: Duration(seconds: 2)));
     _checking = true;
     UpdInfo? r;
     try {
+      await _restoreBanner();
       r = await fetchLatest();
       _lastCheck = DateTime.now();
     } finally {
@@ -16463,27 +16765,20 @@ class AppUpdate {
     if (!context.mounted) return;
     m?.hideCurrentSnackBar();
     if (r == null) {
-      // من غير نت: لو في تحديث نازل خلاص/بيتنزّل على الموبايل نعرضه (تثبيت/استكمال)
-      final st = await _UpdDl.stored();
-      if (st != null && updIsNewer(st.tag, appVersion) && context.mounted) {
-        _pending = UpdInfo(
-            tag: st.tag,
-            apkUrl: st.url,
-            pageUrl: 'https://github.com/$kUpdRepo/releases/tag/${st.tag}',
-            size: st.total);
-        _skipped = false;
-        await _offer(context, _pending!);
-        return;
+      if (banner.value != null) {
+        m?.showSnackBar(SnackBar(content: Text('التحديث ${updLabel(banner.value!.info.tag)} موجود في الشاشة الرئيسية')));
+      } else {
+        m?.showSnackBar(const SnackBar(content: Text('مقدرتش أوصل لـ GitHub دلوقتي، اتأكد من النت وجرّب تاني')));
       }
-      m?.showSnackBar(const SnackBar(content: Text('مقدرتش أوصل لـ GitHub دلوقتي، اتأكد من النت وجرّب تاني')));
       return;
     }
-    await _UpdDl.pruneInstalled(appVersion, (a, b) => updIsNewer(a, b));
     if (updParseVersion(appVersion) == null) {
       m?.showSnackBar(SnackBar(content: Text('النسخة دي تجريبية (من غير رقم) — آخر نسخة ${updLabel(r.tag)}')));
       return;
     }
     if (!updIsNewer(r.tag, appVersion)) {
+      banner.value = null;
+      _pending = null;
       m?.showSnackBar(SnackBar(content: Text('إنت على آخر نسخة ${updLabel(appVersion)}')));
       return;
     }
@@ -16491,49 +16786,13 @@ class AppUpdate {
       m?.showSnackBar(SnackBar(content: Text('في نسخة ${updLabel(r.tag)} بس ملف التثبيت لسه مش جاهز، جرّب كمان شوية')));
       return;
     }
-    _pending = r;
-    _skipped = false;
-    await _offer(context, r);
+    await _showBanner(r);
+    if (context.mounted) {
+      m?.showSnackBar(SnackBar(content: Text('في تحديث ${updLabel(r.tag)} — هتلاقيه في الشاشة الرئيسية')));
+    }
   }
 
-  static Future<void> _offer(BuildContext context, UpdInfo r) async {
-    if (_dialogOpen || _downloading) return;
-    // نسخة أحدث من اللي نازلة على الموبايل → القديمة بتتمسح وبنعرض الجديد
-    await _UpdDl.pruneOlderThan(r.tag, (a, b) => updIsNewer(a, b));
-    final st = await _UpdDl.status(r.tag, r.apkUrl, r.size);
-    if (!context.mounted || _dialogOpen || _downloading) return;
-    final pct = st.total > 0 ? (st.got * 100 ~/ st.total) : 0;
-    final btn = st.done
-        ? 'تثبيت'
-        : (st.got > 0 ? 'استكمال التحميل $pct%' : 'حدّث');
-    final extra = st.done
-        ? '\nالنسخة نزلت خلاص وموجودة على الموبايل — دوس «تثبيت» على طول.'
-        : (st.got > 0 ? '\nنزل منها $pct% قبل كده — هنكمل من مكان ما وقف، مش من الأول.' : '');
-    _dialogOpen = true;
-    bool? go;
-    try {
-      go = await showDialog<bool>(
-        context: context,
-        builder: (d) => AlertDialog(
-          title: Text('في تحديث جديد ${updLabel(r.tag)} — حدّث دلوقتي'),
-          content: Text('النسخة اللي عندك ${updLabel(appVersion)}.\nالتحديث بيتثبت فوق القديم، وبياناتك وإعداداتك بتفضل زي ما هي.$extra'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('بعدين')),
-            FilledButton(onPressed: () => Navigator.pop(d, true), child: Text(btn)),
-          ],
-        ),
-      );
-    } finally {
-      _dialogOpen = false;
-    }
-    if (go != true) {
-      _skipped = true;
-      return;
-    }
-    if (context.mounted) await _downloadAndInstall(context, r);
-  }
-
-  static Future<void> _openInBrowser(BuildContext context, UpdInfo r) async {
+  static Future<void> openInBrowser(BuildContext context, UpdInfo r) async {
     final url = r.apkUrl ?? r.pageUrl;
     try {
       if (await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication)) return;
@@ -16554,106 +16813,117 @@ class AppUpdate {
     return c.future.timeout(const Duration(minutes: 5), onTimeout: () {}).whenComplete(l.dispose);
   }
 
-  static Future<void> _downloadAndInstall(BuildContext context, UpdInfo r) async {
+  /// تنزيل/استكمال من الشريط (التقدم والإلغاء في الشريط نفسه زي Contacts)،
+  /// ولما يخلص بيتحقق من الملف وبيفتح التثبيت؛ لو ما اتثبّتش الشريط بيفضل
+  /// «التحديث vX اتنزل» + «تثبيت» لحد ما يتثبّت فعلاً.
+  static Future<void> downloadAndInstall(BuildContext context, UpdInfo r) async {
     final url = r.apkUrl;
-    if (url == null) return;
-    _downloading = true;
+    if (url == null || _downloading) return;
+    _dismissedTag = null;
     await _UpdDl.pruneOlderThan(r.tag, (a, b) => updIsNewer(a, b));
     final st = await _UpdDl.status(r.tag, url, r.size);
     String? path = st.done ? st.path : null;
     var got = st.got;
     var total = st.total;
-    var cancelled = false;
     if (path == null) {
-      final progress =
-          ValueNotifier<double>(total > 0 ? got / total : -1);
-      HttpClient? hc;
-      final nav = Navigator.of(context, rootNavigator: true);
-      unawaited(showDialog<void>(
-        context: context,
-        useRootNavigator: true,
-        barrierDismissible: false,
-        builder: (d) => PopScope(
-          canPop: false,
-          child: AlertDialog(
-            title: Text('بنزّل ${updLabel(r.tag)}…'),
-            content: ValueListenableBuilder<double>(
-              valueListenable: progress,
-              builder: (_, p, child) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                LinearProgressIndicator(value: p < 0 ? null : p),
-                const SizedBox(height: 8),
-                Text(p < 0 ? 'استنى شوية…' : '${(p * 100).toStringAsFixed(0)}%'),
-              ]),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () {
-                  cancelled = true; // وقف آمن: اللي نزل بيتحفظ وبيتكمل بعدين
-                  hc?.close(force: true);
-                },
-                child: const Text('وقف واستكمل بعدين'),
-              ),
-            ],
-          ),
-        ),
-      ));
+      _downloading = true;
+      _cancelled = false;
+      // الحالة بتتحفظ من بداية التنزيل (مش بعد ما يخلص) علشان لو التطبيق
+      // اتقفل في النص الشريط يرجع بالنسبة اللي وصلها.
+      if (st.path != null) {
+        await _UpdDl._save(r.tag, url, total, got, st.path!, false);
+      }
+      _setBanner(UpdBannerState(r,
+          downloading: true,
+          progress: total > 0 ? got / total : null,
+          received: got,
+          total: total));
       try {
         final res = await _UpdDl.download(
           tag: r.tag,
           url: url,
           size: r.size,
-          onProgress: (p) => progress.value = p ?? -1,
-          isCancelled: () => cancelled,
-          onClient: (c) => hc = c,
+          onProgress: (p) {
+            final cur = banner.value;
+            if (cur != null && cur.downloading) {
+              banner.value = cur.copy(
+                  progress: p,
+                  received: (p != null && total > 0)
+                      ? (p * total).round()
+                      : cur.received);
+            }
+          },
+          isCancelled: () => _cancelled,
+          onClient: (c) => _hc = c,
         );
         path = res.file?.path;
         got = res.got;
         total = res.total;
       } catch (e) {
-        if (!cancelled) AppLog.add('UPD', 'التنزيل وقف (هيتكمل من مكانه): $e');
+        if (!_cancelled) AppLog.add('UPD', 'التنزيل وقف (هيتكمل من مكانه): $e');
         final st2 = await _UpdDl.status(r.tag, url, r.size);
         got = st2.got;
         total = st2.total;
         path = st2.done ? st2.path : null;
       } finally {
-        if (nav.mounted) nav.pop();
-        progress.dispose();
+        _downloading = false;
+        _hc = null;
       }
     }
-    _downloading = false;
-    if (!context.mounted) return;
     final pct = total > 0 ? (got * 100 ~/ total) : 0;
-    if (cancelled) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-          content: Text('وقفنا التحميل عند $pct% — دوس «دوّر على تحديث» وهيكمل من مكانه')));
-      return;
-    }
     if (path == null) {
-      if (got > 0) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-            content: Text('التحميل وقف عند $pct% — دوس «دوّر على تحديث» وهيكمل من مكانه')));
-        return;
+      if (_cancelled) {
+        await _showBanner(r); // ناقص من غير خطأ (زي Contacts)
+      } else if (got > 0) {
+        await _showBanner(r,
+            error:
+                'التنزيل وقف عند $pct% — دوس «استكمال التحميل» وهنكمّل من مكان ما وقف.');
+      } else {
+        _setBanner(UpdBannerState(r,
+            total: total,
+            error: 'مش قادر ينزل التحديث، اتأكد من النت وجرّب تاني.'));
       }
-      // مفيش أي حاجة نزلت (نت / TLS قديم) → نفتح لينك التنزيل في المتصفح
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('التنزيل من جوه التطبيق مانفعش، هفتحلك اللينك في المتصفح')));
-      await _openInBrowser(context, r);
       return;
     }
+    // كامل: فحص الحزمة/النسخة/التوقيع قبل ما نقول «تثبيت» (زي Contacts)
+    final v = await _verifyApk(path);
+    if (!v.ok) {
+      await _UpdDl._clear();
+      _setBanner(UpdBannerState(r,
+          total: r.size, error: 'الملف مش هيتسطب: ${v.message}'));
+      return;
+    }
+    _setBanner(UpdBannerState(r,
+        ready: true, progress: 1, received: got, total: total));
+    if (!context.mounted) return;
+    await _install(context, r, path);
+  }
+
+  /// التثبيت من الملف اللي نزل (من غير تنزيل تاني) + إعادة فحص قبل الفتح.
+  static Future<void> _install(
+      BuildContext context, UpdInfo r, String path) async {
+    final v = await _verifyApk(path);
+    if (!v.ok) {
+      await _UpdDl._clear();
+      _setBanner(UpdBannerState(r,
+          total: r.size, error: 'الملف مش هيتسطب: ${v.message}'));
+      return;
+    }
+    String? error;
     try {
       var can = await _updCh.invokeMethod<bool>('updCanInstall') ?? true;
       if (!can) {
-        if (!context.mounted) return;
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(
-            content: Text('أول مرة بس: فعّل «السماح من المصدر ده» لـ A2R Home وارجع للتطبيق'), duration: Duration(seconds: 6)));
+        _setBanner(UpdBannerState(r,
+            ready: true,
+            progress: 1,
+            received: banner.value?.received ?? 0,
+            total: banner.value?.total ?? r.size,
+            error:
+                'اسمح للتطبيق إنه يسطّب من الشاشة اللي هتفتح، وبعدين دوس «تثبيت» تاني.'));
         await _updCh.invokeMethod('updOpenUnknownSources');
         await _waitResume();
         can = await _updCh.invokeMethod<bool>('updCanInstall') ?? true;
-        if (!can) {
-          if (context.mounted) {
-            ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('الإذن لسه مش متفعّل — دوس «دوّر على تحديث» تاني بعد ما تفعّله')));
-          }
-          return;
-        }
+        if (!can) return; // الشريط بيفضل «اتنزل» + «تثبيت»
       }
       try {
         await _updCh.invokeMethod('updInstall', {'path': path});
@@ -16670,7 +16940,14 @@ class AppUpdate {
       }
     } catch (e) {
       AppLog.add('UPD', 'شاشة التثبيت مفتحتش: $e');
-      if (context.mounted) await _openInBrowser(context, r);
+      error =
+          'التحديث اتنزل، بس التسطيب محتاج تسمح للتطبيق إنه يسطّب. دوس «تثبيت» تاني ووافق.';
+    }
+    // ما اتثبّتش لسه: الشريط بيفضل ظاهر «اتنزل» + «تثبيت» (وبيختفي بعد
+    // التثبيت فعلاً لما pruneInstalled ينضّف الحالة في الفتحة الجاية)
+    final cur = banner.value;
+    if (cur != null && cur.info.tag == r.tag) {
+      banner.value = cur.copy(ready: true, error: error, clearError: error == null);
     }
   }
 }
@@ -16780,13 +17057,18 @@ class RouterStation {
   final String hostname;
   final String connectTime;
   final bool wifi;
+  final int? rxBytes; // لو الفيرموير بيطلّع بايتات لكل جهاز (MF286R1 المعروف: لأ)
+  final int? txBytes;
   RouterStation({
     required this.mac,
     required this.ip,
     required this.hostname,
     required this.connectTime,
     required this.wifi,
+    this.rxBytes,
+    this.txBytes,
   });
+  int? get totalBytes => (rxBytes == null && txBytes == null) ? null : (rxBytes ?? 0) + (txBytes ?? 0);
 }
 
 String _pick(Map m, List<String> keys) {
@@ -16833,6 +17115,8 @@ List<RouterStation> parseStations(Map<String, dynamic> j) {
         hostname: _pick(e, ['hostname', 'host_name', 'name', 'devName']),
         connectTime: _pick(e, ['connect_time', 'conn_time', 'time']),
         wifi: wifi,
+        rxBytes: int.tryParse(_pick(e, ['rx_bytes', 'download_bytes', 'down_bytes', 'rx'])),
+        txBytes: int.tryParse(_pick(e, ['tx_bytes', 'upload_bytes', 'up_bytes', 'tx'])),
       ));
     }
   }
@@ -38489,6 +38773,34 @@ class LinkCut {
 }
 
 // ---------------- الشاشات ----------------
+// ===== أجهزة الشبكة كلها: الراوتر مش بيطلّع استهلاك كل جهاز لوحده =====
+/// صف جهاز على الشبكة: معروف الاستهلاك (Link/PC) أو لأ
+class NetRow {
+  final String name, ip, mac;
+  final bool wifi, known;
+  final int? today, cycle; // بايتات النت (من غير جوه البيت/خط الموبايل)
+  const NetRow({required this.name, required this.ip, required this.mac, required this.wifi, required this.known, this.today, this.cycle});
+}
+
+/// الباقي = إجمالي الراوتر في الفترة − مجموع المعروفين. null لو مفيش إجمالي راوتر.
+/// سالب (اختلاف توقيت القرايات/جوه البيت) بيترجع صفر مع علم.
+({int? rest, bool over}) netRest({required int? routerCycle, required int knownCycle}) {
+  if (routerCycle == null) return (rest: null, over: false);
+  final r = routerCycle - knownCycle;
+  return (rest: r < 0 ? 0 : r, over: r < 0);
+}
+
+/// يرتب: المعروف الأكبر استهلاكًا الأول، وبعده المجهول بالاسم
+List<NetRow> netRowsSorted(List<NetRow> rows) {
+  final out = [...rows];
+  out.sort((a, b) {
+    if (a.known != b.known) return a.known ? -1 : 1;
+    if (a.known) return (b.cycle ?? 0).compareTo(a.cycle ?? 0);
+    return a.name.compareTo(b.name);
+  });
+  return out;
+}
+
 class LinkUsagePage extends StatefulWidget {
   const LinkUsagePage({super.key});
   @override
@@ -38501,6 +38813,8 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
   final errs = <String, String>{};
   final busy = <String>{};
   bool adding = false;
+  List<RouterStation> stations = [];
+  bool stationsTried = false;
 
   @override
   void initState() {
@@ -38515,8 +38829,30 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
     }
     if (mounted) setState(() {});
     if (refresh) await Future.wait([for (final d in devs) _pull(d)]);
+    if (refresh) unawaited(_loadStations());
     unawaited(LinkUsage.rearm());
     if (refresh) await _runCut();
+  }
+
+  /// كل اللي على الشبكة من قايمة الراوتر (من غير باسورد جديد — نفس دخول الخلفية)
+  Future<void> _loadStations() async {
+    try {
+      final r = await Bg.router();
+      if (r == null) {
+        stationsTried = true;
+        if (mounted) setState(() {});
+        return;
+      }
+      try {
+        stations = await r.stations();
+        final st = await r.get(['monthly_tx_bytes', 'monthly_rx_bytes', ...kRouterPlanKeys]).catchError((_) => <String, dynamic>{});
+        if (st.isNotEmpty) await Quota.saveRouter(st);
+      } finally {
+        r.close();
+      }
+    } catch (_) {}
+    stationsTried = true;
+    if (mounted) setState(() {});
   }
 
   Future<void> _pull(LinkDev d) async {
@@ -38714,8 +39050,94 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
                     style: TextStyle(color: kMuted, fontSize: 11.5, height: 1.4)),
               ),
             for (final d in devs) _card(d, now),
+            _netSection(now),
           ]),
         ),
+      ),
+    );
+  }
+
+  /// «أجهزة الشبكة»: كل اللي الراوتر شايفه. اللي عليه Link/PC استهلاكه معروف،
+  /// والباقي (تلفزيون/ريسيفر/ضيوف) الراوتر مش بيقسمه — بيظهر كمجموع واحد
+  /// = إجمالي الراوتر في الفترة ناقص مجموع المعروفين (تقريبي).
+  Widget _netSection(DateTime now) {
+    final knownIps = {for (final d in devs) d.host};
+    final knownNames = {for (final d in devs) d.name.toLowerCase()};
+    var knownCycle = 0;
+    final rows = <NetRow>[];
+    for (final d in devs) {
+      final t = linkTotals(snaps[d.id], now, startDay: LinkStore.cycleDay);
+      final loc = d.kind == 'pc' ? (todayL: null, monthL: null) : linkLocal(snaps[d.id], now, startDay: LinkStore.cycleDay);
+      final cyc = t.monthW - min<int>(loc.monthL ?? 0, t.monthW);
+      final tod = t.todayW - min<int>(loc.todayL ?? 0, t.todayW);
+      knownCycle += cyc;
+      rows.add(NetRow(name: d.name, ip: d.host, mac: '', wifi: d.kind != 'pc', known: true, today: tod, cycle: cyc));
+    }
+    var unknown = 0;
+    for (final s in stations) {
+      if (knownIps.contains(s.ip) || knownNames.contains(s.hostname.toLowerCase())) continue;
+      unknown++;
+      rows.add(NetRow(
+          name: s.hostname.isEmpty ? 'جهاز من غير اسم' : s.hostname,
+          ip: s.ip, mac: s.mac, wifi: s.wifi, known: s.totalBytes != null,
+          cycle: s.totalBytes));
+    }
+    final sorted = netRowsSorted(rows);
+    final rest = netRest(routerCycle: Quota.routerTotal, knownCycle: knownCycle);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Row(children: [
+            Icon(Icons.router_rounded, color: kGold),
+            SizedBox(width: 8),
+            Expanded(child: Text('أجهزة الشبكة كلها', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+          ]),
+          const SizedBox(height: 4),
+          Text(
+              stations.isEmpty
+                  ? (stationsTried ? 'مش قادر أقرا قايمة أجهزة الراوتر دلوقتي (ادخل على الراوتر من الرئيسية مرة وبعدين حدّث).' : 'بقرا أجهزة الشبكة من الراوتر…')
+                  : 'الراوتر شايف ${stations.length} جهاز. اللي عليه A2R Link أو الكمبيوتر استهلاكه معروف، والباقي الراوتر مش بيقسمه على الأجهزة.',
+              style: const TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+          const SizedBox(height: 8),
+          for (final r in sorted)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(children: [
+                Icon(r.wifi ? Icons.wifi_rounded : Icons.settings_ethernet_rounded, size: 18, color: r.known ? kGold : kMuted),
+                const SizedBox(width: 8),
+                Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(r.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                  Text([if (r.ip.isNotEmpty) r.ip, if (r.mac.isNotEmpty) r.mac].join(' • '), style: const TextStyle(color: kMuted, fontSize: 11)),
+                ])),
+                if (r.known)
+                  Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                    Text(fmtBytes(r.cycle ?? 0), style: const TextStyle(fontWeight: FontWeight.bold, color: kGold)),
+                    if (r.today != null) Text('النهارده ${fmtBytes(r.today!)}', style: const TextStyle(color: kMuted, fontSize: 11)),
+                  ])
+                else
+                  const Text('مش معروف', style: TextStyle(color: kMuted, fontSize: 12)),
+              ]),
+            ),
+          const Divider(),
+          Row(children: [
+            const Expanded(child: Text('مجموع المعروفين (الفترة)', style: TextStyle(fontWeight: FontWeight.w600))),
+            Text(fmtBytes(knownCycle), style: const TextStyle(fontWeight: FontWeight.bold)),
+          ]),
+          const SizedBox(height: 4),
+          Row(children: [
+            Expanded(
+                child: Text('باقي الأجهزة (${unknown} جهاز: تلفزيون/ريسيفر/ضيوف…)', style: const TextStyle(fontWeight: FontWeight.w600))),
+            Text(rest.rest == null ? '—' : '≈ ${fmtBytes(rest.rest!)}', style: const TextStyle(fontWeight: FontWeight.bold, color: kGold)),
+          ]),
+          const SizedBox(height: 4),
+          Text(
+              Quota.routerTotal == null
+                  ? 'إجمالي الراوتر لسه ما اتقراش، فالباقي مش هيتحسب. افتح «باقة النت» مرة.'
+                  : 'الباقي تقريبي: إجمالي الراوتر في الفترة (${fmtBytes(Quota.routerTotal!)}) ناقص مجموع المعروفين${rest.over ? ' — والمعروفين أكبر من إجمالي الراوتر لاختلاف توقيت القرايات' : ''}. علشان تعرف كل جهاز لوحده، نزّل A2R Link عليه واربطه من «ضيف جهاز».',
+              style: const TextStyle(color: kMuted, fontSize: 11.5, height: 1.5)),
+        ]),
       ),
     );
   }
