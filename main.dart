@@ -4353,9 +4353,12 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
 
   Future<void> _voiceHandle(List<String> heard, String useLang) async {
     if (channels.isEmpty) await loadChannels();
-    final c = parseVoiceCommand(heard, channels, learned: _voiceLearned());
-    AppLog.add('STB', 'voice قنوات محمّلة: ${channels.length}');
-    if (channels.isEmpty && (c.kind == VoiceKind.none || c.kind == VoiceKind.choose)) {
+    // voicesearch: البحث الصوتي في قنوات القمر اللي واقف فيه بس (المختار، وإلا قمر القناة الشغالة)
+    final satIdx = voiceCurrentSat(satF?.index, playingId);
+    final scoped = voiceScopeChannels(channels, satIdx);
+    final c = parseVoiceCommand(heard, scoped, learned: _voiceLearned());
+    AppLog.add('STB', 'voice قنوات محمّلة: ${channels.length} • نطاق البحث: ${satIdx == null ? 'كل الأقمار (مفيش قمر حالي معروف)' : 'قمر $satIdx'} (${scoped.length} قناة)');
+    if (scoped.isEmpty && (c.kind == VoiceKind.none || c.kind == VoiceKind.choose)) {
       AppLog.add('STB', 'voice $useLang guesses=${heard.map((e) => '"$e"').join(' | ')} → قايمة القنوات فاضية');
       if (mounted) toast(context, 'سمعت «${heard.first}» بس قايمة القنوات فاضية: الريسيفر مردّش بيها. اتأكد إنه شغّال وجرّب تاني');
       return;
@@ -4448,7 +4451,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
                   dense: true,
                   leading: const Icon(Icons.tv_rounded, color: kGold),
                   title: Directionality(textDirection: TextDirection.ltr, child: Align(alignment: Alignment.centerLeft, child: Text(ch.name))),
-                  trailing: Text('${ch.index + 1}', style: const TextStyle(color: kMuted)),
+                  trailing: Text('${ch.index + 1}${gmSatOf(ch.id) == null ? '' : ' • ${_satLabel(_satObj(gmSatOf(ch.id)!))}'}', style: const TextStyle(color: kMuted)),
                   onTap: () {
                     Navigator.pop(sc);
                     _voiceLearn(c.heard, ch);
@@ -23508,6 +23511,13 @@ String _voiceAlias(String q) {
   return t.trim();
 }
 
+/// voicesearch: القمر الحالي = المختار في القايمة، وإلا قمر القناة الشغالة
+int? voiceCurrentSat(int? pickedSat, String? playingId) => pickedSat ?? (playingId == null ? null : gmSatOf(playingId));
+
+/// voicesearch: قنوات القمر الحالي بس؛ لو القمر مش معروف نرجّع الكل (مفيش نطاق نلتزم بيه)
+List<StbChannel> voiceScopeChannels(List<StbChannel> channels, int? satIdx) =>
+    satIdx == null ? channels : channels.where((c) => gmSatOf(c.id) == satIdx).toList();
+
 /// يفهم الأمر من اقتراحات التعرف على الكلام. أوامر الأزرار والأرقام: أول اقتراح يتفهم بيكسب.
 /// القنوات (v7): بنجمع أحسن درجة لكل قناة من كل الاقتراحات؛ لو قناة واحدة واضحة تتفتح، لو في قريبين بنعرض أقرب 3.
 VoiceCmd parseVoiceCommand(List<String> texts, List<StbChannel> channels, {Map<String, String> learned = const {}}) {
@@ -23541,9 +23551,10 @@ VoiceCmd parseVoiceCommand(List<String> texts, List<StbChannel> channels, {Map<S
     // اسم قناة
     final lc = learned[t];
     if (lc != null) {
-      for (final c in channels) {
-        if (c.name == lc) return VoiceCmd(VoiceKind.channel, channel: c, heard: raw, texts: texts);
-      }
+      final hits = channels.where((c) => c.name == lc && !c.radio).toList();
+      // voicesearch: أكتر من قناة بنفس الاسم → الاختيارات تظهر كل مرة، الاختيار القديم ما يفتحش لوحده
+      if (hits.length > 1) return VoiceCmd(VoiceKind.choose, alts: hits.take(6).toList(), heard: raw, texts: texts);
+      if (hits.length == 1) return VoiceCmd(VoiceKind.channel, channel: hits.first, heard: raw, texts: texts);
     }
     var q = t;
     for (final w in _openWords) {
@@ -23580,9 +23591,10 @@ VoiceCmd parseVoiceCommand(List<String> texts, List<StbChannel> channels, {Map<S
     final l = cand.entries.where((e) => e.value >= 0.30).toList()..sort((a, b) => b.value.compareTo(a.value));
     if (l.isNotEmpty) {
       final top = l.first;
-      final clear = l.length == 1 || top.value - l[1].value >= 0.12 || top.value >= 0.97;
+      // voicesearch: قناتين بنفس الاسم بالظبط (درجة كاملة للاتنين) = اختيار كل مرة، مش فتح مباشر
+      final clear = l.length == 1 || top.value - l[1].value >= 0.12 || (top.value >= 0.97 && l[1].value < 0.97);
       if (top.value >= 0.75 && clear) return VoiceCmd(VoiceKind.channel, channel: top.key, heard: texts.first, texts: texts);
-      return VoiceCmd(VoiceKind.choose, alts: [for (final e in l.where((e) => top.value - e.value <= 0.4).take(3)) e.key], heard: texts.first, texts: texts);
+      return VoiceCmd(VoiceKind.choose, alts: [for (final e in l.where((e) => top.value - e.value <= 0.4).take(6)) e.key], heard: texts.first, texts: texts);
     }
   }
   return VoiceCmd(VoiceKind.none, heard: texts.isEmpty ? '' : texts.first, texts: texts);
