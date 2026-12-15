@@ -64,6 +64,7 @@ jobs:
             share_plus: 13.3.1
             url_launcher: 6.3.3
             file_picker: 13.4.1
+            android_file_picker: 2.4.1
             path_provider: 2.1.5
             qr: 3.0.2
             youtube_explode_dart: 3.1.0
@@ -115,6 +116,8 @@ jobs:
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.File
+          import java.io.InputStream
+          import java.util.concurrent.Executors
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
@@ -126,6 +129,10 @@ jobs:
               }
 
               private var voiceResult: MethodChannel.Result? = null
+              // قراية ملف content:// حتة حتة بطلب صريح من دارت (إرسال ملف كبير للكمبيوتر من غير نسخ للكاش)
+              private val uriStreams = HashMap<Int, InputStream>()
+              private var uriNextId = 1
+              private val uriExec = Executors.newSingleThreadExecutor()
               private var pendingAction: String? = null
               // «شارك لـ A2R Home»: الملفات بتتنسخ في الخلفية وبعدين تتبعت لدارت
               private var pendingShare: String? = null
@@ -189,6 +196,76 @@ jobs:
                               "transferUpdate" -> {
                                   A2RTransferService.update(this, call.argument<String>("text") ?: "",
                                       call.argument<Int>("pct") ?: -1)
+                                  result.success(true)
+                              }
+                              "uriInfo" -> {
+                                  val u = Uri.parse(call.argument<String>("uri") ?: "")
+                                  var size = -1L
+                                  var name = ""
+                                  try {
+                                      contentResolver.query(u, arrayOf(OpenableColumns.SIZE, OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                                          if (c.moveToFirst()) {
+                                              if (!c.isNull(0)) size = c.getLong(0)
+                                              if (!c.isNull(1)) name = c.getString(1) ?: ""
+                                          }
+                                      }
+                                  } catch (e: Exception) {}
+                                  if (size < 0) {
+                                      try { contentResolver.openAssetFileDescriptor(u, "r")?.use { if (it.length >= 0) size = it.length } } catch (e: Exception) {}
+                                  }
+                                  result.success(mapOf("size" to size, "name" to name))
+                              }
+                              "uriOpen" -> {
+                                  val u = Uri.parse(call.argument<String>("uri") ?: "")
+                                  val skipTo = (call.argument<Number>("offset")?.toLong() ?: 0L).coerceAtLeast(0L)
+                                  val app = applicationContext
+                                  uriExec.execute {
+                                      try {
+                                          val inp = app.contentResolver.openInputStream(u) ?: throw Exception("open failed")
+                                          // استكمال: عدّي اللي وصل الكمبيوتر قبل كده من غير ما نقراه على الشبكة
+                                          var left = skipTo
+                                          val skipBuf = ByteArray(262144)
+                                          while (left > 0) {
+                                              val skipped = inp.skip(left)
+                                              if (skipped > 0) { left -= skipped; continue }
+                                              val n = inp.read(skipBuf, 0, minOf(skipBuf.size.toLong(), left).toInt())
+                                              if (n < 0) break
+                                              left -= n
+                                          }
+                                          val id = synchronized(uriStreams) { val i = uriNextId++; uriStreams[i] = inp; i }
+                                          Handler(Looper.getMainLooper()).post { result.success(id) }
+                                      } catch (e: Exception) {
+                                          Handler(Looper.getMainLooper()).post { result.error("uri_open", e.message ?: "open failed", null) }
+                                      }
+                                  }
+                              }
+                              "uriRead" -> {
+                                  val id = call.argument<Int>("id") ?: -1
+                                  val max = (call.argument<Int>("max") ?: 524288).coerceIn(8192, 1048576)
+                                  uriExec.execute {
+                                      try {
+                                          val inp = synchronized(uriStreams) { uriStreams[id] } ?: throw Exception("closed")
+                                          val buf = ByteArray(max)
+                                          var off = 0
+                                          while (off < max) {
+                                              val n = inp.read(buf, off, max - off)
+                                              if (n < 0) break
+                                              off += n
+                                              if (off >= max / 2) break
+                                          }
+                                          val out = if (off == max) buf else buf.copyOf(off)
+                                          Handler(Looper.getMainLooper()).post { result.success(out) }
+                                      } catch (e: Exception) {
+                                          Handler(Looper.getMainLooper()).post { result.error("uri_read", e.message ?: "read failed", null) }
+                                      }
+                                  }
+                              }
+                              "uriClose" -> {
+                                  val id = call.argument<Int>("id") ?: -1
+                                  uriExec.execute {
+                                      val inp = synchronized(uriStreams) { uriStreams.remove(id) }
+                                      try { inp?.close() } catch (e: Exception) {}
+                                  }
                                   result.success(true)
                               }
                               "transferStop" -> {
