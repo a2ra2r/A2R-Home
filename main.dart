@@ -7,6 +7,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' show DartPluginRegistrant;
 
+import 'package:android_file_picker/android_file_picker.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -22140,6 +22141,25 @@ int quotaUsedSince(Map<String, int> daily, DateTime start) {
   return daily.entries.where((e) => e.key.compareTo(s) >= 0).fold(0, (a, e) => a + e.value);
 }
 
+/// بداية فترة الباقة اللي فاتت (الشهر اللي فات) حسب يوم التجديد (pure)
+DateTime quotaPrevPeriodStart(DateTime now, int resetDay) {
+  final cur = quotaPeriodStart(now, resetDay);
+  return quotaPeriodStart(cur.subtract(const Duration(days: 1)), resetDay);
+}
+
+/// استهلاك فترة كاملة من العدّ اليومي: from <= يوم < to (pure)
+int quotaUsedBetween(Map<String, int> daily, DateTime from, DateTime to) {
+  final f = dayKey(from), t = dayKey(to);
+  return daily.entries.where((e) => e.key.compareTo(f) >= 0 && e.key.compareTo(t) < 0).fold(0, (a, e) => a + e.value);
+}
+
+/// «من 15/11 لـ 14/12» لفترة الباقة اللي فاتت (pure)
+String quotaPrevLabel(DateTime now, int resetDay) {
+  final s = quotaPrevPeriodStart(now, resetDay);
+  final e = quotaPeriodStart(now, resetDay).subtract(const Duration(days: 1));
+  return 'من ${s.day}/${s.month} لـ ${e.day}/${e.month}';
+}
+
 /// v1.0.80: عداد التطبيق أقل بوضوح من عداد الراوتر (التطبيق بدأ يعدّ متأخر)؟ — فرق 1 جيجا على الأقل و10% على الأقل.
 /// لو اتكتب رقم يدوي للفترة دي (offset > 0) مبنقولش حاجة (عداد الراوتر ممكن يتصفّر في يوم غير يوم الباقة)
 bool quotaLooksLate({required int used, required int? routerTotal, required int offset}) {
@@ -22237,6 +22257,14 @@ class Quota {
 
   static int get used => quotaUsedSince(daily, quotaPeriodStart(DateTime.now(), resetDay)) + offset;
 
+  /// الشهر اللي فات: إجمالي عدّاد التطبيق اليومي (محفوظ 70 يوم) + إجمالي الراوتر لو اتحفظ قبل التصفير
+  static int get prevUsed => quotaUsedBetween(daily, quotaPrevPeriodStart(DateTime.now(), resetDay), quotaPeriodStart(DateTime.now(), resetDay));
+  static String get prevLabel => quotaPrevLabel(DateTime.now(), resetDay);
+  static int? get prevRouterTotal {
+    final p = Store.p.getString('quota_prev_period');
+    return p == dayKey(quotaPrevPeriodStart(DateTime.now(), resetDay)) ? Store.p.getInt('quota_prev_rt_total') : null;
+  }
+
   // ---- v1.0.81: عداد + «Data Plan» بتاع الراوتر (آخر قراية) ----
   static int? get routerTotal => Store.p.getInt('quota_rt_total');
   static int get routerAt => Store.p.getInt('quota_rt_at') ?? 0;
@@ -22247,6 +22275,14 @@ class Quota {
   static Future<void> saveRouter(Map st) async {
     final t = routerCounterOf(st);
     if (t == null) return;
+    // العداد رجع لورا حوالين يوم التجديد = اتصفّر: نحفظ آخر قراية قبل التصفير كإجمالي «الشهر اللي فات» من الراوتر نفسه
+    final oldT = routerTotal;
+    final now = DateTime.now();
+    final curStart = quotaPeriodStart(now, resetDay);
+    if (oldT != null && oldT > t && now.difference(curStart).inDays <= 2) {
+      await Store.p.setString('quota_prev_period', dayKey(quotaPrevPeriodStart(now, resetDay)));
+      await Store.p.setInt('quota_prev_rt_total', oldT);
+    }
     await Store.p.setInt('quota_rt_total', t);
     await Store.p.setInt('quota_rt_at', DateTime.now().millisecondsSinceEpoch);
     if (!st.containsKey('data_volume_limit_switch')) return; // القراية دي مفيهاش «Data Plan» → نسيب آخر إعدادات اتقرت
@@ -22847,6 +22883,22 @@ class _QuotaPageState extends State<QuotaPage> {
           ),
         ),
         if (!q.fromRouter && quotaLooksLate(used: Quota.used, routerTotal: widget.routerTotal, offset: Quota.offset)) _lateCard(), // v1.0.81: بس لما رقم الراوتر مش متاح
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('الشهر اللي فات (${Quota.prevLabel})', style: const TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text(
+                  Quota.prevRouterTotal != null
+                      ? 'استهلكت ${fmtBytes(Quota.prevRouterTotal!)} (من عداد الراوتر قبل ما يتصفّر)'
+                      : Quota.prevUsed > 0
+                          ? 'استهلكت حوالي ${fmtBytes(Quota.prevUsed)} (من عدّ التطبيق اليومي — تقريبي، ممكن ينقص اللي اتستهلك قبل أول قراية أو بين آخر قراية ويوم التجديد)'
+                          : 'لسه مفيش بيانات للشهر اللي فات — التطبيق بيعدّ من دلوقتي وهيظهر هنا بعد التجديد الجاي',
+                  style: const TextStyle(fontSize: 13, height: 1.5)),
+            ]),
+          ),
+        ),
         const SectionTitle('استهلاك آخر 30 يوم', icon: Icons.bar_chart_rounded),
         SizedBox(
           height: 170,
@@ -23764,6 +23816,53 @@ class TransferKeepAlive {
   }
 }
 
+/// إيقاف إرسال شغال من الواجهة
+class PcSendCancel {
+  bool cancelled = false;
+  void cancel() => cancelled = true;
+}
+
+class PcSendCancelled implements Exception {
+  const PcSendCancelled();
+}
+
+/// الكمبيوتر عنده جزء مختلف عن اللي افتكرناه — نعيد من اللي عنده فعلًا
+class _PcOffsetError implements Exception {
+  final int have;
+  const _PcOffsetError(this.have);
+}
+
+/// قراية ملف content:// حتة حتة من الأندرويد مباشرة، من غير نسخ للكاش.
+/// كل حتة بطلب صريح (pull) فمفيش حاجة بتتكدس في الذاكرة مهما كان حجم الملف.
+Stream<List<int>> pcUriByteStream(String uri, {int offset = 0}) async* {
+  const ch = MethodChannel('a2r/native');
+  final id = await ch.invokeMethod<int>('uriOpen', {'uri': uri, 'offset': offset});
+  if (id == null) throw StateError('مقدرتش أفتح الملف المختار للقراية');
+  try {
+    while (true) {
+      final b = await ch.invokeMethod<Uint8List>('uriRead', {'id': id, 'max': 512 * 1024});
+      if (b == null || b.isEmpty) break;
+      yield b;
+    }
+  } finally {
+    try {
+      await ch.invokeMethod('uriClose', {'id': id});
+    } catch (_) {}
+  }
+}
+
+/// حجم ملف content:// من الأندرويد (null لو المزوّد مش قايل)
+Future<int?> pcUriSize(String uri) async {
+  try {
+    const ch = MethodChannel('a2r/native');
+    final m = await ch.invokeMapMethod<String, dynamic>('uriInfo', {'uri': uri});
+    final size = (m?['size'] as num?)?.toInt();
+    return (size != null && size >= 0) ? size : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 class PcClient {
   final String host;
   final int port;
@@ -23829,60 +23928,155 @@ class PcClient {
     return b.takeBytes();
   }
 
-  Future<void> upload(File f, void Function(double) progress) async {
+  /// بيرجع نقطة الاستكمال اللي بدأ منها (-1 = كمبيوتر قديم مفيهوش استكمال، بدأ من الأول)
+  Future<int> upload(File f, void Function(double) progress, {PcSendCancel? cancel}) => uploadStream(
+        name: f.uri.pathSegments.last,
+        length: () => f.length(),
+        open: (o) => f.openRead(o),
+        progress: progress,
+        cancel: cancel,
+      );
+
+  /// إرسال بثّي زي Link: بنقرا حتة ونبعتها ونستنى الشبكة تاخدها (flush) قبل ما نقرا اللي بعدها،
+  /// فالذاكرة ثابتة مهما كان حجم الملف، والتقدّم هو اللي وصل الشبكة فعلًا مش اللي اتقرا من القرص.
+  /// ولو اتقطع، الجزء اللي وصل بيفضل على الكمبيوتر والمحاولة الجاية (أو إعادة تلقائية) بتكمّل من مكانه.
+  Future<int> uploadStream({
+    required String name,
+    required Future<int> Function() length,
+    required Stream<List<int>> Function(int offset) open,
+    required void Function(double) progress,
+    PcSendCancel? cancel,
+  }) async {
     // نتأكد الأول إن الربط لسه شغال (قبل كده كان بيطلع خطأ سوكت غريب في نص الرفع)
     final inf = await info();
+    final len = await length();
+    final canResume = inf['upload_resume'] == true;
+    // بصمة الملف من أول حتة + الاسم + الحجم: بيها الكمبيوتر يعرف إن الجزء اللي عنده بتاع نفس الملف
+    var fp = '';
+    if (canResume && len > 0) {
+      final head = BytesBuilder(copy: false);
+      await for (final c in open(0)) {
+        head.add(c);
+        if (head.length >= 256 * 1024) break;
+      }
+      final hb = head.takeBytes();
+      fp = sha256.convert([...utf8.encode('$name|$len|'), ...hb.take(256 * 1024)]).toString();
+    }
+    var offset = 0;
+    if (canResume && len > 0) {
+      try {
+        final st = await _json('GET', '/upload/status', q: {'name': name, 'size': '$len', 'fp': fp});
+        offset = ((st['have'] as num?)?.toInt() ?? 0).clamp(0, len);
+      } catch (_) {
+        offset = 0; // معرفناش نسأل: نبدأ من الأول والكمبيوتر هيظبطنا بـ 409 لو عنده جزء
+      }
+    }
     // مفيش حد عملي لحجم الملف عندنا، وعند الكمبيوتر الحد بقى 1 تيرا (الحد القديم 4 جيجا كان بيقطع
-    // أي ملف أكبر عند 0%). الحد الحقيقي مساحة قرص الكمبيوتر — نفحصها قبل ما نبعت أي بايت،
-    // لأن الرفض في نص البث بيبان هنا كأنه قطع اتصال ومبيوصلش سببه.
-    await TransferKeepAlive.start('بيبعت للكمبيوتر: ${f.uri.pathSegments.last}');
+    // أي ملف أكبر عند 0%). الحد الحقيقي مساحة قرص الكمبيوتر — نفحص اللي فاضل قبل ما نبعت أي بايت.
+    final free = (inf['disk_free'] as num?)?.toInt();
+    if (free != null && len - offset > free) {
+      throw StateError('مفيش مساحة كفاية على الكمبيوتر: اللي فاضل من الملف ${fmtBytes(len - offset)} والفاضي ${fmtBytes(free)} — فضّي مساحة وجرّب تاني');
+    }
+    final resumedFrom = offset;
+    if (offset > 0) progress(len <= 0 ? 1.0 : offset / len); // الواجهة توري إنه بيكمّل من هنا
+    await TransferKeepAlive.start(offset > 0 ? 'بيكمّل إرسال للكمبيوتر: $name' : 'بيبعت للكمبيوتر: $name');
     try {
-      return await _uploadInner(f, inf, progress);
+      // إعادة تلقائية زي Link: لو الشبكة قطعت نستنى ثواني ونسأل وصل قد إيه ونكمّل، لحد 3 محاولات
+      for (var attempt = 1; ; attempt++) {
+        try {
+          await _uploadInner(name, len, offset, canResume ? fp : '', open, progress, cancel);
+          return canResume ? resumedFrom : -1;
+        } on _PcOffsetError catch (e) {
+          offset = e.have.clamp(0, len);
+          if (attempt >= 4) rethrow;
+        } on PcSendCancelled {
+          rethrow;
+        } on PcAuthError {
+          rethrow;
+        } on StateError catch (e) {
+          final retryable = canResume && attempt < 3 && '${e.message}'.contains('اتقطع');
+          if (!retryable) rethrow;
+          await Future<void>.delayed(Duration(seconds: attempt * 2));
+          try {
+            final st = await _json('GET', '/upload/status', q: {'name': name, 'size': '$len', 'fp': fp});
+            offset = ((st['have'] as num?)?.toInt() ?? offset).clamp(0, len);
+          } catch (_) {}
+          if (offset > 0) progress(offset / len);
+        }
+      }
     } finally {
       await TransferKeepAlive.stop();
     }
   }
 
-  Future<void> _uploadInner(File f, Map<String, dynamic> inf, void Function(double) progress) async {
-    final len = await f.length();
-    final free = (inf['disk_free'] as num?)?.toInt();
-    if (free != null && len > free) {
-      throw StateError('مفيش مساحة كفاية على الكمبيوتر: الملف ${fmtBytes(len)} والفاضي ${fmtBytes(free)} — فضّي مساحة وجرّب تاني');
-    }
+  Future<void> _uploadInner(String name, int len, int offset, String fp, Stream<List<int>> Function(int) open,
+      void Function(double) progress, PcSendCancel? cancel) async {
     HttpClientResponse res;
+    var sent = offset;
     try {
-      final r = await _h.openUrl('POST', _u('/upload', {'name': f.uri.pathSegments.last}));
+      final r = await _h
+          .openUrl('POST', _u('/upload', {'name': name, if (fp.isNotEmpty) 'size': '$len', if (fp.isNotEmpty) 'offset': '$offset', if (fp.isNotEmpty) 'fp': fp}))
+          .timeout(const Duration(seconds: 10));
       r.headers.set('X-A2R-Token', token ?? '');
-      r.contentLength = len;
-      var sent = 0;
-      await r.addStream(_bigChunks(f.openRead()).map((c) {
+      r.headers.set('X-A2R-Device', pcHeaderSafe(deviceName));
+      r.bufferOutput = false; // كل حتة تطلع على الشبكة على طول، متتخزنش عندنا
+      r.contentLength = len - offset;
+      await for (final c in _bigChunks(open(offset))) {
+        if (cancel?.cancelled ?? false) {
+          r.abort();
+          throw const PcSendCancelled();
+        }
+        r.add(c);
+        // flush = نستنى الشبكة تاخد الحتة دي قبل ما نقرا غيرها (ضغط عكسي حقيقي).
+        // سكوت 90 ثانية = الشبكة واقفة، نقول كده صراحة بدل تعليق للأبد.
+        await r.flush().timeout(const Duration(seconds: 90), onTimeout: () {
+          r.abort();
+          throw StateError('الإرسال وقف: الشبكة مش بتاخد بيانات من 90 ثانية (وصل ${fmtBytes(sent)} من ${fmtBytes(len)}) — قرّب من الراوتر وجرّب تاني${fp.isNotEmpty ? ' وهيكمل من مكانه' : ''}');
+        });
         sent += c.length;
-        final frac = sent / max(1, len);
+        final frac = len <= 0 ? 1.0 : sent / len;
         progress(frac);
-        TransferKeepAlive.update('${f.uri.pathSegments.last} — ${(frac * 100).toStringAsFixed(0)}% (${fmtBytes(sent)} من ${fmtBytes(len)})', frac);
-        return c;
-      }));
-      res = await r.close();
+        TransferKeepAlive.update('$name — ${(frac * 100).toStringAsFixed(0)}% (${fmtBytes(sent)} من ${fmtBytes(len)})', frac);
+      }
+      if (sent != len) {
+        r.abort();
+        throw StateError('الملف اتغيّر أثناء الإرسال أو حجمه مش مظبوط: اتقرا ${fmtBytes(sent)} والمفروض ${fmtBytes(len)} — جرّب تاني');
+      }
+      res = await r.close().timeout(const Duration(seconds: 60), onTimeout: () {
+        r.abort();
+        throw StateError('الملف وصل كله بس الكمبيوتر مردّش بالتأكيد — بص على شباك A2R PC قبل ما تبعته تاني');
+      });
+    } on PcSendCancelled {
+      rethrow;
+    } on StateError {
+      rethrow;
     } on IOException {
       try {
         await info();
       } on PcAuthError {
         rethrow;
       } catch (_) {}
-      throw StateError('الرفع اتقطع — الاتصال وقع أو الكمبيوتر رفضه (مساحة؟). بص على شباك A2R PC، هيبقى مكتوب السبب، وجرّب تاني');
+      throw StateError('الرفع اتقطع بعد ${fmtBytes(sent)} من ${fmtBytes(len)} — الاتصال وقع أو الكمبيوتر رفضه (مساحة؟). بص على شباك A2R PC، هيبقى مكتوب السبب، وجرّب تاني${fp.isNotEmpty ? ' وهيكمل من مكانه' : ''}');
     }
     final t = await utf8.decoder.bind(res).join();
     if (res.statusCode == 401) throw const PcAuthError();
+    if (res.statusCode == 409) {
+      int? have;
+      try {
+        have = ((jsonDecode(t) as Map)['have'] as num?)?.toInt();
+      } catch (_) {}
+      if (have != null) throw _PcOffsetError(have);
+    }
     if (res.statusCode != 200) throw StateError('الرفع فشل: ${_errWhy(t)}');
   }
 
-  /// تجميع حتت قراءة الملف في حتت 1 ميجا قبل الإرسال (الافتراضي صغير وبيعمل كتابات
+  /// تجميع حتت قراءة الملف في حتت نص ميجا قبل الإرسال (الافتراضي صغير وبيعمل كتابات
   /// سوكت كتير صغيرة — مع Nagle وتأخير ACK على الواي فاي بيخنق السرعة)
   static Stream<List<int>> _bigChunks(Stream<List<int>> src) async* {
     var buf = BytesBuilder(copy: false);
     await for (final c in src) {
       buf.add(c);
-      if (buf.length >= 1024 * 1024) {
+      if (buf.length >= 512 * 1024) {
         yield buf.takeBytes();
         buf = BytesBuilder(copy: false);
       }
@@ -26113,6 +26307,7 @@ class _PcFilesViewState extends State<PcFilesView> {
   bool loading = false;
   String progress = '';
   double? progFrac; // شريط تقدّم الإرسال/التنزيل (null = مخفي)
+  PcSendCancel? _sendCancel; // مش null = في إرسال شغال ويقدر يوقفه
 
   @override
   void initState() {
@@ -26136,54 +26331,109 @@ class _PcFilesViewState extends State<PcFilesView> {
   String _join(String dir, String n) => dir.endsWith('\\') || dir.endsWith('/') ? '$dir$n' : '$dir${dir.contains('\\') ? '\\' : '/'}$n';
 
   Future<void> send() async {
-    final r = await FilePicker.pickFiles();
+    // copyToCache: false — من غيرها منتقي الملفات بينسخ الملف كله لكاش التطبيق قبل ما يرجع،
+    // فملف 8 جيجا كان بيعلّق دقايق من غير أي تقدّم (وممكن يفشل لو المساحة مش كفاية) ومبيتبعتش أصلًا.
+    // كده بناخد الـ content:// ونقراه بثّيًا على الشبكة على طول زي Link.
+    final r = await FilePicker.pickFiles(
+      androidOptions: const FilePickerAndroidOptions(safOptions: AndroidSAFOptions(copyToCache: false)),
+    );
     if (r.isEmpty) return;
     var okN = 0;
+    var stopped = false;
     final failed = <String>[];
-    for (var idx = 0; idx < r.length; idx++) {
-      final f = r[idx];
-      final file = await pickedToFile(f);
-      if (file == null) {
-        failed.add(f.name);
-        continue;
-      }
-      final len = await file.length();
-      final t0 = DateTime.now();
-      var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
-      try {
-        await widget.pc.upload(file, (p) {
-          if (!mounted) return;
-          final nowUi = DateTime.now();
-          if (p < 1 && nowUi.difference(lastUi).inMilliseconds < 250) return; // الواجهة 4 مرات/ثانية كفاية
-          lastUi = nowUi;
-          final dt = DateTime.now().difference(t0).inMilliseconds / 1000;
-          final speed = dt > 0.3 ? len * p / dt : 0;
-          final eta = speed > 1 ? ((len * (1 - p)) / speed).round() : -1;
+    final cancel = PcSendCancel();
+    if (mounted) setState(() => _sendCancel = cancel);
+    try {
+      for (var idx = 0; idx < r.length; idx++) {
+        final f = r[idx];
+        // مصدر البث: content:// يتقرا من الأندرويد مباشرة، وملف عادي من القرص
+        Stream<List<int>> Function(int offset)? open;
+        int? len = f.lengthSync() ?? await f.length();
+        if (f.uri.scheme == 'content') {
+          if (len == null || len <= 0) len = await pcUriSize(f.uri.toString());
+          final uri = f.uri.toString();
+          open = (o) => pcUriByteStream(uri, offset: o);
+        } else {
+          final file = await pickedToFile(f);
+          if (file != null) {
+            len = await file.length();
+            open = (o) => file.openRead(o);
+          }
+        }
+        if (open == null || len == null) {
+          failed.add(f.name);
+          if (mounted) {
+            setState(() => progress = '✕ مقدرتش أقرا ${f.name} أو أعرف حجمه — جرّب تبعته من Link');
+          }
+          continue;
+        }
+        final fileLen = len;
+        final src = open;
+        final t0 = DateTime.now();
+        var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
+        double? baseP; // أول تقدّم وصلنا (نقطة الاستكمال) — السرعة تتحسب من اللي اتبعت فعلًا
+        if (mounted) {
           setState(() {
-            progFrac = p;
-            progress = 'بيبعت ${idx + 1} من ${r.length}: ${f.name} — ${(p * 100).toStringAsFixed(0)}% (${fmtBytes(len * p)} من ${fmtBytes(len)})'
-                '${speed > 1 ? ' • ${fmtBytes(speed)}/ث' : ''}${eta >= 0 ? ' • فاضل ${eta}ث' : ''}';
+            progFrac = 0;
+            progress = 'بيبعت ${idx + 1} من ${r.length}: ${f.name} — 0% (0 من ${fmtBytes(fileLen)})';
           });
-        });
-        okN++;
-        AppLog.add('PC', 'upload ${f.name} ${fmtBytes(len)}');
-        if (mounted) setState(() => progress = '✓ وصل للكمبيوتر: ${f.name} (${fmtBytes(len)})');
-      } catch (e) {
-        failed.add(f.name);
-        if (mounted) setState(() => progress = '✕ مكمّلش: ${f.name}');
-        widget.onErr(e);
-        break;
+        }
+        try {
+          final resumedFrom = await widget.pc.uploadStream(
+            name: f.name,
+            length: () async => fileLen,
+            open: src,
+            cancel: cancel,
+            progress: (p) {
+              if (!mounted) return;
+              final nowUi = DateTime.now();
+              if (p < 1 && nowUi.difference(lastUi).inMilliseconds < 250) return; // الواجهة 4 مرات/ثانية كفاية
+              lastUi = nowUi;
+              baseP ??= p;
+              final dt = DateTime.now().difference(t0).inMilliseconds / 1000;
+              final speed = dt > 0.3 ? fileLen * (p - baseP!) / dt : 0;
+              final eta = speed > 1 ? ((fileLen * (1 - p)) / speed).round() : -1;
+              setState(() {
+                progFrac = p;
+                progress = 'بيبعت ${idx + 1} من ${r.length}: ${f.name} — ${(p * 100).toStringAsFixed(0)}% (${fmtBytes(fileLen * p)} من ${fmtBytes(fileLen)})'
+                    '${speed > 1 ? ' • ${fmtBytes(speed)}/ث' : ''}${eta >= 0 ? ' • فاضل ${eta}ث' : ''}';
+              });
+            },
+          );
+          okN++;
+          AppLog.add('PC', 'upload ${f.name} ${fmtBytes(fileLen)}');
+          if (mounted) {
+            setState(() => progress = resumedFrom > 0
+                ? '✓ وصل للكمبيوتر: ${f.name} (${fmtBytes(fileLen)}) — كمّل من ${(resumedFrom / fileLen * 100).toStringAsFixed(0)}%'
+                : resumedFrom < 0
+                    ? '✓ وصل للكمبيوتر: ${f.name} (${fmtBytes(fileLen)}) — نسخة الكمبيوتر قديمة فبدأ من الأول، حدّث A2R PC علشان الاستكمال يشتغل'
+                    : '✓ وصل للكمبيوتر: ${f.name} (${fmtBytes(fileLen)})');
+          }
+        } on PcSendCancelled {
+          stopped = true;
+          if (mounted) setState(() => progress = 'وقفت الإرسال: ${f.name} — دوس ابعت تاني وهيكمل من مكانه');
+          break;
+        } catch (e) {
+          failed.add(f.name);
+          if (mounted) setState(() => progress = '✕ مكمّلش: ${f.name}');
+          widget.onErr(e);
+          break;
+        }
       }
-    }
-    if (mounted) {
-      setState(() {
-        progFrac = null;
-        // صادق: منقولش «اتبعتوا» لو في حاجة فشلت
-        progress = failed.isEmpty
-            ? 'اتبعتوا لـ Downloads\\A2R على الكمبيوتر ✓ ($okN ${okN == 1 ? 'ملف' : 'ملفات'})'
-            : 'وصل $okN من ${r.length} — مكمّلش: ${failed.join('، ')}';
-      });
-      load(path);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _sendCancel = null;
+          progFrac = null;
+          // صادق: منقولش «اتبعتوا» لو في حاجة فشلت أو وقفت
+          if (!stopped) {
+            progress = failed.isEmpty
+                ? 'اتبعتوا لـ Downloads\\A2R على الكمبيوتر ✓ ($okN ${okN == 1 ? 'ملف' : 'ملفات'})'
+                : 'وصل $okN من ${r.length} — مكمّلش: ${failed.join('، ')}';
+          }
+        });
+        load(path);
+      }
     }
   }
 
@@ -26214,7 +26464,11 @@ class _PcFilesViewState extends State<PcFilesView> {
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Row(children: [
-          FilledButton.icon(onPressed: send, icon: const Icon(Icons.upload_rounded), label: const Text('ابعت للكمبيوتر')),
+          FilledButton.icon(onPressed: _sendCancel == null ? send : null, icon: const Icon(Icons.upload_rounded), label: const Text('ابعت للكمبيوتر')),
+          if (_sendCancel != null) ...[
+            const SizedBox(width: 8),
+            OutlinedButton.icon(onPressed: () => _sendCancel?.cancel(), icon: const Icon(Icons.stop_rounded), label: const Text('وقف الإرسال')),
+          ],
           const SizedBox(width: 8),
           IconButton(onPressed: up == null ? null : () => load(up), icon: const Icon(Icons.arrow_upward_rounded)),
           IconButton(onPressed: () => load(), icon: const Icon(Icons.home_rounded), tooltip: 'Downloads\\A2R'),
@@ -36915,6 +37169,22 @@ String? linkFirstDataDay(Map<String, dynamic>? snap) {
   return (todayW: tw, todayM: tm, monthW: mw, monthM: mm);
 }
 
+/// إجمالي فترة الباقة اللي فاتت لجهاز Link (البيانات محفوظة 62 يوم) (pure)
+({int w, int m}) linkPrevTotals(Map<String, dynamic>? snap, DateTime now, {int startDay = 1}) {
+  final from = quotaPrevPeriodStart(now, startDay);
+  final to = quotaPeriodStart(now, startDay);
+  var w = 0, m = 0;
+  for (final d in (snap?['days'] as List? ?? const [])) {
+    final e = d as Map;
+    final k = '${e['d']}';
+    if (k.compareTo(dayKey(from)) >= 0 && k.compareTo(dayKey(to)) < 0) {
+      w += (e['w'] as num?)?.toInt() ?? 0;
+      m += (e['m'] as num?)?.toInt() ?? 0;
+    }
+  }
+  return (w: w, m: m);
+}
+
 /// v1.0.80: تطبيقات شغلها جوه البيت بس (الريسيفر/الكاست/نقل الملفات) — الواي فاي بتاعها مبياكلش من باقة النت
 const Set<String> kLinkLocalPkgs = {'com.a2r.a2r_home', 'com.a2r.home', 'com.a2r.a2r_sat', 'com.a2r.link'};
 bool linkIsLocalPkg(String p) => kLinkLocalPkgs.contains(p);
@@ -38746,6 +39016,13 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                   Expanded(child: _big('النهارده', t.todayW, t.todayM, loc.todayL)),
                   Expanded(child: _big(linkCycleLabel(now, cd), t.monthW, t.monthM, loc.monthL)),
                 ]),
+                Builder(builder: (_) {
+                  final pv = linkPrevTotals(snap, now, startDay: cd);
+                  return Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text('الشهر اللي فات (${quotaPrevLabel(now, cd)}): ${fmtBytes(pv.w + pv.m)}${pc ? '' : ' — واي فاي ${fmtBytes(pv.w)} • خط الموبايل ${fmtBytes(pv.m)}'}',
+                          style: const TextStyle(color: kMuted, fontSize: 12.5)));
+                }),
                 if (!pc)
                   Padding(
                       padding: const EdgeInsets.only(top: 6),
