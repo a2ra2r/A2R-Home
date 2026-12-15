@@ -1038,12 +1038,12 @@ class Inbox:
         self.seq = 0
         self.changed = 0
 
-    def start(self, name, size, frm):
+    def start(self, name, size, frm, got=0):
         with self.lock:
             self.seq += 1
-            it = {"id": self.seq, "name": name, "size": int(size), "got": 0, "from": frm or "الموبايل",
+            it = {"id": self.seq, "name": name, "size": int(size), "got": int(got), "from": frm or "الموبايل",
                   "state": "receiving", "err": "", "t0": self.now(), "speed": 0.0,
-                  "_lt": self.now(), "_lg": 0, "done_at": 0.0}
+                  "_lt": self.now(), "_lg": int(got), "done_at": 0.0}
             self.items.append(it)
             del self.items[:-6]
             self.changed += 1
@@ -1100,6 +1100,32 @@ def inbox():
         _INBOX = Inbox()
     return _INBOX
 
+
+
+# ---- استكمال رفع Home (/upload) زي Link: الجزء اللي وصل يفضل على القرص،
+# والموبايل يسأل وصل قد إيه ويبعت الباقي بس. المفتاح بصمة أول حتة+الاسم+الحجم.
+def home_part_path(name, size, fp):
+    d = os.path.join(RECV_DIR, ".a2r_home_part")
+    key = hashlib.sha1(("%s|%s|%s" % (fp or "", safe_name(name), int(size))).encode("utf-8", "ignore")).hexdigest()
+    return os.path.join(d, key + ".part")
+
+def home_part_have(name, size, fp):
+    try:
+        n = os.path.getsize(home_part_path(name, size, fp))
+    except OSError:
+        return 0
+    return n if 0 <= n <= int(size) else 0
+
+def home_part_cleanup(max_age=7 * 86400):
+    d = os.path.join(RECV_DIR, ".a2r_home_part")
+    try:
+        now = time.time()
+        for n in os.listdir(d):
+            p = os.path.join(d, n)
+            if n.endswith(".part") and now - os.path.getmtime(p) > max_age:
+                os.remove(p)
+    except OSError:
+        pass
 
 class State:
     pairing = None
@@ -2758,7 +2784,16 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/info":
                 x0, y0, w, h = screen_rect()
                 return self._json(200, {"name": socket.gethostname(), "w": w, "h": h, "v": VERSION, "recv": RECV_DIR, "disk_free": free_space(RECV_DIR), "home": HOME, "macs": pc_macs(),
-                                        "mons": GRAB.monitors(), "admin": SELF_ADMIN})
+                                        "mons": GRAB.monitors(), "admin": SELF_ADMIN, "upload_resume": True})
+            if u.path == "/upload/status":
+                try:
+                    size = int(q.get("size", "0"))
+                except ValueError:
+                    size = 0
+                home_part_cleanup()
+                return self._json(200, {"ok": True, "resume": True,
+                                        "have": home_part_have(q.get("name", "file"), size, q.get("fp", "")) if size > 0 else 0,
+                                        "size": size})
             if u.path == "/sysinfo":
                 return self._json(200, sysinfo())
             if u.path == "/usage":
@@ -2970,6 +3005,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True})
             if u.path == "/upload":
                 # حد الملف 1 تيرا، والحد العملي مساحة القرص. البايتات بتتكتب حتت حتت على طول.
+                # استكمال زي Link: size=الحجم الكلي، offset=اللي وصل قبل كده، fp=بصمة الملف.
+                # من غير size دي نسخة Home قديمة: سلوكها زي ما هو بالظبط (من الأول، والجزء بيتمسح لو اتقطع).
                 try:
                     n = int(self.headers.get("Content-Length"))
                 except (TypeError, ValueError):
@@ -2977,28 +3014,55 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(411, {"error": "bad_length", "why": "الطلب جاي من غير حجم الملف"})
                 if n < 0:
                     return self._json(400, {"error": "bad_length", "why": "حجم الملف في الطلب غلط"})
-                if n > MAX_UPLOAD:
+                name = safe_name(q.get("name", "file"))
+                try:
+                    total = int(q.get("size", "0") or 0)
+                    offset = int(q.get("offset", "0") or 0)
+                except ValueError:
+                    total, offset = 0, 0
+                resume = total > 0
+                if resume:
+                    if total > MAX_UPLOAD or offset < 0 or offset > total or n != total - offset:
+                        return self._json(400, {"error": "bad_length", "why": "حجم الملف أو نقطة الاستكمال غلط",
+                                                "have": home_part_have(name, total, q.get("fp", ""))})
+                elif n > MAX_UPLOAD:
                     log("رفع من الموبايل اترفض: الملف أكبر من 1 تيرا")
                     return self._json(413, {"error": "bad_size", "why": "حجم الملف أكبر من الحد المسموح (1 تيرا)"})
                 os.makedirs(RECV_DIR, exist_ok=True)
-                with _UPLOAD_LOCK:  # رفعين بنفس الاسم في نفس الوقت ميكتبوش فوق بعض
-                    dst = unique_path(RECV_DIR, safe_name(q.get("name", "file")))
-                    part = dst + ".part"
-                    open(part, "wb").close()  # حجز الاسم لحد ما يخلص
+                if resume:
+                    home_part_cleanup()
+                    part = home_part_path(name, total, q.get("fp", ""))
+                    os.makedirs(os.path.dirname(part), exist_ok=True)
+                    have = home_part_have(name, total, q.get("fp", ""))
+                    if offset != have:
+                        # الموبايل يظبط نفسه على اللي عندنا فعلًا ويعيد من هنا
+                        return self._json(409, {"error": "offset", "have": have,
+                                                "why": "اللي وصل عند الكمبيوتر %s — هيكمل من هناك" % fmt_size(have)})
+                    dst = os.path.join(RECV_DIR, name)  # الاسم النهائي يتحجز وقت الاكتمال بس
+                else:
+                    total, offset = n, 0
+                    with _UPLOAD_LOCK:  # رفعين بنفس الاسم في نفس الوقت ميكتبوش فوق بعض
+                        dst = unique_path(RECV_DIR, name)
+                        part = dst + ".part"
+                        open(part, "wb").close()  # حجز الاسم لحد ما يخلص
                 frm = State.pairing.tokens.get(self._tok(), "الموبايل")
-                iid = inbox().start(os.path.basename(dst), n, frm)
-                full = disk_full_body(n, RECV_DIR)
+                iid = inbox().start(name, total, frm, got=offset)
+                full = disk_full_body(n, RECV_DIR)  # اللي فاضل بس، اللي وصل موجود خلاص
                 if full:
-                    try:
-                        os.remove(part)
-                    except OSError:
-                        pass
+                    if not resume:
+                        try:
+                            os.remove(part)
+                        except OSError:
+                            pass
                     inbox().finish(iid, False, full["why"])
-                    log("استقبال %s اترفض: %s" % (os.path.basename(dst), full["why"]))
+                    log("استقبال %s اترفض: %s" % (name, full["why"]))
                     State.toasts.put(("الاستقبال مكمّلش", full["why"]))
                     return self._json(507, full)
-                log("بيستلم من «%s»: %s (%s)" % (frm, os.path.basename(dst), fmt_size(n)))
-                State.toasts.put(("بيستلم من «%s»" % frm, "%s (%s)" % (os.path.basename(dst), fmt_size(n))))
+                if offset:
+                    log("بيكمّل استقبال من «%s»: %s (وصل %s من %s)" % (frm, name, fmt_size(offset), fmt_size(total)))
+                else:
+                    log("بيستلم من «%s»: %s (%s)" % (frm, name, fmt_size(total)))
+                State.toasts.put(("بيستلم من «%s»" % frm, "%s (%s)" % (name, fmt_size(total))))
                 try:
                     self.connection.settimeout(60)  # سكوت 60 ثانية = اتقطع، مش تعليق للأبد
                 except Exception:
@@ -3006,38 +3070,45 @@ class Handler(BaseHTTPRequestHandler):
                 tune_data_socket(self.connection)
                 left, werr = n, None
                 try:
-                    with open(part, "wb", buffering=1024 * 1024) as f:
+                    with open(part, "ab" if offset else "wb", buffering=1024 * 1024) as f:
                         while left > 0:
                             b = self.rfile.read(min(1024 * 1024, left))
                             if not b:
                                 break
                             f.write(b)
                             left -= len(b)
-                            inbox().progress(iid, n - left)
+                            inbox().progress(iid, total - left)
                 except OSError as e:
                     werr = e
-                # تأكيد صادق: الحجم اللي على القرص لازم يساوي اللي اتبعت (البروتوكول مفيهوش هاش)
-                if werr is not None or left or not os.path.exists(part) or os.path.getsize(part) != n:
-                    try:
-                        os.remove(part)
-                    except OSError:
-                        pass
+                got = total - left
+                # تأكيد صادق: الحجم اللي على القرص لازم يساوي الحجم الكلي (البروتوكول مفيهوش هاش)
+                if werr is not None or left or not os.path.exists(part) or os.path.getsize(part) != total:
+                    if not resume:
+                        try:
+                            os.remove(part)
+                        except OSError:
+                            pass
+                    # في الاستكمال الـ .part يفضل: المحاولة الجاية تكمل من got
                     if werr is not None and not isinstance(werr, (TimeoutError, ConnectionError)):
                         code, body = write_error_body(werr)
                     else:
                         code = 400
                         body = {"error": "incomplete",
-                                "why": "النقل اتقطع — وصل %s من %s" % (fmt_size(n - left), fmt_size(n))}
-                    body["got"], body["size"] = n - left, n
+                                "why": "النقل اتقطع — وصل %s من %s%s" % (fmt_size(got), fmt_size(total),
+                                       "، دوس ابعت تاني وهيكمل من مكانه" if resume else "")}
+                    body["got"], body["size"], body["have"] = got, total, got if resume else 0
                     inbox().finish(iid, False, body["why"])
-                    log("استقبال %s مكمّلش: %s" % (os.path.basename(dst), body["why"]))
+                    log("استقبال %s مكمّلش: %s" % (name, body["why"]))
                     State.toasts.put(("الاستقبال مكمّلش", body["why"]))
                     return self._json(code, body)
-                os.replace(part, dst)
+                with _UPLOAD_LOCK:
+                    if resume:  # الاسم النهائي يتحجز دلوقتي بس (القديم محجوز من الأول بـ .part)
+                        dst = unique_path(RECV_DIR, name)
+                    os.replace(part, dst)
                 inbox().finish(iid, True)
                 log("وصل من الموبايل: " + os.path.basename(dst))
                 State.toasts.put(("وصل من الموبايل ✓", os.path.basename(dst)))
-                return self._json(200, {"ok": True, "path": dst, "size": n})
+                return self._json(200, {"ok": True, "path": dst, "size": total, "resumed_from": offset})
             self._json(404, {"error": "no_route"})
         except ValueError as e:
             self._json(400, {"error": str(e)})
