@@ -15,7 +15,9 @@
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
-  والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس. التعريف ناقص = باقي البرنامج شغال عادي.
+  والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس — لحد لاعبين (موبايلين) في نفس
+  الوقت كل واحد دراع لوحده، واهتزاز اللعبة بيرجع للموبايل، وping لقياس التأخير.
+  التعريف ناقص = باقي البرنامج شغال عادي.
 """
 import errno
 import io
@@ -1162,6 +1164,7 @@ PAD_XBOX = {"square": "XUSB_GAMEPAD_X", "cross": "XUSB_GAMEPAD_A", "circle": "XU
             "down": "XUSB_GAMEPAD_DPAD_DOWN", "left": "XUSB_GAMEPAD_DPAD_LEFT",
             "right": "XUSB_GAMEPAD_DPAD_RIGHT", "ps": "XUSB_GAMEPAD_GUIDE"}
 PAD_TIMEOUT = 0.6  # ثانية من غير حزمة = الموبايل فصل: صفّر كل حاجة فورًا
+PAD_MAX_PLAYERS = 2  # لاعبين في نفس الوقت، كل موبايل دراع افتراضي لوحده
 
 
 def pad_zero():
@@ -1169,12 +1172,13 @@ def pad_zero():
 
 
 def pad_parse(data):
-    """حزمة دراع -> dict نضيف أو None. المحاور -1..1 (y لتحت موجب زي لمس الموبايل)، التريجرز 0..1."""
+    """حزمة دراع -> dict نضيف أو None. المحاور -1..1 (y لتحت موجب زي لمس الموبايل)، التريجرز 0..1.
+    أنواع الحزم: pad (حالة) وpadping (قياس تأخير — الرد padpong برقم اللاعب)."""
     try:
         d = json.loads(data.decode("utf-8"))
     except Exception:
         return None
-    if not isinstance(d, dict) or d.get("a2r") != "pad":
+    if not isinstance(d, dict) or d.get("a2r") not in ("pad", "padping"):
         return None
     tok = d.get("tok")
     if not isinstance(tok, str) or not tok:
@@ -1196,7 +1200,8 @@ def pad_parse(data):
         st["lt"] = 1.0
     if b >> PAD_BITS["r2"] & 1 and st["rt"] == 0:
         st["rt"] = 1.0
-    return {"tok": tok, "seq": d.get("seq"), "bye": bool(d.get("bye")), "state": st}
+    return {"tok": tok, "seq": d.get("seq"), "bye": bool(d.get("bye")),
+            "ping": d.get("a2r") == "padping", "t": d.get("t"), "state": st}
 
 
 def pad_xbox_state(st):
@@ -1207,40 +1212,66 @@ def pad_xbox_state(st):
             "rx": st["rx"], "ry": -st["ry"], "lt": st["lt"], "rt": st["rt"]}
 
 
+def pad_rumble_packet(large, small, player):
+    """حزمة اهتزاز اللعبة راجعة للموبايل (الموتور الكبير/الصغير 0..255 زي ما ViGEm بيبعت)."""
+    def cl(v):
+        try:
+            return max(0, min(255, int(v)))
+        except (TypeError, ValueError):
+            return 0
+    return {"a2r": "padrumble", "large": cl(large), "small": cl(small),
+            "player": int(player)}
+
+
 class Pad:
-    """استقبال حالة الدراع وتنفيذها على دراع افتراضي. كل حاجة اختيارية ومحمية:
-    أي عطل هنا مبيوقعش باقي A2R PC."""
+    """استقبال حالة الدراعات وتنفيذها على دراعات افتراضية — لحد لاعبين في نفس الوقت،
+    كل موبايل (توكن+عنوان) جلسة لوحده ودراع افتراضي لوحده وتصفير مستقل عند انقطاعه.
+    اهتزاز اللعبة بيرجع للموبايل صاحب الدراع (vgamepad register_notification).
+    كل حاجة اختيارية ومحمية: أي عطل هنا مبيوقعش باقي A2R PC."""
     driver_ok = False
     driver_why = "لسه ما اتفحصش"
-    last_at = 0.0       # آخر حزمة صحيحة (epoch)
-    device = ""         # اسم الموبايل المتصل
-    _pad = None
+    last_at = 0.0       # آخر حزمة صحيحة من أي لاعب (epoch) — للتوافق والحالة العامة
+    device = ""         # اسم آخر موبايل متصل
+    _pads = [None] * PAD_MAX_PLAYERS   # دراع افتراضي لكل لاعب (index = player-1)
     _vg = None
-    _state = pad_zero()
-    _lock = threading.Lock()
+    _sessions = {}      # (tok, ip) -> {player, device, last_at, addr, state, rumble, rumble_at}
+    _state = pad_zero()  # حالة لاعب 1 (للتوافق مع الاختبارات القديمة)
+    _lock = threading.RLock()
     _warned = False
     _retry_at = 0.0
+    _sock = None        # سوكيت الرد (pong/اهتزاز) — نفس سوكيت الاستقبال
 
+    # ---------------------------------------------------------- الدراع الافتراضي
     @classmethod
-    def _ensure_driver(cls):
-        """بيعمل الدراع الافتراضي أول ما يحتاجه، وبيحاول تاني كل 10 ثواني لو التعريف ناقص
+    def _ensure_driver(cls, player=1):
+        """بيعمل الدراع الافتراضي للاعب أول ما يحتاجه، وبيحاول تاني كل 10 ثواني لو التعريف ناقص
         (علشان لو اتثبت والبرنامج شغال يشتغل من غير إعادة تشغيل)."""
-        if cls._pad is not None:
+        idx = player - 1
+        if cls._pads[idx] is not None:
             return True
         if time.time() < cls._retry_at:
             return False
-        cls._retry_at = time.time() + 10
         try:
             import vgamepad as vg
             cls._vg = vg
-            cls._pad = vg.VX360Gamepad()
+            pad = vg.VX360Gamepad()
+            cls._pads[idx] = pad
+            # اهتزاز اللعبة: اللعبة تهز الدراع الافتراضي -> نبعت للموبايل صاحب الجلسة دي
+            try:
+                pad.register_notification(
+                    callback_function=lambda client, target, large, small, led, user_data, p=player:
+                        cls._on_rumble(p, large, small))
+            except Exception:
+                pass  # نسخة vgamepad من غير notification: اللعب شغال، الاهتزاز بس مش هيوصل
             cls.driver_ok = True
             cls.driver_why = ""
-            log("دراع اللعب جاهز ✓ (دراع Xbox افتراضي)")
+            log("دراع اللعب جاهز ✓ (دراع Xbox افتراضي للاعب %d)" % player)
             return True
         except Exception as e:
-            cls._pad = None
-            cls.driver_ok = False
+            cls._retry_at = time.time() + 10  # إعادة المحاولة بعد فشل بس (مش بعد نجاح لاعب تاني)
+            cls._pads[idx] = None
+            if not any(cls._pads):
+                cls.driver_ok = False
             cls.driver_why = ("تعريف الدراع الافتراضي (ViGEmBus) مش متثبت على الكمبيوتر — "
                               "ثبّته مرة واحدة من https://github.com/nefarius/ViGEmBus/releases "
                               "وبعدين الدراع هيشتغل لوحده من غير ما تقفل A2R PC. (%s)" % str(e)[:80])
@@ -1250,15 +1281,73 @@ class Pad:
             return False
 
     @classmethod
-    def apply(cls, st):
-        """ينفّذ الحالة على الدراع الافتراضي. بيرجع True لو اتنفذت فعلًا."""
+    def _send(cls, addr, obj):
+        """رد UDP للموبايل (pong/اهتزاز/اكتمل). من غير سوكيت (اختبارات) = تجاهل بهدوء."""
+        if cls._sock is None or not addr:
+            return False
+        try:
+            cls._sock.sendto(json.dumps(obj).encode("utf-8"), addr)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _session_for_player(cls, player):
+        for s in cls._sessions.values():
+            if s["player"] == player:
+                return s
+        return None
+
+    @classmethod
+    def _on_rumble(cls, player, large, small):
+        """callback من vgamepad (خيط التعريف): ابعت الاهتزاز لموبايل اللاعب ده بس.
+        بنخنق التكرار (نفس القيمة أو أسرع من 30ms) بس وقفة الاهتزاز (0,0) بتتبعت دايمًا."""
+        try:
+            pkt = pad_rumble_packet(large, small, player)
+            with cls._lock:
+                s = cls._session_for_player(player)
+                if s is None:
+                    return
+                now = time.time()
+                same = s.get("rumble") == (pkt["large"], pkt["small"])
+                if same and (pkt["large"] or pkt["small"]):
+                    if now - s.get("rumble_at", 0) < 0.25:
+                        return  # نبضة تذكير كل ربع ثانية بس لو الاهتزاز مكمل
+                elif now - s.get("rumble_at", 0) < 0.03 and (pkt["large"] or pkt["small"]):
+                    return
+                s["rumble"] = (pkt["large"], pkt["small"])
+                s["rumble_at"] = now
+                addr = s.get("addr")
+            cls._send(addr, pkt)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- الجلسات
+    @classmethod
+    def _assign(cls, key, device, addr):
+        """جلسة جديدة لأقل رقم لاعب فاضي، أو None لو اللاعبين اكتملوا."""
+        used = {s["player"] for s in cls._sessions.values()}
+        for player in range(1, PAD_MAX_PLAYERS + 1):
+            if player not in used:
+                cls._sessions[key] = {"player": player, "device": device,
+                                      "last_at": time.time(), "addr": addr,
+                                      "state": pad_zero(), "rumble": (0, 0),
+                                      "rumble_at": 0.0}
+                log("دراع اللعب: %s بقى لاعب %d" % (device, player))
+                return cls._sessions[key]
+        return None
+
+    @classmethod
+    def apply(cls, st, player=1):
+        """ينفّذ الحالة على الدراع الافتراضي بتاع اللاعب. بيرجع True لو اتنفذت فعلًا."""
         with cls._lock:
-            cls._state = dict(st)
-            if not cls._ensure_driver():
+            if player == 1:
+                cls._state = dict(st)
+            if not cls._ensure_driver(player):
                 return False
             try:
                 x = pad_xbox_state(st)
-                pad, vg = cls._pad, cls._vg
+                pad, vg = cls._pads[player - 1], cls._vg
                 pad.reset()
                 for name in x["buttons"]:
                     pad.press_button(button=getattr(vg.XUSB_BUTTON, name))
@@ -1269,50 +1358,126 @@ class Pad:
                 pad.update()
                 return True
             except Exception as e:
-                cls._pad = None
-                cls.driver_ok = False
+                cls._pads[player - 1] = None
+                if not any(cls._pads):
+                    cls.driver_ok = False
                 cls.driver_why = "الدراع الافتراضي وقف: %s" % str(e)[:120]
                 return False
 
     @classmethod
-    def release_all(cls):
-        """تصفير فوري: مفيش زرار يفضل معلّق بعد فصل الموبايل."""
-        with cls._lock:
-            cls._state = pad_zero()
-            cls.device = ""
-            if cls._pad is not None:
-                try:
-                    cls._pad.reset()
-                    cls._pad.update()
-                except Exception:
-                    cls._pad = None
+    def _zero_pad(cls, player):
+        pad = cls._pads[player - 1]
+        if pad is not None:
+            try:
+                pad.reset()
+                pad.update()
+            except Exception:
+                cls._pads[player - 1] = None
+                if not any(cls._pads):
                     cls.driver_ok = False
 
     @classmethod
-    def handle(cls, data, ip):
-        """حزمة واحدة من الشبكة. بيرجع True لو اتقبلت (LAN + توكن ربط صحيح)."""
+    def release_all(cls, player=None):
+        """تصفير فوري: مفيش زرار يفضل معلّق بعد فصل الموبايل.
+        player=None يصفّر الكل، ورقم لاعب يصفّر جلسته هو بس ويحرر مكانه."""
+        with cls._lock:
+            if player is None:
+                for p in range(1, PAD_MAX_PLAYERS + 1):
+                    cls._zero_pad(p)
+                cls._sessions.clear()
+                cls._state = pad_zero()
+                cls.device = ""
+                cls.last_at = 0.0
+                return
+            for key in [k for k, s in cls._sessions.items() if s["player"] == player]:
+                del cls._sessions[key]
+            cls._zero_pad(player)
+            if player == 1:
+                cls._state = pad_zero()
+            if not cls._sessions:
+                cls.device = ""
+                cls.last_at = 0.0
+
+    @classmethod
+    def handle(cls, data, ip, port=None):
+        """حزمة واحدة من الشبكة. بيرجع True لو اتقبلت (LAN + توكن ربط صحيح + فيه مكان لاعب)."""
         if not is_lan(ip):
             return False
         pkt = pad_parse(data)
         if pkt is None or State.pairing is None or not State.pairing.ok(pkt["tok"]):
             return False
-        cls.last_at = time.time()
-        cls.device = State.pairing.tokens.get(pkt["tok"], "الموبايل")
-        State.seen[pkt["tok"]] = cls.last_at
-        if pkt["bye"]:
-            cls.release_all()
-            cls.last_at = 0.0
+        addr = (ip, port) if port else None
+        device = State.pairing.tokens.get(pkt["tok"], "الموبايل")
+        key = (pkt["tok"], ip)
+        with cls._lock:
+            s = cls._sessions.get(key)
+            if s is None and not pkt["bye"]:
+                s = cls._assign(key, device, addr)
+                if s is None:
+                    # اللاعبين اكتملوا: بلّغ الموبايل التالت صراحة بدل التجاهل الصامت
+                    cls._send(addr, {"a2r": "padfull", "players": PAD_MAX_PLAYERS,
+                                     "max": PAD_MAX_PLAYERS})
+                    return False
+            if s is not None:
+                s["last_at"] = time.time()
+                s["device"] = device
+                if addr:
+                    s["addr"] = addr
+                player = s["player"]
+            else:
+                player = 0
+            cls.last_at = time.time()
+            cls.device = device
+            State.seen[pkt["tok"]] = cls.last_at
+        if pkt["ping"]:
+            cls._send(addr, {"a2r": "padpong", "t": pkt["t"], "player": player,
+                             "players": len(cls._sessions), "max": PAD_MAX_PLAYERS,
+                             "driver": cls.driver_ok})
             return True
-        cls.apply(pkt["state"])
+        if pkt["bye"]:
+            if player:
+                cls.release_all(player)
+            return True
+        with cls._lock:
+            s = cls._sessions.get(key)
+            if s is not None:
+                s["state"] = dict(pkt["state"])
+        cls.apply(pkt["state"], player)
         return True
 
     @classmethod
-    def status(cls):
-        ago = time.time() - cls.last_at if cls.last_at else None
-        return {"pad": True, "port": PAD_PORT, "driver": cls.driver_ok,
-                "why": "" if cls.driver_ok else cls.driver_why,
-                "connected": bool(ago is not None and ago <= PAD_TIMEOUT),
-                "device": cls.device, "last_ago": round(ago, 1) if ago is not None else None}
+    def status(cls, tok=None):
+        now = time.time()
+        with cls._lock:
+            players = []
+            for s in sorted(cls._sessions.values(), key=lambda x: x["player"]):
+                ago = now - s["last_at"]
+                players.append({"player": s["player"], "device": s["device"],
+                                "connected": ago <= PAD_TIMEOUT,
+                                "last_ago": round(ago, 1)})
+            mine = 0
+            if tok:
+                for (t, _ip), s in cls._sessions.items():
+                    if t == tok:
+                        mine = s["player"]
+                        break
+            ago = now - cls.last_at if cls.last_at else None
+            return {"pad": True, "port": PAD_PORT, "driver": cls.driver_ok,
+                    "why": "" if cls.driver_ok else cls.driver_why,
+                    "connected": any(p["connected"] for p in players),
+                    "device": cls.device,
+                    "last_ago": round(ago, 1) if ago is not None else None,
+                    "players": len(players), "max_players": PAD_MAX_PLAYERS,
+                    "player": mine, "sessions": players}
+
+    @classmethod
+    def _watchdog(cls):
+        """كل جلسة ساكتة أكتر من PAD_TIMEOUT تتصفّر لوحدها وتحرر مكانها."""
+        now = time.time()
+        stale = [s["player"] for s in list(cls._sessions.values())
+                 if now - s["last_at"] > PAD_TIMEOUT]
+        for player in stale:
+            cls.release_all(player)
 
     @classmethod
     def loop(cls):
@@ -1322,19 +1487,18 @@ class Pad:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("", PAD_PORT))
                 s.settimeout(0.2)
+                cls._sock = s
                 while True:
                     try:
                         data, addr = s.recvfrom(4096)
-                        cls.handle(data, addr[0])
+                        cls.handle(data, addr[0], addr[1])
                     except socket.timeout:
                         pass
                     except Exception:
                         pass
-                    # watchdog: الموبايل فصل/الواي فاي قطع = صفّر الأزرار فورًا
-                    if cls.last_at and time.time() - cls.last_at > PAD_TIMEOUT:
-                        cls.release_all()
-                        cls.last_at = 0.0
+                    cls._watchdog()
             except Exception:
+                cls._sock = None
                 time.sleep(2)
 
     @classmethod
@@ -2984,7 +3148,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/hello":
                 return self._json(200, x2_hello())
             if u.path == "/pad/status":
-                return self._json(200, Pad.status())
+                return self._json(200, Pad.status(self._tok()))
             if u.path == "/info":
                 x0, y0, w, h = screen_rect()
                 return self._json(200, {"name": socket.gethostname(), "w": w, "h": h, "v": VERSION, "recv": RECV_DIR, "disk_free": free_space(RECV_DIR), "home": HOME, "macs": pc_macs(),
