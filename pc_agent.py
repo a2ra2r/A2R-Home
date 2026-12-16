@@ -237,6 +237,133 @@ class Pairing:
             self.tokens.clear()
 
 
+class PadPair:
+    """ربط A2R PAD من غير كود: الموبايل يطلب، والكمبيوتر يوافق مرة واحدة بس
+    من شباك فيه اسم الموبايل، وبعدها نفس الموبايل (بهوية ثابتة محفوظة عنده)
+    بياخد توكنه لوحده كل مرة من غير كود ولا موافقة تاني. شبكة داخلية بس،
+    والتوكن نفسه بتاع الربط العادي وبيتلغي من «الغي ربطه» زي أي موبايل."""
+    lock = threading.Lock()
+    data = None          # {"approved": {device_id: {"token":..., "name":...}}}
+    pending = {}         # device_id -> {"name","ip","state","at","until"}
+    asks = queue.Queue()  # طلبات جديدة للشباك
+    ASK_S = 120          # الموافقة بتستنى دقيقتين وبعدها رفض لوحدها
+    REJECT_COOL_S = 60   # بعد الرفض ما يطلبش تاني قبل دقيقة
+
+    @classmethod
+    def _file(cls):
+        return os.path.join(APP_DIR, "pad_pair.json")
+
+    @classmethod
+    def load(cls):
+        if cls.data is None:
+            try:
+                with open(cls._file(), "r", encoding="utf-8") as f:
+                    d = json.load(f)
+            except Exception:
+                d = {}
+            if not isinstance(d, dict) or not isinstance(d.get("approved"), dict):
+                d = {"approved": {}}
+            cls.data = d
+        return cls.data
+
+    @classmethod
+    def save(cls):
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            tmp = cls._file() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cls.data, f, ensure_ascii=False)
+            os.replace(tmp, cls._file())
+        except Exception:
+            pass
+
+    @staticmethod
+    def clean_id(v):
+        v = str(v or "").strip()
+        return v if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", v) else ""
+
+    @staticmethod
+    def clean_name(v):
+        n = re.sub(r"[\x00-\x1f]", "", str(v or "")).strip()[:60]
+        return n or "موبايل A2R PAD"
+
+    @classmethod
+    def request(cls, dev_id, name, ip, now=None, ask=True):
+        """بيرجع (state, token): approved+توكن / asking / rejected / bad_id"""
+        now = time.time() if now is None else now
+        dev_id = cls.clean_id(dev_id)
+        if not dev_id:
+            return "bad_id", None
+        name = cls.clean_name(name)
+        with cls.lock:
+            ap = cls.load()["approved"].get(dev_id)
+            if ap and State.pairing is not None and ap.get("token") in State.pairing.tokens:
+                if ap.get("name") != name:
+                    ap["name"] = name
+                    cls.save()
+                return "approved", ap["token"]
+            p = cls.pending.get(dev_id)
+            if p and p["state"] == "asking" and now < p["until"]:
+                p["name"], p["ip"] = name, ip
+                return "asking", None
+            if p and p["state"] == "rejected" and now - p["at"] < cls.REJECT_COOL_S:
+                return "rejected", None
+            if not ask:
+                return "asking", None  # إعادة وصل سريعة: المعتمد بس، من غير طلب موافقة جديد
+            cls.pending[dev_id] = {"name": name, "ip": ip, "state": "asking",
+                                   "at": now, "until": now + cls.ASK_S}
+            cls.asks.put(dev_id)
+        log("طلب ربط دراع من «%s» (%s) — مستني موافقتك على الكمبيوتر" % (name, ip))
+        State.toasts.put(("طلب ربط A2R PAD", "«%s» عايز يتربط كدراع لعب — وافق من الشباك" % name))
+        return "asking", None
+
+    @classmethod
+    def decide(cls, dev_id, yes, now=None):
+        now = time.time() if now is None else now
+        with cls.lock:
+            p = cls.pending.get(dev_id)
+            if not p or p["state"] != "asking":
+                return False
+            if not yes:
+                p["state"], p["at"] = "rejected", now
+                log("اترفض ربط دراع «%s»" % p["name"])
+                return True
+            tok = secrets.token_hex(24)
+            State.pairing.tokens[tok] = p["name"]
+            cls.load()["approved"][dev_id] = {"token": tok, "name": p["name"]}
+            cls.save()
+            save_tokens(State.pairing.tokens)
+            p["state"], p["at"] = "approved", now
+            log("اتربط دراع «%s» ✓ — بعد كده هيتربط لوحده من غير موافقة" % p["name"])
+            return True
+
+    @classmethod
+    def asking(cls, now=None):
+        """أول طلب مستني موافقة (لشباك القبول)؛ اللي عدّى وقته بيترفض لوحده."""
+        now = time.time() if now is None else now
+        with cls.lock:
+            for dev_id, p in list(cls.pending.items()):
+                if p["state"] != "asking":
+                    continue
+                if now >= p["until"]:
+                    p["state"], p["at"] = "rejected", now
+                    continue
+                return dict(p, id=dev_id)
+            return None
+
+    @classmethod
+    def forget_token(cls, tok):
+        """«الغي ربطه» من الشباك بيلغي موافقة الدراع كمان، فيطلب موافقة جديدة."""
+        with cls.lock:
+            ap = cls.load()["approved"]
+            gone = [k for k, v in ap.items() if v.get("token") == tok]
+            for k in gone:
+                ap.pop(k, None)
+            if gone:
+                cls.save()
+            return bool(gone)
+
+
 DISCOVER_MAGIC = b"A2R-PC?"
 SHOW_MAGIC = b"A2R-PC-SHOW"
 
@@ -3445,7 +3572,7 @@ class Handler(BaseHTTPRequestHandler):
         if not is_lan(self.client_address[0]):
             self._json(403, {"error": "not_lan"})
             return False
-        if self.path.startswith("/pair") or self.path.startswith("/hello"):
+        if self.path.startswith("/pair") or self.path.startswith("/hello") or self.path.startswith("/pad/pair"):
             return True
         tok = self.headers.get("X-A2R-Token", "")
         if not State.pairing.ok(tok):
@@ -3635,6 +3762,13 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
+            if u.path == "/pad/pair":
+                # ربط الدراع من غير كود: طلب → موافقة مرة واحدة على الكمبيوتر → توكن
+                d = json.loads(self._body(4096) or b"{}")
+                st, tok = PadPair.request(d.get("id", ""), d.get("name", ""), self.client_address[0], ask=not d.get("quick"))
+                if st == "approved":
+                    return self._json(200, {"state": st, "token": tok, "name": socket.gethostname()})
+                return self._json(200 if st in ("asking", "rejected") else 400, {"state": st})
             if u.path == "/pair":
                 d = json.loads(self._body(4096) or b"{}")
                 tok, err = State.pairing.pair(d.get("code", ""), d.get("device", ""))
@@ -4966,6 +5100,67 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.t.stop()
             e.accept()
 
+    class PadAskDlg(QtWidgets.QDialog):
+        """طلب ربط دراع A2R PAD — موافقة مرة واحدة وبعدها بيتربط لوحده."""
+
+        def __init__(self, p):
+            super().__init__(None, Qt.WindowStaysOnTopHint | Qt.Dialog)
+            self.p = p
+            self.setWindowTitle("A2R PC — طلب ربط دراع")
+            self.setMinimumWidth(380)
+            v = QtWidgets.QVBoxLayout(self)
+            v.setContentsMargins(18, 16, 18, 16)
+            v.setSpacing(10)
+            t = QtWidgets.QLabel("«%s» عايز يتربط كدراع لعب (A2R PAD)" % p["name"])
+            t.setStyleSheet("font-size:16px; font-weight:700;")
+            t.setWordWrap(True)
+            t.setAlignment(Qt.AlignCenter)
+            v.addWidget(t)
+            s = QtWidgets.QLabel("وافق مرة واحدة بس، وبعدها هيتربط لوحده كل مرة من غير كود.\nالعنوان: %s" % p["ip"])
+            s.setObjectName("muted")
+            s.setWordWrap(True)
+            s.setAlignment(Qt.AlignCenter)
+            v.addWidget(s)
+            row = QtWidgets.QHBoxLayout()
+            rej = QtWidgets.QPushButton("رفض")
+            rej.setObjectName("danger")
+            rej.clicked.connect(lambda: self._decide(False))
+            acc = QtWidgets.QPushButton("قبول")
+            acc.setObjectName("gold")
+            acc.setDefault(True)
+            acc.clicked.connect(lambda: self._decide(True))
+            row.addWidget(rej, 1)
+            row.addWidget(acc, 1)
+            v.addLayout(row)
+            self.cd = QtWidgets.QLabel("")
+            self.cd.setObjectName("muted")
+            self.cd.setAlignment(Qt.AlignCenter)
+            v.addWidget(self.cd)
+            self.t = QtCore.QTimer(self)
+            self.t.timeout.connect(self._tick)
+            self.t.start(500)
+            self._tick()
+
+        def _decide(self, yes):
+            PadPair.decide(self.p["id"], yes)
+            self.t.stop()
+            self.accept()
+
+        def _tick(self):
+            cur = PadPair.pending.get(self.p["id"], {})
+            if cur.get("state") != "asking":
+                self.t.stop()
+                self.accept()
+                return
+            self.cd.setText("بيترفض لوحده بعد %s لو مردتش" % _fmt_eta(self.p["until"] - time.time()))
+
+        def closeEvent(self, e):
+            cur = PadPair.pending.get(self.p["id"], {})
+            if cur.get("state") == "asking":
+                PadPair.decide(self.p["id"], False)
+            self.t.stop()
+            e.accept()
+
     class PeerDlg(QtWidgets.QDialog):
         """ابعت لمين؟ — الموبايلات اللي عليها A2R Link على نفس الشبكة (بيدوّر كل 3 ثواني) + اكتب الرقم"""
 
@@ -5250,6 +5445,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             xr.addWidget(self.x2_c)
             v.addLayout(xr)
             self._x2_ask = None
+            self._pad_ask = None
             self._x2_changed = -1
             return w
 
@@ -5528,6 +5724,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
         def forget(self, tok, name):
             if QtWidgets.QMessageBox.question(self, "A2R PC", "تلغي ربط «%s»؟ هيحتاج يتربط تاني بكود جديد." % name) == QtWidgets.QMessageBox.Yes:
                 State.pairing.forget(tok)
+                PadPair.forget_token(tok)
                 save_tokens(State.pairing.tokens)
                 log("اتلغى ربط " + name)
                 self.refresh(force=True)
@@ -5775,6 +5972,20 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             d = AskDlg(a)
             win._x2_ask = d
             d.finished.connect(lambda _=0, dd=d: setattr(win, "_x2_ask", None) if win._x2_ask is dd else None)
+            d.show()
+            d.raise_()
+            d.activateWindow()
+        # ربط الدراع: طلب A2R PAD → شباك موافقة مرة واحدة فيه اسم الموبايل
+        try:
+            while True:
+                PadPair.asks.get_nowait()
+        except queue.Empty:
+            pass
+        pa = PadPair.asking()
+        if pa and (win._pad_ask is None or win._pad_ask.p["id"] != pa["id"]):
+            d = PadAskDlg(pa)
+            win._pad_ask = d
+            d.finished.connect(lambda _=0, dd=d: setattr(win, "_pad_ask", None) if win._pad_ask is dd else None)
             d.show()
             d.raise_()
             d.activateWindow()
