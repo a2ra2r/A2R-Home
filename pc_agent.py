@@ -17,7 +17,9 @@
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
   والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس — لحد أربعة لعيبة (أربع
   موبايلات) في نفس الوقت كل واحد دراع لوحده وخانة لاعب 1-4، واهتزاز اللعبة بيرجع
-  لموبايل صاحب كل دراع، وping لقياس التأخير. التعريف ناقص = باقي البرنامج شغال عادي.
+  لموبايل صاحب كل دراع، وping لقياس التأخير. ملف تثبيت تعريف ViGEmBus الرسمي 1.22.0
+  مضمّن جوه الـexe وبيتثبت لوحده أول مرة لو مش موجود (موافقة ويندوز مرة واحدة)،
+  ولو التثبيت فشل باقي البرنامج شغال عادي.
 - ماوس وكيبورد من الموبايل على نفس UDP 47820 ونفس التوكن (padmouse/padkey/padtext):
   تحريك مؤشر وكليك وسكرول ومفاتيح وكتابة نص بـ SendInput — LAN وتوكن صحيح بس.
 """
@@ -1321,6 +1323,56 @@ def pad_input_parse(data):
     return {"tok": tok, "kind": "text", "text": text}
 
 
+# تعريف الدراع الافتراضي ViGEmBus 1.22.0 (Nefarius Software Solutions e.U.) مضمّن جوه
+# الـexe: ملف التثبيت الرسمي + نص ترخيصه. الترخيص BSD-3-Clause بيسمح بإعادة التوزيع
+# بشرط نص الحقوق والترخيص يفضل معاه (ViGEmBus-LICENSE.txt مضمّن جنبه في البناء).
+VIGEM_INSTALLER = "ViGEmBus_1.22.0_x64_x86_arm64.exe"
+VIGEM_SHA256 = "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a"
+VIGEM_PARAMS = "/exenoui /qn /norestart"  # تثبيت صامت من غير شبابيك (Advanced Installer)
+
+
+def vigem_bundled_path(dirs=None):
+    """مكان ملف تثبيت التعريف المضمّن (جوه exe PyInstaller أو جنب السكربت) أو None."""
+    if dirs is None:
+        dirs = [getattr(sys, "_MEIPASS", None),
+                os.path.dirname(os.path.abspath(__file__)),
+                os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv else None]
+    for d in dirs:
+        if d:
+            cand = os.path.join(d, VIGEM_INSTALLER)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def vigem_sha_ok(path):
+    """التحقق من بصمة ملف التثبيت قبل تشغيله — ملف متغير ما يشتغلش أبدًا."""
+    import hashlib
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest() == VIGEM_SHA256
+    except Exception:
+        return False
+
+
+def vigem_installed():
+    """التعريف متثبت فعلًا؟ خدمة ViGEmBus في الريجستري أو ملف التعريف نفسه."""
+    if not IS_WIN:
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Services\ViGEmBus"):
+            return True
+    except Exception:
+        pass
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    return os.path.isfile(os.path.join(root, "System32", "drivers", "ViGEmBus.sys"))
+
+
 class Pad:
     """استقبال حالة الدراعات وتنفيذها على دراعات افتراضية — لحد أربعة لعيبة في نفس الوقت،
     كل موبايل (توكن+عنوان) خانة لاعب 1-4 وجلسة لوحده ودراع افتراضي لوحده وتصفير مستقل
@@ -1340,9 +1392,105 @@ class Pad:
     _lock = threading.RLock()
     _warned = False
     _retry_at = 0.0
+    _install_tried = False  # محاولة تثبيت التعريف مرة واحدة بس في كل تشغيل
+    _installing = False
     _sock = None        # سوكيت الرد (pong/اهتزاز) — نفس سوكيت الاستقبال
 
     # ---------------------------------------------------------- الدراع الافتراضي
+    @classmethod
+    def _install_driver(cls):
+        """يثبّت تعريف ViGEmBus المضمّن لوحده (خيط خلفي، مرة واحدة في التشغيل).
+        موافقة ويندوز/الأدمن بتظهر مرة واحدة ودي طبيعية. أي فشل = رسالة عربية
+        واضحة وباقي البرنامج شغال، ومفيش محاولات متكررة تزعج المستخدم."""
+        with cls._lock:
+            if cls._install_tried or cls._installing or not IS_WIN:
+                return
+            cls._install_tried = True
+            cls._installing = True
+        try:
+            if vigem_installed():
+                return
+            src = vigem_bundled_path()
+            if not src or not vigem_sha_ok(src):
+                cls.driver_why = ("تعريف الدراع الافتراضي (ViGEmBus) مش متثبت، وملف "
+                                  "تثبيته مش موجود جوه البرنامج — حدّث A2R PC لآخر نسخة.")
+                log("دراع اللعب: " + cls.driver_why)
+                return
+            # نسخة في مجلد مؤقت ثابت الاسم قبل التشغيل بصلاحيات أدمن
+            dst_dir = os.path.join(os.environ.get("TEMP", os.path.expanduser("~")), "A2R")
+            os.makedirs(dst_dir, exist_ok=True)
+            dst = os.path.join(dst_dir, VIGEM_INSTALLER)
+            shutil.copyfile(src, dst)
+            if not vigem_sha_ok(dst):
+                cls.driver_why = "ملف تثبيت تعريف الدراع ما عدّاش فحص السلامة، فما اتشغّلش."
+                log("دراع اللعب: " + cls.driver_why)
+                return
+            cls.driver_why = ("بيتثبت تعريف الدراع الافتراضي (ViGEmBus) دلوقتي — "
+                              "وافق على موافقة ويندوز لو ظهرت، مرة واحدة بس.")
+            log("دراع اللعب: " + cls.driver_why)
+            code = cls._run_elevated(dst, VIGEM_PARAMS)
+            if code in (0, 3010, 1641) or vigem_installed():
+                cls._retry_at = 0.0
+                if code in (3010, 1641):
+                    cls.driver_why = ("تعريف الدراع اتثبت ومحتاج إعادة تشغيل الكمبيوتر "
+                                      "مرة واحدة علشان الدراع يشتغل.")
+                    log("دراع اللعب: " + cls.driver_why)
+                else:
+                    log("دراع اللعب: تعريف ViGEmBus اتثبت ✓")
+                cls._ensure_driver(1)
+            elif code == 1223:  # المستخدم رفض موافقة ويندوز
+                cls.driver_why = ("تثبيت تعريف الدراع الافتراضي (ViGEmBus) اتلغى عند "
+                                  "موافقة ويندوز — اقفل A2R PC وافتحه تاني ووافق "
+                                  "علشان الدراع يشتغل.")
+                log("دراع اللعب: " + cls.driver_why)
+            else:
+                cls.driver_why = ("تثبيت تعريف الدراع الافتراضي (ViGEmBus) فشل "
+                                  "(كود %s) — جرّب تقفل A2R PC وتفتحه تاني، وباقي "
+                                  "البرنامج شغال عادي." % code)
+                log("دراع اللعب: " + cls.driver_why)
+        except Exception as e:
+            cls.driver_why = ("تثبيت تعريف الدراع الافتراضي (ViGEmBus) فشل: %s — "
+                              "باقي البرنامج شغال عادي." % str(e)[:100])
+            log("دراع اللعب: " + cls.driver_why)
+        finally:
+            cls._installing = False
+
+    @staticmethod
+    def _run_elevated(path, params):
+        """تشغيل ملف التثبيت بصلاحيات أدمن (ShellExecuteEx runas) واستنى يخلص.
+        بيرجع كود الخروج، و1223 لو المستخدم رفض موافقة ويندوز."""
+        import ctypes
+        from ctypes import wintypes
+
+        class SHELLEXECUTEINFOW(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong),
+                        ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+                        ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                        ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+                        ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                        ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                        ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE),
+                        ("hProcess", wintypes.HANDLE)]
+
+        SEE_MASK_NOCLOSEPROCESS = 0x00000040
+        info = SHELLEXECUTEINFOW()
+        info.cbSize = ctypes.sizeof(info)
+        info.fMask = SEE_MASK_NOCLOSEPROCESS
+        info.lpVerb = "runas"
+        info.lpFile = path
+        info.lpParameters = params
+        info.nShow = 0  # SW_HIDE: التثبيت صامت أصلًا، موافقة ويندوز بس اللي تظهر
+        shell32 = ctypes.windll.shell32
+        if not shell32.ShellExecuteExW(ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            return err if err else -1
+        kernel32 = ctypes.windll.kernel32
+        kernel32.WaitForSingleObject(info.hProcess, 10 * 60 * 1000)
+        code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+        kernel32.CloseHandle(info.hProcess)
+        return int(code.value)
+
     @classmethod
     def _ensure_driver(cls, player=1):
         """بيعمل الدراع الافتراضي للاعب أول ما يحتاجه، وبيحاول تاني كل 10 ثواني لو التعريف ناقص
@@ -1373,9 +1521,17 @@ class Pad:
             cls._pads[idx] = None
             if not any(cls._pads):
                 cls.driver_ok = False
-            cls.driver_why = ("تعريف الدراع الافتراضي (ViGEmBus) مش متثبت على الكمبيوتر — "
-                              "ثبّته مرة واحدة من https://github.com/nefarius/ViGEmBus/releases "
-                              "وبعدين الدراع هيشتغل لوحده من غير ما تقفل A2R PC. (%s)" % str(e)[:80])
+            if IS_WIN and not vigem_installed() and not cls._install_tried:
+                # أول مرة والتعريف مش موجود: البرنامج يثبته لوحده من الملف المضمّن
+                cls.driver_why = ("تعريف الدراع الافتراضي (ViGEmBus) مش متثبت — "
+                                  "A2R PC هيثبته لوحده دلوقتي، وافق على موافقة "
+                                  "ويندوز لو ظهرت (مرة واحدة بس).")
+                threading.Thread(target=cls._install_driver, daemon=True,
+                                 name="a2r-vigem-install").start()
+            elif not cls._installing:
+                cls.driver_why = ("الدراع الافتراضي (ViGEmBus) مش جاهز دلوقتي (%s) — لو التعريف "
+                                  "لسه بيتثبت استنى ثواني، وباقي البرنامج شغال عادي."
+                                  % str(e)[:80])
             if not cls._warned:
                 cls._warned = True
                 log("دراع اللعب: " + cls.driver_why)
