@@ -4516,6 +4516,7 @@ class Updater:
     got = 0
     speed = 0.0
     err = ""
+    msg = ""            # نتيجة آخر فحص — بتظهر دايمًا في الشباك
     ready_path = ""
     _told = ""
 
@@ -4523,7 +4524,7 @@ class Updater:
     def snapshot(cls):
         with cls.lock:
             return {"avail": dict(cls.avail) if cls.avail else None, "state": cls.state,
-                    "got": cls.got, "speed": cls.speed, "err": cls.err}
+                    "got": cls.got, "speed": cls.speed, "err": cls.err, "msg": cls.msg}
 
     @classmethod
     def check(cls, opener=None):
@@ -4531,6 +4532,7 @@ class Updater:
             if cls.state in ("checking", "downloading"):
                 return cls.avail
             cls.state = "checking"
+            cls.msg = "بيفحص التحديث…"
         try:
             req = urllib.request.Request(
                 "https://api.github.com/repos/%s/releases?per_page=30" % UPDATE_REPO,
@@ -4538,10 +4540,21 @@ class Updater:
             with (opener or urllib.request.urlopen)(req, timeout=20) as r:
                 releases = json.loads(r.read().decode("utf-8"))
             found = pick_pc_release(releases)
+            err = ""
         except Exception:
             found = None
+            err = "مش عارف يوصل لGitHub — اتأكد إن فيه نت وحاول تاني"
         with cls.lock:
             cls.state = "idle" if cls.state == "checking" else cls.state
+            if err:
+                cls.msg = err
+                log("فحص التحديث: " + err)
+            elif found:
+                cls.msg = "في نسخة جديدة: A2R PC v" + found["version"]
+            else:
+                cls.avail = None
+                cls.msg = "إنت على أحدث نسخة (v%s) ✓" % VERSION
+                log("فحص التحديث: أحدث نسخة v" + VERSION)
             if found:
                 cls.avail = found
                 if cls._told != found["version"]:
@@ -5555,8 +5568,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
         def upd_status(self):
             u = Updater.snapshot()
             if not u["avail"]:
-                self.upd_box.setVisible(False)
+                if u["msg"]:
+                    self.upd_box.setVisible(True)
+                    self.upd_l.setText(u["msg"])
+                    self.upd_bar.setVisible(False)
+                    self.upd_b.setVisible(False)
+                else:
+                    self.upd_box.setVisible(False)
                 return
+            self.upd_b.setVisible(True)
             self.upd_box.setVisible(True)
             v, size = u["avail"]["version"], u["avail"]["size"]
             if u["state"] == "downloading":
