@@ -350,6 +350,13 @@ class PadPair:
             return None
 
     @classmethod
+    def asking_count(cls):
+        """عدد طلبات الربط المستنية موافقة دلوقتي — كل موبايل طلب لوحده،
+        والموافقة على واحد ما تلغيش الباقيين."""
+        with cls.lock:
+            return sum(1 for p in cls.pending.values() if p["state"] == "asking")
+
+    @classmethod
     def forget_token(cls, tok):
         """«الغي ربطه» من الشباك بيلغي موافقة الدراع كمان، فيطلب موافقة جديدة."""
         with cls.lock:
@@ -1541,8 +1548,8 @@ class Pad:
                                   "تثبيته مش موجود جوه البرنامج — حدّث A2R PC لآخر نسخة.")
                 log("دراع اللعب: " + cls.driver_why)
                 return
-            # نسخة في مجلد مؤقت ثابت الاسم قبل التشغيل بصلاحيات أدمن
-            dst_dir = os.path.join(os.environ.get("TEMP", os.path.expanduser("~")), "A2R")
+            # نسخة في مجلد ثابت (مش Temp: الأنتي فايروس بيحجز الملفات التنفيذية هناك)
+            dst_dir = os.path.join(APP_DIR, "driver")
             os.makedirs(dst_dir, exist_ok=True)
             dst = os.path.join(dst_dir, VIGEM_INSTALLER)
             shutil.copyfile(src, dst)
@@ -4428,7 +4435,9 @@ def parse_version(v):
 
 
 def pick_pc_release(releases, current=VERSION):
-    """من رد GitHub releases: أحدث pc-vX.Y.Z أكبر من الحالي وفيه A2R-PC.exe. None لو مفيش."""
+    """من رد GitHub releases: أحدث pc-vX.Y.Z أكبر من الحالي. الشكل الجديد A2R-PC.zip
+    (مجلد برنامج ثابت ما بيفكش نفسه في Temp — ملف واحد كان بيوقع Failed to load
+    Python DLL لما الأنتي فايروس يحجز الـDLL وقت الفك)، وA2R-PC.exe القديم احتياطي."""
     cur = parse_version(current) or (0, 0, 0)
     best = None
     for r in releases or []:
@@ -4440,16 +4449,22 @@ def pick_pc_release(releases, current=VERSION):
         ver = parse_version(m.group(1))
         if not ver or ver <= cur or (best and ver <= best[0]):
             continue
+        assets = {}
         for a in r.get("assets") or []:
-            if not isinstance(a, dict) or a.get("name") != "A2R-PC.exe":
+            if isinstance(a, dict) and a.get("name") in ("A2R-PC.zip", "A2R-PC.exe"):
+                assets[a["name"]] = a
+        for name in ("A2R-PC.zip", "A2R-PC.exe"):
+            a = assets.get(name)
+            if not a:
                 continue
             url = str(a.get("browser_download_url") or "")
             size = int(a.get("size") or 0)
             if size <= 0 or not url.startswith("https://github.com/" + UPDATE_REPO + "/releases/download/"):
                 continue
             digest = str(a.get("digest") or "")
-            best = (ver, {"version": m.group(1), "url": url, "size": size,
+            best = (ver, {"version": m.group(1), "url": url, "size": size, "kind": name.rsplit(".", 1)[1],
                           "sha256": digest[7:].lower() if digest.startswith("sha256:") else ""})
+            break
     return best[1] if best else None
 
 
@@ -4485,6 +4500,75 @@ def update_helper_bat(exe, new_exe, pid, ok_file):
         'del "%NEW%" 2>nul',
     ]
     return "\r\n".join(lines) + "\r\n"
+
+
+def update_helper_bat_dir(install_dir, staged_dir, pid, ok_file):
+    """مساعد تركيب شكل المجلد: بيستنى البرنامج يقفل، يحتفظ بنسخة من الـexe ومجلد
+    _internal الحاليين، ينسخ الجديد مكانهم (robocopy علشان لو المجلدات على درايفات
+    مختلفة)، يشغّل الجديد، ولو مفتحش في 30 ثانية يرجّع القديم زي ما كان."""
+    esc = lambda x: str(x).replace("%", "%%")
+    lines = [
+        "@echo off",
+        "setlocal",
+        'set "DIR=' + esc(install_dir) + '"',
+        'set "NEW=' + esc(staged_dir) + '"',
+        'set "OK=' + esc(ok_file) + '"',
+        'set "BAK=%DIR%\\a2r-bak"',
+        ":wait",
+        'tasklist /FI "PID eq %d" 2>nul | find "%d" >nul && (timeout /t 1 /nobreak >nul & goto wait)' % (pid, pid),
+        'if exist "%BAK%" rmdir /S /Q "%BAK%"',
+        'mkdir "%BAK%"',
+        'copy /Y "%DIR%\\A2R-PC.exe" "%BAK%\\A2R-PC.exe" >nul || goto rollback',
+        'if exist "%DIR%\\_internal" move "%DIR%\\_internal" "%BAK%\\_internal" >nul || goto rollback',
+        'del "%OK%" 2>nul',
+        'robocopy "%NEW%\\_internal" "%DIR%\\_internal" /E /NFL /NDL /NJH /NJS /NC /NS >nul',
+        'if errorlevel 8 goto rollback',
+        'copy /Y "%NEW%\\A2R-PC.exe" "%DIR%\\A2R-PC.exe" >nul || goto rollback',
+        'copy /Y "%NEW%\\a2r-pc.marker" "%DIR%\\a2r-pc.marker" >nul 2>nul',
+        'start "" "%DIR%\\A2R-PC.exe"',
+        "set /a n=0",
+        ":check",
+        'if exist "%OK%" goto done',
+        "timeout /t 1 /nobreak >nul",
+        "set /a n+=1",
+        "if %n% LSS 30 goto check",
+        'taskkill /IM "A2R-PC.exe" /F >nul 2>nul',
+        "timeout /t 2 /nobreak >nul",
+        ":rollback",
+        'if exist "%DIR%\\_internal" rmdir /S /Q "%DIR%\\_internal"',
+        'if exist "%BAK%\\_internal" move "%BAK%\\_internal" "%DIR%\\_internal" >nul',
+        'if exist "%BAK%\\A2R-PC.exe" copy /Y "%BAK%\\A2R-PC.exe" "%DIR%\\A2R-PC.exe" >nul',
+        'start "" "%DIR%\\A2R-PC.exe"',
+        ":done",
+        'if exist "%BAK%" rmdir /S /Q "%BAK%"',
+        'if exist "%NEW%" rmdir /S /Q "%NEW%"',
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def extract_update_zip(zip_path, dest):
+    """بيفك A2R-PC.zip بأمان (مفيش مسارات تطلع بره مجلد الفك) ويرجع مجلد البرنامج
+    الجاهز (اللي فيه A2R-PC.exe و_internal والعلامة) أو None."""
+    import zipfile
+    try:
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest, exist_ok=True)
+        root = os.path.realpath(dest)
+        with zipfile.ZipFile(zip_path) as z:
+            for info in z.infolist():
+                target = os.path.realpath(os.path.join(dest, info.filename))
+                if target != root and not target.startswith(root + os.sep):
+                    return None
+            z.extractall(dest)
+        for cand in (os.path.join(dest, "A2R-PC"), dest):
+            if (os.path.isfile(os.path.join(cand, "A2R-PC.exe"))
+                    and os.path.isdir(os.path.join(cand, "_internal"))
+                    and os.path.isfile(os.path.join(cand, "a2r-pc.marker"))):
+                return cand
+    except Exception as e:
+        log("فك تحديث المجلد فشل: %s" % e)
+    return None
 
 
 def update_mark_started():
@@ -4578,7 +4662,7 @@ class Updater:
                 return
             info = dict(cls.avail)
             cls.state, cls.err, cls.got, cls.speed = "downloading", "", 0, 0.0
-        dst = os.path.join(UPDATE_DIR, "A2R-PC-%s.exe" % info["version"])
+        dst = os.path.join(UPDATE_DIR, "A2R-PC-%s.%s" % (info["version"], info.get("kind") or "exe"))
         part = dst + ".part"
         try:
             os.makedirs(UPDATE_DIR, exist_ok=True)
@@ -4618,9 +4702,11 @@ class Updater:
                     os.remove(part)
                     raise IOError("الهاش مش مطابق — الملف اتمسح، جرّب تاني")
             with open(part, "rb") as f:
-                if f.read(2) != b"MZ":
-                    os.remove(part)
-                    raise IOError("اللي نزل مش برنامج ويندوز — اتمسح")
+                magic = f.read(4)
+            want = b"PK\x03\x04" if info.get("kind") == "zip" else b"MZ"
+            if not magic.startswith(want):
+                os.remove(part)
+                raise IOError("اللي نزل مش ملف تحديث سليم — اتمسح")
             os.replace(part, dst)
             with cls.lock:
                 cls.state, cls.ready_path, cls.got = "ready", dst, info["size"]
@@ -4641,6 +4727,22 @@ class Updater:
         if not (IS_WIN and getattr(sys, "frozen", False)):
             return False
         exe = exe_path()
+        install_dir = os.path.dirname(exe)
+        if info.get("kind") == "zip":
+            # تركيب المجلد بس لو البرنامج شغال من مجلده الثابت (العلامة جنب الـexe) —
+            # غير كده ما نلمسش مجلد مش بتاعنا، والتحديث يتنزّل يدوي مرة واحدة
+            if not os.path.isfile(os.path.join(install_dir, "a2r-pc.marker")):
+                with cls.lock:
+                    cls.err = "نزّل A2R-PC.zip مرة واحدة وفكّه وشغّل البرنامج من جوه مجلده"
+                return False
+            staged = extract_update_zip(new_exe, os.path.join(UPDATE_DIR, "staged-" + info["version"]))
+            if not staged:
+                with cls.lock:
+                    cls.err = "ملف التحديث ما اتفكش سليم — جرّب تنزّله تاني"
+                return False
+            helper = update_helper_bat_dir(install_dir, staged, os.getpid(), UPDATE_OK)
+        else:
+            helper = update_helper_bat(exe, new_exe, os.getpid(), UPDATE_OK)
         os.makedirs(UPDATE_DIR, exist_ok=True)
         with open(UPDATE_PENDING, "w", encoding="utf-8") as f:
             json.dump({"version": info["version"], "exe": exe}, f)
@@ -4650,7 +4752,7 @@ class Updater:
             pass
         bat = os.path.join(UPDATE_DIR, "apply-update.bat")
         with open(bat, "w", encoding="utf-8", newline="") as f:
-            f.write(update_helper_bat(exe, new_exe, os.getpid(), UPDATE_OK))
+            f.write(helper)
         subprocess.Popen(["cmd.exe", "/c", bat], creationflags=0x08000000, close_fds=True)
         return True
 
@@ -5130,7 +5232,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             t.setWordWrap(True)
             t.setAlignment(Qt.AlignCenter)
             v.addWidget(t)
-            s = QtWidgets.QLabel("وافق مرة واحدة بس، وبعدها هيتربط لوحده كل مرة من غير كود.\nالعنوان: %s" % p["ip"])
+            extra = PadPair.asking_count() - 1
+            s = QtWidgets.QLabel("وافق مرة واحدة بس، وبعدها هيتربط لوحده كل مرة من غير كود.\nالعنوان: %s" % p["ip"]
+                                 + ("\nوفيه %d طلب ربط تاني مستني موافقتك بعده" % extra if extra > 0 else ""))
             s.setObjectName("muted")
             s.setWordWrap(True)
             s.setAlignment(Qt.AlignCenter)
@@ -5954,7 +6058,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.new_b.setVisible(bool(p.tokens))
             pa = PadPair.asking()
             if pa:
-                self.pad_l.setText("طلب ربط دراع من «%s» — دوس «قبول الربط» مرة واحدة وبعدها هيتربط لوحده." % pa["name"])
+                extra = PadPair.asking_count() - 1
+                self.pad_l.setText("طلب ربط دراع من «%s» — دوس «قبول الربط» مرة واحدة وبعدها هيتربط لوحده." % pa["name"]
+                                   + (" وفيه %d طلب تاني مستني بعده." % extra if extra > 0 else ""))
                 self.pad_rej.setVisible(True)
                 self.pad_acc.setVisible(True)
             else:
