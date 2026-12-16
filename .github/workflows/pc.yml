@@ -33,13 +33,19 @@ jobs:
         env:
           VGAMEPAD_SKIP_VIGEMBUS_INSTALL: 'true'
         timeout-minutes: 10
-        run: python -m pip install pyinstaller==6.22.3 pyside6-essentials==6.12.0 mss==10.0.0 pillow==11.1.0 vgamepad==0.2.0
+        run: |
+          python -m pip install pyinstaller==6.22.3 pyside6-essentials==6.12.0 mss==10.0.0 pillow==11.1.0
+          if ($LASTEXITCODE) { exit 1 }
+          python -m pip install --no-deps vgamepad==0.2.0
+          if ($LASTEXITCODE) { exit 1 }
+          python -m pip show vgamepad
 
       - name: Check code
         run: |
           python -m py_compile pc_agent.py
           if ($LASTEXITCODE) { exit 1 }
-          python -c "import PySide6.QtWidgets, mss.windows, PIL.Image, vgamepad; print('imports ok')"
+          # vgamepad ما يتعملوش import هنا: تحميله بيحتاج تعريف ViGEmBus على الجهاز، وCI معندوش التعريف
+          python -c "import PySide6.QtWidgets, mss.windows, PIL.Image, importlib.util; assert importlib.util.find_spec('vgamepad'); print('imports ok')"
           if ($LASTEXITCODE) { exit 1 }
           if (!(Test-Path app.ico)) { Write-Error 'app.ico مش موجود في الريبو (لازم يترفع جنب pc_agent.py)'; exit 1 }
 
@@ -54,7 +60,7 @@ jobs:
           Select-String -Path pc_agent.py -Pattern '^VERSION = '
 
       - name: Build A2R-PC.exe
-        run: pyinstaller --onefile --noconsole --name A2R-PC --icon app.ico --add-data "app.ico;." --hidden-import mss.windows --collect-all vgamepad --exclude-module tkinter pc_agent.py
+        run: pyinstaller --onefile --noconsole --name A2R-PC --icon app.ico --add-data "app.ico;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
 
       - name: Upload exe (Artifacts)
         uses: actions/upload-artifact@v4
