@@ -4755,10 +4755,10 @@ QPushButton#tab:hover:!checked { background: rgba(255,255,255,0.04); }
 QPushButton#gold { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #F4C556, stop:1 #E0A632); color: #1A1405; border: none;
   border-radius: 14px; padding: 11px 26px; font-size: 16px; font-weight: 800; }
 QPushButton#gold:hover { background: #F6CD67; }
-QPushButton#ghost { background: #1E222C; border: 1px solid #3A4050; border-radius: 12px; padding: 8px 16px; font-size: 13px; }
+QPushButton#ghost { background: #1E222C; border: 1px solid #3A4050; border-radius: 12px; padding: 10px 18px; font-size: 14px; min-height: 22px; }
 QPushButton#ghost:hover { border-color: #E8B23E; }
 QPushButton#link { background: transparent; border: none; color: #F0C35A; font-weight: 700; font-size: 13px; }
-QPushButton#danger { background: transparent; border: 1px solid #7A3B34; color: #FF8A7A; border-radius: 12px; padding: 8px 16px; }
+QPushButton#danger { background: transparent; border: 1px solid #7A3B34; color: #FF8A7A; border-radius: 12px; padding: 10px 18px; font-size: 14px; min-height: 22px; }
 QPushButton#x { background: transparent; border: none; color: #8A90A0; font-size: 14px; padding: 2px 6px; }
 QPushButton#x:hover { color: #FF8A7A; }
 QComboBox { background: #1A1D26; border: 1px solid #3A4050; border-radius: 14px; padding: 9px 14px; font-size: 14px; min-width: 190px; }
@@ -5121,7 +5121,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             super().__init__(None, Qt.WindowStaysOnTopHint | Qt.Dialog)
             self.p = p
             self.setWindowTitle("A2R PC — طلب ربط دراع")
-            self.setMinimumWidth(380)
+            self.setWindowIcon(icon)
+            self.setLayoutDirection(Qt.RightToLeft)
+            self.setObjectName("root")
+            self.setMinimumWidth(440)
             v = QtWidgets.QVBoxLayout(self)
             v.setContentsMargins(18, 16, 18, 16)
             v.setSpacing(10)
@@ -5292,8 +5295,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowTitle("A2R PC")
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
-            self.resize(720, 600)
-            self.setMinimumSize(640, 560)
+            self.resize(780, 660)
+            self.setMinimumSize(680, 580)
             self.setAcceptDrops(True)
             self.told = False
             self.quitting = False
@@ -5373,9 +5376,17 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             root.addWidget(tabs)
             root.addWidget(self.stack, 1)
             self.stack.addWidget(self._send_tab())
-            self.stack.addWidget(self._pair_tab())
-            self.stack.addWidget(self._settings_tab())
+            self.stack.addWidget(self._scroll(self._pair_tab()))
+            self.stack.addWidget(self._scroll(self._settings_tab()))
             self.refresh(force=True)
+
+        def _scroll(self, w):
+            sa = QtWidgets.QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QtWidgets.QFrame.NoFrame)
+            sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            sa.setWidget(w)
+            return sa
 
         # ================= تاب 1: ابعت للموبايل
         def _send_tab(self):
@@ -5673,6 +5684,28 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             cl.addWidget(self.code_l)
             cl.addWidget(self.code_info)
             v.addWidget(self.code_card)
+            self.pad_card = QtWidgets.QFrame()
+            self.pad_card.setObjectName("card")
+            pcl = QtWidgets.QVBoxLayout(self.pad_card)
+            pcl.setContentsMargins(18, 14, 18, 14)
+            pcl.setSpacing(10)
+            self.pad_l = QtWidgets.QLabel("دراع A2R PAD: مستني طلب ربط من الموبايل — افتح التطبيق وهو على نفس الواي فاي وهيطلب لوحده.")
+            self.pad_l.setWordWrap(True)
+            self.pad_l.setStyleSheet("font-size:15px; font-weight:700;")
+            pcl.addWidget(self.pad_l)
+            prow = QtWidgets.QHBoxLayout()
+            self.pad_rej = QtWidgets.QPushButton("رفض")
+            self.pad_rej.setObjectName("danger")
+            self.pad_rej.clicked.connect(lambda: self.pad_decide(False))
+            self.pad_acc = QtWidgets.QPushButton("قبول الربط")
+            self.pad_acc.setObjectName("gold")
+            self.pad_acc.clicked.connect(lambda: self.pad_decide(True))
+            prow.addWidget(self.pad_rej, 1)
+            prow.addWidget(self.pad_acc, 1)
+            pcl.addLayout(prow)
+            self.pad_rej.setVisible(False)
+            self.pad_acc.setVisible(False)
+            v.addWidget(self.pad_card)
             row = QtWidgets.QHBoxLayout()
             h = QtWidgets.QLabel("الموبايلات المربوطة")
             h.setObjectName("h2")
@@ -5697,6 +5730,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             v.addWidget(note)
             v.addStretch(1)
             return w
+
+        def pad_decide(self, yes):
+            pa = PadPair.asking()
+            if pa:
+                PadPair.decide(pa["id"], yes)
+            self.refresh(force=True)
 
         def toggle_new(self):
             p = State.pairing
@@ -5771,6 +5810,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             ur.addWidget(self.ver_l, 1)
             chk = QtWidgets.QPushButton("شيك على تحديث")
             chk.setObjectName("ghost")
+            chk.setMinimumWidth(150)
             chk.clicked.connect(lambda: threading.Thread(target=Updater.check, daemon=True).start())
             ur.addWidget(chk)
             cl.addLayout(ur)
@@ -5780,6 +5820,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             fr.addWidget(self.fw_l, 1)
             self.fw_b = QtWidgets.QPushButton("اسمح في الجدار الناري")
             self.fw_b.setObjectName("ghost")
+            self.fw_b.setMinimumWidth(170)
             self.fw_b.clicked.connect(self.fw_do)
             fr.addWidget(self.fw_b)
             cl.addLayout(fr)
@@ -5790,6 +5831,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             rr.addWidget(rl, 1)
             ob = QtWidgets.QPushButton("افتح")
             ob.setObjectName("ghost")
+            ob.setMinimumWidth(90)
             ob.clicked.connect(open_recv)
             rr.addWidget(ob)
             cl.addLayout(rr)
@@ -5910,6 +5952,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                                            if p.tokens else "بعد أول ربط الكود ده مش هيظهر تاني")
             self.new_b.setText("اقفل الكود" if (p.tokens and opened) else "اربط موبايل جديد")
             self.new_b.setVisible(bool(p.tokens))
+            pa = PadPair.asking()
+            if pa:
+                self.pad_l.setText("طلب ربط دراع من «%s» — دوس «قبول الربط» مرة واحدة وبعدها هيتربط لوحده." % pa["name"])
+                self.pad_rej.setVisible(True)
+                self.pad_acc.setVisible(True)
+            else:
+                self.pad_l.setText("دراع A2R PAD: مستني طلب ربط من الموبايل — افتح التطبيق وهو على نفس الواي فاي وهيطلب لوحده.")
+                self.pad_rej.setVisible(False)
+                self.pad_acc.setVisible(False)
             self.ip_l.setText("عنوان الكمبيوتر: " + ("  •  ".join(local_ips()) or "مش متصل بشبكة"))
             sig = (tuple(sorted(p.tokens.items())), tuple(sorted((t, int(now - s) <= 75) for t, s in State.seen.items())))
             if force or sig != self._last_tokens:
