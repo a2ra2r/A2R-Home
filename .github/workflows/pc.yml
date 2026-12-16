@@ -16,6 +16,8 @@ jobs:
   pc:
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      VGAMEPAD_SKIP_VIGEMBUS_INSTALL: 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
