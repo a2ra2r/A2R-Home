@@ -3592,6 +3592,30 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def _body(self, limit=1 << 20):
+        # تطبيق الموبايل (Dart HttpClient) بيبعت الجسم مجزأ (chunked) لو طوله
+        # مش متحدد — من غير قراية التجزئة الجسم بيبان فاضي والطلب بيترفض
+        # من غير ما يتسجل (ده اللي حصل في طلب ربط الدراع: الاكتشاف يوصل
+        # والربط لأ). نقرا الشكلين.
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = b""
+            while True:
+                line = self.rfile.readline(64).strip()
+                try:
+                    n = int(line.split(b";")[0] or b"0", 16)
+                except ValueError:
+                    raise ValueError("bad chunk")
+                if n == 0:
+                    # آخر جزء: نقرا أي ترويسات أخيرة لحد سطر فاضي
+                    while True:
+                        t = self.rfile.readline(4096)
+                        if t in (b"\r\n", b"\n", b""):
+                            break
+                    break
+                if len(out) + n > limit:
+                    raise ValueError("too big")
+                out += self.rfile.read(n)
+                self.rfile.read(2)  # CRLF بعد كل جزء
+            return out
         n = int(self.headers.get("Content-Length") or 0)
         if n > limit:
             raise ValueError("too big")
@@ -3793,7 +3817,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/pad/pair":
                 # ربط الدراع من غير كود: طلب → موافقة مرة واحدة على الكمبيوتر → توكن
-                d = json.loads(self._body(4096) or b"{}")
+                raw = self._body(4096)
+                try:
+                    d = json.loads(raw or b"{}")
+                except Exception:
+                    d = {}
+                if not isinstance(d, dict) or not PadPair.clean_id(d.get("id", "")):
+                    # أي طلب ربط يوصل يتسجل بسبب رفضه — ما يختفيش من اللوج
+                    log("طلب ربط دراع وصل من %s واترفض: جسم الطلب مش مفهوم (%d بايت)"
+                        % (self.client_address[0], len(raw or b"")))
+                    return self._json(400, {"state": "bad_id"})
                 st, tok = PadPair.request(d.get("id", ""), d.get("name", ""), self.client_address[0], ask=not d.get("quick"))
                 if st == "approved":
                     return self._json(200, {"state": st, "token": tok, "name": socket.gethostname()})
@@ -6309,6 +6342,14 @@ def main():
         return
     log("A2R PC فتح v%s — اللوج في %s" % (VERSION, LOG_FILE))
     srv = start_services()
+    if IS_WIN:
+        # قاعدة الجدار الناري مربوطة بمسار الـexe — لو البرنامج اتنقل لمجلد
+        # جديد (زي فك الضغط) القاعدة القديمة بتشاور على مكان فاضي وويندوز
+        # يمنع الوصول من غير ما يبان. نسجل الحالة من أول فتح.
+        threading.Thread(target=lambda: log(
+            "الجدار الناري: مسموح للموبايل يوصل ✓" if firewall_ok()
+            else "الجدار الناري: القاعدة مش على مسار البرنامج الحالي — دوس «اسمح في الجدار الناري» من الإعدادات ووافق"),
+            daemon=True).start()
     update_mark_started()
     Updater.start()
     win = build_ui(QtWidgets, QtGui, QtCore, start_hidden="--tray" in sys.argv)
