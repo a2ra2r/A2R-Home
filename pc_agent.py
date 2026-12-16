@@ -6122,6 +6122,11 @@ def start_services():
 
 
 def main():
+    if "--smoke-test" in sys.argv:
+        # اختبار تشغيل البناء في CI: التأكد إن الـexe بيفتح ومكتباته بتتحمّل، من غير شباك ولا خدمات
+        from PySide6 import QtWidgets  # noqa: F401
+        print("A2R-PC smoke ok v" + VERSION)
+        return
     from PySide6 import QtCore, QtGui, QtWidgets
 
     if IS_WIN:
