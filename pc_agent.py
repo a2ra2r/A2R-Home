@@ -314,6 +314,7 @@ class PadPair:
                                    "at": now, "until": now + cls.ASK_S}
             cls.asks.put(dev_id)
         log("طلب ربط دراع من «%s» (%s) — مستني موافقتك على الكمبيوتر" % (name, ip))
+        State.show_req = True  # الشباك يطلع قدام، ما يستخباش ورا حاجة
         State.toasts.put(("طلب ربط A2R PAD", "«%s» عايز يتربط كدراع لعب — وافق من الشباك" % name))
         return "asking", None
 
