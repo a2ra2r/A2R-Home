@@ -13,7 +13,9 @@
 - نقل Link: الكمبيوتر بيظهر في رادار A2R Link (موبايلات البيت) — استقبال وإرسال ملفات وفولدرات كاملة بطلب واحد وقبول واحد
   (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
 
-مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe).
+مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
+- دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
+  والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس. التعريف ناقص = باقي البرنامج شغال عادي.
 """
 import errno
 import io
@@ -36,6 +38,7 @@ import urllib.request
 VERSION = "2.0.13"  # pc.yml بيكتب رقم البناء الحقيقي هنا (2.0.N) وقت البناء
 HTTP_PORT = 47800
 UDP_PORT = 47801
+PAD_PORT = 47820  # دراع اللعب (A2R PAD): حالة الأزرار UDP
 IS_WIN = sys.platform == "win32"
 # حد حجم الملف 1 تيرا (كان 4 جيجا وبيقطع أي ملف أكبر فورًا بـ bad_size من غير ما يقول ليه —
 # أيزو 8.43 جيجا اترفض عند 0 بايت). الحد الحقيقي عمليًا هو مساحة القرص، ودي بتتفحص قبل النقل
@@ -233,7 +236,7 @@ SHOW_MAGIC = b"A2R-PC-SHOW"
 
 
 def discovery_reply(name, port=HTTP_PORT):
-    return json.dumps({"a2r": "pc", "name": name, "port": port, "v": VERSION}).encode("utf-8")
+    return json.dumps({"a2r": "pc", "name": name, "port": port, "v": VERSION, "caps": "pad", "pad_port": PAD_PORT}).encode("utf-8")
 
 
 def parse_input(d):
@@ -1142,6 +1145,205 @@ def log(msg):
     State.events.put(time.strftime("%H:%M:%S ") + msg)
 
 
+# ---------------------------------------------------------------- دراع اللعب (A2R PAD)
+# الموبايل بيبعت حزمة JSON صغيرة UDP 47820 فيها توكن الربط الحالي + bitmask أزرار بلايستيشن
+# + عصايتين وتريجرز أنالوج. من غير توكن صحيح أو من بره الشبكة الداخلية مفيش تنفيذ خالص.
+# التنفيذ على دراع Xbox افتراضي (vgamepad/ViGEmBus) — استيراد اختياري: التعريف مش متثبت
+# يبقى الحالة بتقول كده بالعربي وباقي A2R PC شغال زي ما هو.
+PAD_BITS = {"square": 0, "cross": 1, "circle": 2, "triangle": 3, "l1": 4, "r1": 5,
+            "l2": 6, "r2": 7, "select": 8, "start": 9, "l3": 10, "r3": 11,
+            "up": 12, "down": 13, "left": 14, "right": 15, "ps": 16}
+# بلايستيشن -> Xbox اللي بيس بتشوفه (أسماء XUSB_BUTTON في vgamepad)
+PAD_XBOX = {"square": "XUSB_GAMEPAD_X", "cross": "XUSB_GAMEPAD_A", "circle": "XUSB_GAMEPAD_B",
+            "triangle": "XUSB_GAMEPAD_Y", "l1": "XUSB_GAMEPAD_LEFT_SHOULDER",
+            "r1": "XUSB_GAMEPAD_RIGHT_SHOULDER", "select": "XUSB_GAMEPAD_BACK",
+            "start": "XUSB_GAMEPAD_START", "l3": "XUSB_GAMEPAD_LEFT_THUMB",
+            "r3": "XUSB_GAMEPAD_RIGHT_THUMB", "up": "XUSB_GAMEPAD_DPAD_UP",
+            "down": "XUSB_GAMEPAD_DPAD_DOWN", "left": "XUSB_GAMEPAD_DPAD_LEFT",
+            "right": "XUSB_GAMEPAD_DPAD_RIGHT", "ps": "XUSB_GAMEPAD_GUIDE"}
+PAD_TIMEOUT = 0.6  # ثانية من غير حزمة = الموبايل فصل: صفّر كل حاجة فورًا
+
+
+def pad_zero():
+    return {"b": 0, "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "lt": 0.0, "rt": 0.0}
+
+
+def pad_parse(data):
+    """حزمة دراع -> dict نضيف أو None. المحاور -1..1 (y لتحت موجب زي لمس الموبايل)، التريجرز 0..1."""
+    try:
+        d = json.loads(data.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(d, dict) or d.get("a2r") != "pad":
+        return None
+    tok = d.get("tok")
+    if not isinstance(tok, str) or not tok:
+        return None
+    def ax(k, lo, hi):
+        try:
+            return max(lo, min(hi, float(d.get(k, 0))))
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        b = int(d.get("b", 0)) & ((1 << 17) - 1)
+    except (TypeError, ValueError):
+        b = 0
+    st = {"b": b, "lx": ax("lx", -1, 1), "ly": ax("ly", -1, 1),
+          "rx": ax("rx", -1, 1), "ry": ax("ry", -1, 1),
+          "lt": ax("lt", 0, 1), "rt": ax("rt", 0, 1)}
+    # زرار L2/R2 الرقمي من غير قيمة أنالوج = تريجر مضغوط على الآخر
+    if b >> PAD_BITS["l2"] & 1 and st["lt"] == 0:
+        st["lt"] = 1.0
+    if b >> PAD_BITS["r2"] & 1 and st["rt"] == 0:
+        st["rt"] = 1.0
+    return {"tok": tok, "seq": d.get("seq"), "bye": bool(d.get("bye")), "state": st}
+
+
+def pad_xbox_state(st):
+    """حالة بلايستيشن -> {أزرار Xbox المضغوطة، محاور بصيغة XInput (y لفوق موجب)، تريجرز}."""
+    btns = [PAD_XBOX[name] for name, bit in PAD_BITS.items()
+            if name in PAD_XBOX and (st["b"] >> bit) & 1]
+    return {"buttons": btns, "lx": st["lx"], "ly": -st["ly"],
+            "rx": st["rx"], "ry": -st["ry"], "lt": st["lt"], "rt": st["rt"]}
+
+
+class Pad:
+    """استقبال حالة الدراع وتنفيذها على دراع افتراضي. كل حاجة اختيارية ومحمية:
+    أي عطل هنا مبيوقعش باقي A2R PC."""
+    driver_ok = False
+    driver_why = "لسه ما اتفحصش"
+    last_at = 0.0       # آخر حزمة صحيحة (epoch)
+    device = ""         # اسم الموبايل المتصل
+    _pad = None
+    _vg = None
+    _state = pad_zero()
+    _lock = threading.Lock()
+    _warned = False
+    _retry_at = 0.0
+
+    @classmethod
+    def _ensure_driver(cls):
+        """بيعمل الدراع الافتراضي أول ما يحتاجه، وبيحاول تاني كل 10 ثواني لو التعريف ناقص
+        (علشان لو اتثبت والبرنامج شغال يشتغل من غير إعادة تشغيل)."""
+        if cls._pad is not None:
+            return True
+        if time.time() < cls._retry_at:
+            return False
+        cls._retry_at = time.time() + 10
+        try:
+            import vgamepad as vg
+            cls._vg = vg
+            cls._pad = vg.VX360Gamepad()
+            cls.driver_ok = True
+            cls.driver_why = ""
+            log("دراع اللعب جاهز ✓ (دراع Xbox افتراضي)")
+            return True
+        except Exception as e:
+            cls._pad = None
+            cls.driver_ok = False
+            cls.driver_why = ("تعريف الدراع الافتراضي (ViGEmBus) مش متثبت على الكمبيوتر — "
+                              "ثبّته مرة واحدة من https://github.com/nefarius/ViGEmBus/releases "
+                              "وبعدين الدراع هيشتغل لوحده من غير ما تقفل A2R PC. (%s)" % str(e)[:80])
+            if not cls._warned:
+                cls._warned = True
+                log("دراع اللعب: " + cls.driver_why)
+            return False
+
+    @classmethod
+    def apply(cls, st):
+        """ينفّذ الحالة على الدراع الافتراضي. بيرجع True لو اتنفذت فعلًا."""
+        with cls._lock:
+            cls._state = dict(st)
+            if not cls._ensure_driver():
+                return False
+            try:
+                x = pad_xbox_state(st)
+                pad, vg = cls._pad, cls._vg
+                pad.reset()
+                for name in x["buttons"]:
+                    pad.press_button(button=getattr(vg.XUSB_BUTTON, name))
+                pad.left_joystick_float(x_value_float=x["lx"], y_value_float=x["ly"])
+                pad.right_joystick_float(x_value_float=x["rx"], y_value_float=x["ry"])
+                pad.left_trigger_float(value_float=x["lt"])
+                pad.right_trigger_float(value_float=x["rt"])
+                pad.update()
+                return True
+            except Exception as e:
+                cls._pad = None
+                cls.driver_ok = False
+                cls.driver_why = "الدراع الافتراضي وقف: %s" % str(e)[:120]
+                return False
+
+    @classmethod
+    def release_all(cls):
+        """تصفير فوري: مفيش زرار يفضل معلّق بعد فصل الموبايل."""
+        with cls._lock:
+            cls._state = pad_zero()
+            cls.device = ""
+            if cls._pad is not None:
+                try:
+                    cls._pad.reset()
+                    cls._pad.update()
+                except Exception:
+                    cls._pad = None
+                    cls.driver_ok = False
+
+    @classmethod
+    def handle(cls, data, ip):
+        """حزمة واحدة من الشبكة. بيرجع True لو اتقبلت (LAN + توكن ربط صحيح)."""
+        if not is_lan(ip):
+            return False
+        pkt = pad_parse(data)
+        if pkt is None or State.pairing is None or not State.pairing.ok(pkt["tok"]):
+            return False
+        cls.last_at = time.time()
+        cls.device = State.pairing.tokens.get(pkt["tok"], "الموبايل")
+        State.seen[pkt["tok"]] = cls.last_at
+        if pkt["bye"]:
+            cls.release_all()
+            cls.last_at = 0.0
+            return True
+        cls.apply(pkt["state"])
+        return True
+
+    @classmethod
+    def status(cls):
+        ago = time.time() - cls.last_at if cls.last_at else None
+        return {"pad": True, "port": PAD_PORT, "driver": cls.driver_ok,
+                "why": "" if cls.driver_ok else cls.driver_why,
+                "connected": bool(ago is not None and ago <= PAD_TIMEOUT),
+                "device": cls.device, "last_ago": round(ago, 1) if ago is not None else None}
+
+    @classmethod
+    def loop(cls):
+        while True:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("", PAD_PORT))
+                s.settimeout(0.2)
+                while True:
+                    try:
+                        data, addr = s.recvfrom(4096)
+                        cls.handle(data, addr[0])
+                    except socket.timeout:
+                        pass
+                    except Exception:
+                        pass
+                    # watchdog: الموبايل فصل/الواي فاي قطع = صفّر الأزرار فورًا
+                    if cls.last_at and time.time() - cls.last_at > PAD_TIMEOUT:
+                        cls.release_all()
+                        cls.last_at = 0.0
+            except Exception:
+                time.sleep(2)
+
+    @classmethod
+    def start(cls):
+        threading.Thread(target=cls.loop, daemon=True, name="a2r-pad").start()
+        # فحص التعريف بدري في الخلفية علشان الحالة تبقى صادقة من أول /hello
+        threading.Thread(target=cls._ensure_driver, daemon=True, name="a2r-pad-drv").start()
+
+
 # ---------------------------------------------------------------- نقل Link: نقل الملفات مع A2R Link (بروتوكول 2 — نفس اللي في آخر A2R Link)
 # الكمبيوتر بيظهر في رادار A2R Link (بيرد على «A2R-LINK?» على UDP 47811) وبيستقبل/يبعت بنفس البروتوكول:
 #   POST /x2/offer {from, fid, files:[{n,r,s,fp}], tt?} → {id, pk, state}   (من غير توكن — شبكة البيت بس، والقبول من الشباك)
@@ -1154,7 +1356,7 @@ import hashlib
 import hmac
 
 X2_XV = 2
-X2_CAPS = "multi,cancel,resume,folder,trust,queue"
+X2_CAPS = "multi,cancel,resume,folder,trust,queue,pad"
 LINK_UDP = 47811
 LINK_HTTP = 47810
 X2_MAX_FILES = 2000
@@ -2288,7 +2490,7 @@ class X2:
 
 
 def x2_hello():
-    return {"a2r": "pc", "name": socket.gethostname(), "id": X2.my_id(), "port": HTTP_PORT, "v": VERSION, "xv": X2_XV, "caps": X2_CAPS}
+    return {"a2r": "pc", "name": socket.gethostname(), "id": X2.my_id(), "port": HTTP_PORT, "v": VERSION, "xv": X2_XV, "caps": X2_CAPS, "pad": Pad.status()}
 
 
 def x2_udp_loop():
@@ -2781,6 +2983,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/hello":
                 return self._json(200, x2_hello())
+            if u.path == "/pad/status":
+                return self._json(200, Pad.status())
             if u.path == "/info":
                 x0, y0, w, h = screen_rect()
                 return self._json(200, {"name": socket.gethostname(), "w": w, "h": h, "v": VERSION, "recv": RECV_DIR, "disk_free": free_space(RECV_DIR), "home": HOME, "macs": pc_macs(),
@@ -3482,21 +3686,21 @@ def exe_path():
 
 def firewall_cmd(exe):
     """أمر واحد (cmd /c) بيمسح قواعد A2R القديمة ويضيف قاعدتين للبرنامج ده بس وللشبكة الداخلية بس
-    (remoteip=localsubnet) — TCP 47800 و UDP 47801 و UDP 47811 (نقل Link: رادار A2R Link). بيشتغل في أي نوع شبكة (Private/Public)."""
+    (remoteip=localsubnet) — TCP 47800 و UDP 47801 و UDP 47811 (رادار Link) و UDP 47820 (دراع اللعب). بيشتغل في أي نوع شبكة (Private/Public)."""
     q = '"%s"' % exe
     parts = ['netsh advfirewall firewall delete rule name="%s"' % FW_RULE]
-    for proto, port in (("TCP", HTTP_PORT), ("UDP", UDP_PORT), ("UDP", LINK_UDP)):
+    for proto, port in (("TCP", HTTP_PORT), ("UDP", UDP_PORT), ("UDP", LINK_UDP), ("UDP", PAD_PORT)):
         parts.append('netsh advfirewall firewall add rule name="%s" dir=in action=allow program=%s protocol=%s localport=%d '
                      'remoteip=localsubnet profile=any enable=yes' % (FW_RULE, q, proto, port))
     return " & ".join(parts)
 
 
 def firewall_rule_ok(text, exe):
-    """القاعدة سليمة بس لو فيها البورتات التلاتة ومسار البرنامج الحالي نفسه —
+    """القاعدة سليمة بس لو فيها البورتات الأربعة ومسار البرنامج الحالي نفسه —
     لو الـ exe اتنقل/اتحدّث لمكان تاني القاعدة القديمة بتشاور على مكان فاضي وويندوز بيمنع
     من غير ما يبان (كان بيقول «مسموح ✓» والكمبيوتر مش ظاهر في Link)."""
     t = (text or "").lower().replace("/", "\\")
-    if not all(str(port) in t for port in (HTTP_PORT, UDP_PORT, LINK_UDP)):
+    if not all(str(port) in t for port in (HTTP_PORT, UDP_PORT, LINK_UDP, PAD_PORT)):
         return False
     return (exe or "").lower().replace("/", "\\") in t
 
@@ -5097,6 +5301,7 @@ def start_services():
     threading.Thread(target=udp_loop, daemon=True).start()
     threading.Thread(target=Usage.loop, daemon=True, name="a2r-usage").start()
     X2.start()
+    Pad.start()
     return srv
 
 
