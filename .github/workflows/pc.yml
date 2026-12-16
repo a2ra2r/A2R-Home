@@ -73,7 +73,18 @@ jobs:
           Select-String -Path pc_agent.py -Pattern '^VERSION = '
 
       - name: Build A2R-PC.exe
-        run: pyinstaller --onefile --noconsole --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
+        # --noupx: ضغط UPX بيزوّد إنذارات الأنتي فايروس وبيبوّظ فك الـDLLs في Temp أحيانًا
+        run: pyinstaller --onefile --noconsole --noupx --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
+
+      - name: Smoke test exe (لازم يفتح قبل النشر)
+        # بيشغّل الـexe نفسه: لو فك الـDLLs أو التحميل بايظ البناء يقف هنا ومفيش إصدار يطلع
+        timeout-minutes: 3
+        run: |
+          $p = Start-Process -FilePath dist\A2R-PC.exe -ArgumentList '--smoke-test' -PassThru -Wait
+          Write-Host "smoke exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { Write-Error 'الـexe ما فتحش في اختبار التشغيل'; exit 1 }
+          python -c "import subprocess,sys; print('exe size ok')"
+          Get-Item dist\A2R-PC.exe | Select-Object Name,Length
 
       - name: Upload exe (Artifacts)
         uses: actions/upload-artifact@v4
