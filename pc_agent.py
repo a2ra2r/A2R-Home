@@ -15,9 +15,11 @@
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
-  والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس — لحد لاعبين (موبايلين) في نفس
-  الوقت كل واحد دراع لوحده، واهتزاز اللعبة بيرجع للموبايل، وping لقياس التأخير.
-  التعريف ناقص = باقي البرنامج شغال عادي.
+  والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس — لحد أربعة لعيبة (أربع
+  موبايلات) في نفس الوقت كل واحد دراع لوحده وخانة لاعب 1-4، واهتزاز اللعبة بيرجع
+  لموبايل صاحب كل دراع، وping لقياس التأخير. التعريف ناقص = باقي البرنامج شغال عادي.
+- ماوس وكيبورد من الموبايل على نفس UDP 47820 ونفس التوكن (padmouse/padkey/padtext):
+  تحريك مؤشر وكليك وسكرول ومفاتيح وكتابة نص بـ SendInput — LAN وتوكن صحيح بس.
 """
 import errno
 import io
@@ -238,7 +240,8 @@ SHOW_MAGIC = b"A2R-PC-SHOW"
 
 
 def discovery_reply(name, port=HTTP_PORT):
-    return json.dumps({"a2r": "pc", "name": name, "port": port, "v": VERSION, "caps": "pad", "pad_port": PAD_PORT}).encode("utf-8")
+    return json.dumps({"a2r": "pc", "name": name, "port": port, "v": VERSION, "caps": "pad",
+                       "pad_port": PAD_PORT, "pad_max": PAD_MAX_PLAYERS, "pad_input": True}).encode("utf-8")
 
 
 def parse_input(d):
@@ -273,6 +276,12 @@ def parse_input(d):
             raise ValueError("key")
         mods = [m for m in d.get("mods", []) if m in ("ctrl", "alt", "shift", "win")]
         return {"t": t, "k": k, "mods": mods}
+    if t in ("keydown", "keyup"):
+        # ضغطة/رفعة لوحدها (الموبايل ماسك زرار: ctrl/shift/سهم...) — من غير mods
+        k = str(d.get("k", "")).lower()
+        if k not in VK and not (len(k) == 1 and k.isascii() and k.isalnum()):
+            raise ValueError("key")
+        return {"t": t, "k": k}
     if t == "media":
         k = str(d.get("k", ""))
         if k not in MEDIA:
@@ -584,6 +593,9 @@ if IS_WIN:
             mods = [VK[m] for m in c["mods"]]
             seq = [_key(m) for m in mods] + [_key(vk), _key(vk, flags=K_UP)] + [_key(m, flags=K_UP) for m in reversed(mods)]
             _send(*seq)
+        elif t in ("keydown", "keyup"):
+            vk = VK.get(c["k"]) or ord(c["k"].upper())
+            _send(_key(vk, flags=K_UP if t == "keyup" else 0))
         elif t == "media":
             vk = MEDIA[c["k"]]
             _send(_key(vk), _key(vk, flags=K_UP))
@@ -1152,6 +1164,10 @@ def log(msg):
 # + عصايتين وتريجرز أنالوج. من غير توكن صحيح أو من بره الشبكة الداخلية مفيش تنفيذ خالص.
 # التنفيذ على دراع Xbox افتراضي (vgamepad/ViGEmBus) — استيراد اختياري: التعريف مش متثبت
 # يبقى الحالة بتقول كده بالعربي وباقي A2R PC شغال زي ما هو.
+# لحد أربعة لعيبة في نفس الوقت: كل موبايل (توكن+عنوان) خانة لاعب 1-4 ودراع افتراضي
+# لوحده، والخامس بياخد رد padfull صريح، وفصل أي موبايل بيصفّر دراعه ويحرر خانته بس.
+# وعلى نفس البورت والتوكن: ماوس وكيبورد من الموبايل (padmouse/padkey/padtext) بيتنفذوا
+# بـ SendInput زي أوامر /input بالظبط — من غير ما ياخدوا خانة لاعب.
 PAD_BITS = {"square": 0, "cross": 1, "circle": 2, "triangle": 3, "l1": 4, "r1": 5,
             "l2": 6, "r2": 7, "select": 8, "start": 9, "l3": 10, "r3": 11,
             "up": 12, "down": 13, "left": 14, "right": 15, "ps": 16}
@@ -1164,7 +1180,12 @@ PAD_XBOX = {"square": "XUSB_GAMEPAD_X", "cross": "XUSB_GAMEPAD_A", "circle": "XU
             "down": "XUSB_GAMEPAD_DPAD_DOWN", "left": "XUSB_GAMEPAD_DPAD_LEFT",
             "right": "XUSB_GAMEPAD_DPAD_RIGHT", "ps": "XUSB_GAMEPAD_GUIDE"}
 PAD_TIMEOUT = 0.6  # ثانية من غير حزمة = الموبايل فصل: صفّر كل حاجة فورًا
-PAD_MAX_PLAYERS = 2  # لاعبين في نفس الوقت، كل موبايل دراع افتراضي لوحده
+PAD_MAX_PLAYERS = 4  # أربعة لعيبة في نفس الوقت، كل موبايل دراع افتراضي لوحده (حد XInput نفسه)
+# حدود أمان الماوس/الكيبورد من الموبايل (نفس البورت والتوكن):
+PAD_MOUSE_MAX = 2000    # أقصى حركة مؤشر في الحزمة الواحدة (بكسل لكل محور)
+PAD_WHEEL_MAX = 10      # أقصى سكرول في الحزمة الواحدة (نقرات عجلة، الموجب لفوق)
+PAD_TEXT_MAX = 500      # أقصى طول نص في الحزمة الواحدة (حرف)
+PAD_INPUT_TIMEOUT = 15.0  # سكوت كده والموبايل ماسك زرار/مفتاح = ارفع الكل (مفيش حاجة تعلّق)
 
 
 def pad_zero():
@@ -1223,11 +1244,90 @@ def pad_rumble_packet(large, small, player):
             "player": int(player)}
 
 
+# ---------------------------------------------------------------- ماوس وكيبورد من الموبايل
+# حزم على نفس UDP 47820 ونفس توكن الربط:
+#   {"t":"padmouse","tok":...,"dx":num,"dy":num,"btn":0|1|2,"down":bool,"wheel":num}
+#       dx/dy حركة مؤشر نسبية بالبكسل، btn: 0=شمال 1=يمين 2=وسط، down=مضغوط ولا اترفع،
+#       wheel نقرات عجلة (1 = نقرة لفوق، -1 لتحت). أي جزء ناقص = مفيش الحدث ده.
+#   {"t":"padkey","tok":...,"key":string,"down":bool}
+#       key: enter/backspace/space/esc/tab/up/down/left/right/ctrl/alt/shift/win
+#       (وكل مفاتيح VK التانية: delete/home/end/pageup/pagedown/insert/f1-f12)
+#       أو حرف/رقم واحد. down ناقص = دوسة كاملة (ضغطة ورفعة).
+#   {"t":"padtext","tok":...,"text":string}  كتابة نص (يونيكود، العربي شغال).
+# التنفيذ نفسه بتاع /input (ctypes SendInput) — هنا بس فك الحزمة وحدود الأمان.
+PAD_MOUSE_BUTTONS = {0: "left", 1: "right", 2: "middle"}
+PAD_KEY_ALIASES = {"escape": "esc", "return": "enter", "del": "delete",
+                   "control": "ctrl", "lwin": "win", "rwin": "win",
+                   "pgup": "pageup", "pgdn": "pagedown"}
+
+
+def _pad_num(v, lo, hi):
+    """رقم نضيف مقصوص للحد، أو None لو مش رقم (bool وNaN وinf مرفوضين)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    return max(lo, min(hi, v))
+
+
+def pad_input_parse(data):
+    """حزمة ماوس/كيبورد/نص -> dict نضيف أو None. التوكن بيتحقق منه اللي بينادي
+    (زي حزمة الدراع بالظبط: LAN + توكن ربط صحيح، غير كده تجاهل كامل)."""
+    try:
+        d = json.loads(data.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    typ = d.get("t") or d.get("a2r")
+    if typ not in ("padmouse", "padkey", "padtext"):
+        return None
+    tok = d.get("tok")
+    if not isinstance(tok, str) or not tok:
+        return None
+    if typ == "padmouse":
+        dx = _pad_num(d.get("dx", 0), -PAD_MOUSE_MAX, PAD_MOUSE_MAX)
+        dy = _pad_num(d.get("dy", 0), -PAD_MOUSE_MAX, PAD_MOUSE_MAX)
+        wheel = _pad_num(d.get("wheel", 0), -PAD_WHEEL_MAX, PAD_WHEEL_MAX)
+        btn = d.get("btn")
+        down = d.get("down")
+        # حدث زرار بس لو btn رقم صحيح وdown بوليان صريح — حزمة حركة شايلة
+        # btn/down افتراضيين مبتعملش كليك، والانتقال بس هو اللي بيتنفذ (في Pad)
+        if isinstance(btn, bool) or btn not in (0, 1, 2) or not isinstance(down, bool):
+            btn, down = None, None
+        else:
+            btn = int(btn)
+        return {"tok": tok, "kind": "mouse",
+                "dx": int(round(dx)) if dx is not None else 0,
+                "dy": int(round(dy)) if dy is not None else 0,
+                "wheel": wheel if wheel is not None else 0.0,
+                "btn": PAD_MOUSE_BUTTONS[btn] if btn is not None else None,
+                "down": down}
+    if typ == "padkey":
+        key = str(d.get("key") or "").strip().lower()
+        key = PAD_KEY_ALIASES.get(key, key)
+        if key not in VK and not (len(key) == 1 and key.isascii() and key.isalnum()):
+            return None
+        down = d.get("down")
+        return {"tok": tok, "kind": "key", "key": key,
+                "down": down if isinstance(down, bool) else None}
+    text = d.get("text")
+    if not isinstance(text, str):
+        return None
+    # قصّ الطول + شيل حروف التحكم (سطر جديد وتاب بس اللي يعدّوا)
+    text = "".join(ch for ch in text[:PAD_TEXT_MAX]
+                   if ch in "\n\t" or ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    return {"tok": tok, "kind": "text", "text": text}
+
+
 class Pad:
-    """استقبال حالة الدراعات وتنفيذها على دراعات افتراضية — لحد لاعبين في نفس الوقت،
-    كل موبايل (توكن+عنوان) جلسة لوحده ودراع افتراضي لوحده وتصفير مستقل عند انقطاعه.
-    اهتزاز اللعبة بيرجع للموبايل صاحب الدراع (vgamepad register_notification).
-    كل حاجة اختيارية ومحمية: أي عطل هنا مبيوقعش باقي A2R PC."""
+    """استقبال حالة الدراعات وتنفيذها على دراعات افتراضية — لحد أربعة لعيبة في نفس الوقت،
+    كل موبايل (توكن+عنوان) خانة لاعب 1-4 وجلسة لوحده ودراع افتراضي لوحده وتصفير مستقل
+    عند انقطاعه، والخامس بياخد رد padfull صريح. اهتزاز اللعبة بيرجع لموبايل صاحب كل
+    دراع (vgamepad register_notification). وعلى نفس البورت ماوس وكيبورد من الموبايل
+    (padmouse/padkey/padtext) من غير خانة لاعب. كل حاجة اختيارية ومحمية: أي عطل هنا
+    مبيوقعش باقي A2R PC."""
     driver_ok = False
     driver_why = "لسه ما اتفحصش"
     last_at = 0.0       # آخر حزمة صحيحة من أي لاعب (epoch) — للتوافق والحالة العامة
@@ -1235,6 +1335,7 @@ class Pad:
     _pads = [None] * PAD_MAX_PLAYERS   # دراع افتراضي لكل لاعب (index = player-1)
     _vg = None
     _sessions = {}      # (tok, ip) -> {player, device, last_at, addr, state, rumble, rumble_at}
+    _input_sessions = {}  # (tok, ip) -> {device, last_at, buttons:set, keys:set} الممسوك دلوقتي
     _state = pad_zero()  # حالة لاعب 1 (للتوافق مع الاختبارات القديمة)
     _lock = threading.RLock()
     _warned = False
@@ -1388,6 +1489,8 @@ class Pad:
                 cls._state = pad_zero()
                 cls.device = ""
                 cls.last_at = 0.0
+                for key in list(cls._input_sessions):
+                    cls._release_input(key)
                 return
             for key in [k for k, s in cls._sessions.items() if s["player"] == player]:
                 del cls._sessions[key]
@@ -1398,13 +1501,99 @@ class Pad:
                 cls.device = ""
                 cls.last_at = 0.0
 
+    # ---------------------------------------------------------- ماوس وكيبورد
+    @classmethod
+    def _release_input(cls, key):
+        """ارفع كل اللي الموبايل ده ماسكه (أزرار ماوس + مفاتيح) وامسح جلسته —
+        فصل/سكوت طويل ميسيبش ctrl أو زرار ماوس معلّق على الكمبيوتر."""
+        with cls._lock:
+            s = cls._input_sessions.pop(key, None)
+        if not s:
+            return
+        for b in sorted(s["buttons"]):
+            try:
+                do_input({"t": "up", "b": b, "n": 1})
+            except Exception:
+                pass
+        for k in sorted(s["keys"]):
+            try:
+                do_input({"t": "keyup", "k": k})
+            except Exception:
+                pass
+
+    @classmethod
+    def _handle_input(cls, data, ip, port=None):
+        """حزمة padmouse/padkey/padtext. نفس قاعدة الدراع: LAN + توكن ربط صحيح
+        وإلا تجاهل كامل — ومن غير خانة لاعب (الماوس مش لاعب). بيرجع True لو اتنفذت.
+        الانتقال بس بيتنفذ: حزمة مكررة أو حركة شايلة down=false من غير ضغطة قبلها
+        مبتعملش كليك ولا بترفع زرار حد تاني ماسكه."""
+        ev = pad_input_parse(data)
+        if ev is None or State.pairing is None or not State.pairing.ok(ev["tok"]):
+            return False
+        key = (ev["tok"], ip)
+        device = State.pairing.tokens.get(ev["tok"], "الموبايل")
+        cmds, undo = [], []
+        with cls._lock:
+            s = cls._input_sessions.setdefault(
+                key, {"device": device, "last_at": 0.0, "buttons": set(), "keys": set()})
+            s["device"] = device
+            s["last_at"] = time.time()
+            State.seen[ev["tok"]] = s["last_at"]
+            if ev["kind"] == "mouse":
+                if ev["dx"] or ev["dy"]:
+                    cmds.append({"t": "move", "dx": ev["dx"], "dy": ev["dy"]})
+                if ev["btn"] is not None:
+                    if ev["down"] and ev["btn"] not in s["buttons"]:
+                        s["buttons"].add(ev["btn"])
+                        cmds.append({"t": "down", "b": ev["btn"], "n": 1})
+                        undo.append(("buttons", ev["btn"], True))
+                    elif not ev["down"] and ev["btn"] in s["buttons"]:
+                        s["buttons"].discard(ev["btn"])
+                        cmds.append({"t": "up", "b": ev["btn"], "n": 1})
+                        undo.append(("buttons", ev["btn"], False))
+                if ev["wheel"]:
+                    # نقرة العجلة = 120 وحدة ويندوز، وscroll عندنا بيضرب في 40
+                    # والموجب عنده لتحت — فبنعكس الإشارة ونضرب في 3
+                    dy = -int(round(ev["wheel"] * 3))
+                    if dy:
+                        cmds.append({"t": "scroll", "dy": dy, "dx": 0})
+            elif ev["kind"] == "key":
+                if ev["down"] is None:  # دوسة كاملة
+                    cmds.append({"t": "keydown", "k": ev["key"]})
+                    cmds.append({"t": "keyup", "k": ev["key"]})
+                elif ev["down"] and ev["key"] not in s["keys"]:
+                    s["keys"].add(ev["key"])
+                    cmds.append({"t": "keydown", "k": ev["key"]})
+                    undo.append(("keys", ev["key"], True))
+                elif not ev["down"] and ev["key"] in s["keys"]:
+                    s["keys"].discard(ev["key"])
+                    cmds.append({"t": "keyup", "k": ev["key"]})
+                    undo.append(("keys", ev["key"], False))
+            elif ev["text"]:
+                cmds.append({"t": "text", "s": ev["text"]})
+        try:
+            for c in cmds:
+                do_input(c)
+        except Exception:
+            # ويندوز رفض الإدخال (شباك أدمن/قفل): رجّع حالة الممسوك زي ما كانت
+            # علشان إعادة المحاولة بعد ما الشباك يتقفل تشتغل، ومتعلّقش حالة وهمية
+            with cls._lock:
+                s = cls._input_sessions.get(key)
+                if s is not None:
+                    for field, name, added in undo:
+                        (s[field].discard if added else s[field].add)(name)
+            return False
+        return True
+
     @classmethod
     def handle(cls, data, ip, port=None):
         """حزمة واحدة من الشبكة. بيرجع True لو اتقبلت (LAN + توكن ربط صحيح + فيه مكان لاعب)."""
         if not is_lan(ip):
             return False
         pkt = pad_parse(data)
-        if pkt is None or State.pairing is None or not State.pairing.ok(pkt["tok"]):
+        if pkt is None:
+            return cls._handle_input(data, ip, port)
+        if State.pairing is None or not State.pairing.ok(pkt["tok"]):
             return False
         addr = (ip, port) if port else None
         device = State.pairing.tokens.get(pkt["tok"], "الموبايل")
@@ -1414,9 +1603,11 @@ class Pad:
             if s is None and not pkt["bye"]:
                 s = cls._assign(key, device, addr)
                 if s is None:
-                    # اللاعبين اكتملوا: بلّغ الموبايل التالت صراحة بدل التجاهل الصامت
+                    # الخانات اكتملت: بلّغ الموبايل الخامس صراحة بدل التجاهل الصامت
                     cls._send(addr, {"a2r": "padfull", "players": PAD_MAX_PLAYERS,
-                                     "max": PAD_MAX_PLAYERS})
+                                     "max": PAD_MAX_PLAYERS,
+                                     "why": "اللاعبين اكتملوا (%d) — استنى حد يفصل وبعدين جرّب تاني"
+                                            % PAD_MAX_PLAYERS})
                     return False
             if s is not None:
                 s["last_at"] = time.time()
@@ -1437,6 +1628,7 @@ class Pad:
         if pkt["bye"]:
             if player:
                 cls.release_all(player)
+            cls._release_input(key)  # فصل صريح: ارفع أي ماوس/مفاتيح الموبايل ماسكها كمان
             return True
         with cls._lock:
             s = cls._sessions.get(key)
@@ -1462,22 +1654,34 @@ class Pad:
                         mine = s["player"]
                         break
             ago = now - cls.last_at if cls.last_at else None
+            used = {p["player"] for p in players}
+            inputs = [{"device": s["device"],
+                       "last_ago": round(now - s["last_at"], 1),
+                       "buttons": sorted(s["buttons"]), "keys": sorted(s["keys"])}
+                      for s in cls._input_sessions.values()
+                      if now - s["last_at"] <= PAD_INPUT_TIMEOUT]
             return {"pad": True, "port": PAD_PORT, "driver": cls.driver_ok,
                     "why": "" if cls.driver_ok else cls.driver_why,
                     "connected": any(p["connected"] for p in players),
                     "device": cls.device,
                     "last_ago": round(ago, 1) if ago is not None else None,
                     "players": len(players), "max_players": PAD_MAX_PLAYERS,
-                    "player": mine, "sessions": players}
+                    "player": mine, "sessions": players,
+                    "free_slots": [p for p in range(1, PAD_MAX_PLAYERS + 1) if p not in used],
+                    "input": True, "input_devices": inputs}
 
     @classmethod
     def _watchdog(cls):
-        """كل جلسة ساكتة أكتر من PAD_TIMEOUT تتصفّر لوحدها وتحرر مكانها."""
+        """كل جلسة ساكتة أكتر من PAD_TIMEOUT تتصفّر لوحدها وتحرر خانة اللاعب.
+        وجلسة ماوس/كيبورد ساكتة أكتر من PAD_INPUT_TIMEOUT ترفع اللي ماسكاه."""
         now = time.time()
         stale = [s["player"] for s in list(cls._sessions.values())
                  if now - s["last_at"] > PAD_TIMEOUT]
         for player in stale:
             cls.release_all(player)
+        for key in [k for k, s in list(cls._input_sessions.items())
+                    if now - s["last_at"] > PAD_INPUT_TIMEOUT]:
+            cls._release_input(key)
 
     @classmethod
     def loop(cls):
@@ -1520,7 +1724,7 @@ import hashlib
 import hmac
 
 X2_XV = 2
-X2_CAPS = "multi,cancel,resume,folder,trust,queue,pad"
+X2_CAPS = "multi,cancel,resume,folder,trust,queue,pad,pad4,padinput"
 LINK_UDP = 47811
 LINK_HTTP = 47810
 X2_MAX_FILES = 2000
