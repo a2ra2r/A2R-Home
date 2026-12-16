@@ -29,7 +29,7 @@ jobs:
 
       - name: Install tools (نسخ متثبتة)
         # vgamepad بيشغّل مثبّت تعريف ViGEmBus تلقائيًا وبيعلّق مستني موافقة في CI —
-        # بنتخطى تثبيت التعريف هنا (أحمد بيثبته مرة واحدة على كمبيوتره)، والمكتبة نفسها بتتجمع جوه exe
+        # بنتخطى تثبيت التعريف هنا، وملف تثبيته الرسمي بيتحمّل ويتضمّن جوه exe (خطوة تحت) والبرنامج يثبته لوحده أول مرة
         env:
           VGAMEPAD_SKIP_VIGEMBUS_INSTALL: 'true'
         timeout-minutes: 10
@@ -39,6 +39,19 @@ jobs:
           python -m pip install --no-deps vgamepad==0.2.0
           if ($LASTEXITCODE) { exit 1 }
           python -m pip show vgamepad
+
+      - name: Download ViGEmBus driver installer (رسمي 1.22.0 + ترخيصه)
+        # التعريف مضمّن جوه exe: ملف التثبيت الرسمي من إصدار nefarius + نص ترخيص
+        # BSD-3-Clause (إعادة التوزيع مسموحة بشرط النص يفضل معاه). البصمة متثبتة:
+        # أي ملف مختلف يوقف البناء.
+        run: |
+          $url = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe"
+          Invoke-WebRequest -Uri $url -OutFile ViGEmBus_1.22.0_x64_x86_arm64.exe
+          $hash = (Get-FileHash ViGEmBus_1.22.0_x64_x86_arm64.exe -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a") { Write-Error "بصمة ملف تعريف ViGEmBus مش مطابقة: $hash"; exit 1 }
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/nefarius/ViGEmBus/v1.22.0/LICENSE" -OutFile ViGEmBus-LICENSE.txt
+          if (-not (Select-String -Path ViGEmBus-LICENSE.txt -Pattern "BSD 3-Clause" -Quiet)) { Write-Error "نص ترخيص ViGEmBus مش سليم"; exit 1 }
+          Write-Host "ViGEmBus installer + license ok"
 
       - name: Check code
         run: |
@@ -60,7 +73,7 @@ jobs:
           Select-String -Path pc_agent.py -Pattern '^VERSION = '
 
       - name: Build A2R-PC.exe
-        run: pyinstaller --onefile --noconsole --name A2R-PC --icon app.ico --add-data "app.ico;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
+        run: pyinstaller --onefile --noconsole --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
 
       - name: Upload exe (Artifacts)
         uses: actions/upload-artifact@v4
