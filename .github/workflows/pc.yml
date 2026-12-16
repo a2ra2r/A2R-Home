@@ -72,31 +72,43 @@ jobs:
           [System.IO.File]::WriteAllText($f, $n, (New-Object System.Text.UTF8Encoding($false)))
           Select-String -Path pc_agent.py -Pattern '^VERSION = '
 
-      - name: Build A2R-PC.exe
-        # --noupx: ضغط UPX بيزوّد إنذارات الأنتي فايروس وبيبوّظ فك الـDLLs في Temp أحيانًا
-        run: pyinstaller --onefile --noconsole --noupx --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
+      - name: Build A2R-PC (مجلد ثابت onedir — مفيش فك في Temp)
+        # ملف واحد (--onefile) كان بيفك نفسه في Temp كل تشغيل، والأنتي فايروس عند
+        # أحمد بيحجز python312.dll وقت الفك فبيطلع Failed to load Python DLL.
+        # الشكل الجديد مجلد برنامج ثابت: A2R-PC.exe وجنبه _internal، بيتنشر مضغوط ZIP.
+        # --noupx: ضغط UPX بيزوّد إنذارات الأنتي فايروس
+        run: pyinstaller --onedir --noconsole --noupx --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
 
-      - name: Smoke test exe (لازم يفتح قبل النشر)
-        # بيشغّل الـexe نفسه: لو فك الـDLLs أو التحميل بايظ البناء يقف هنا ومفيش إصدار يطلع
+      - name: Smoke test + pack ZIP (لازم يفتح قبل النشر)
+        # بيشغّل الـexe من مجلده الثابت نفسه، ويتأكد إن python312.dll موجودة في
+        # _internal، وبعدين يضغط المجلد كله A2R-PC.zip للنشر
         timeout-minutes: 3
         run: |
-          $p = Start-Process -FilePath dist\A2R-PC.exe -ArgumentList '--smoke-test' -PassThru -Wait
+          if (!(Test-Path 'dist\A2R-PC\_internal\python312.dll')) { Write-Error 'python312.dll مش موجودة في _internal'; exit 1 }
+          $p = Start-Process -FilePath 'dist\A2R-PC\A2R-PC.exe' -ArgumentList '--smoke-test' -PassThru -Wait
           Write-Host "smoke exit code: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { Write-Error 'الـexe ما فتحش في اختبار التشغيل'; exit 1 }
-          python -c "import subprocess,sys; print('exe size ok')"
-          Get-Item dist\A2R-PC.exe | Select-Object Name,Length
+          Set-Content -Path 'dist\A2R-PC\a2r-pc.marker' -Value 'onedir' -Encoding ascii
+          $readme = "شغّل A2R-PC.exe من جوه المجلد ده على طول، وما تنقلش الـexe لوحده بره المجلد عشان ملفاته في _internal جنبه."
+          Set-Content -Path 'dist\A2R-PC\اقرأني.txt' -Value $readme -Encoding utf8
+          Compress-Archive -Path 'dist\A2R-PC' -DestinationPath 'dist\A2R-PC.zip' -Force
+          Get-Item 'dist\A2R-PC.zip' | Select-Object Name,Length
 
       - name: Upload exe (Artifacts)
         uses: actions/upload-artifact@v4
         with:
           name: A2R-PC-2.0.${{ github.run_number }}
-          path: dist/A2R-PC.exe
+          path: dist/A2R-PC.zip
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: pc-v2.0.${{ github.run_number }}
           name: A2R PC v2.0.${{ github.run_number }}
-          files: dist/A2R-PC.exe
+          files: dist/A2R-PC.zip
+          body: |
+            الشكل الجديد: مجلد برنامج ثابت بدل ملف واحد بيفك نفسه في Temp (كان بيوقع Failed to load Python DLL).
+            نزّل A2R-PC.zip وفك ضغطه، وافتح مجلد A2R-PC وشغّل A2R-PC.exe من جواه. ما تنقلش الـexe لوحده بره المجلد.
+            التحديثات بعد كده هتيجي لوحدها من جوه البرنامج.
           # مهم: نسخة الكمبيوتر متبقاش «Latest» عشان تحديث موبايل A2R Home يفضل شايف v1.0.N
           make_latest: false
