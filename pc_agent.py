@@ -303,8 +303,9 @@ class PadPair:
                     cls.save()
                 return "approved", ap["token"]
             p = cls.pending.get(dev_id)
-            if p and p["state"] == "asking" and now < p["until"]:
-                p["name"], p["ip"] = name, ip
+            if p and p["state"] == "asking":
+                # الطلب يفضل مستني مهما طال — الموبايل بيجدّد طلبه كل شويه
+                p["name"], p["ip"], p["until"] = name, ip, now + cls.ASK_S
                 return "asking", None
             if p and p["state"] == "rejected" and now - p["at"] < cls.REJECT_COOL_S:
                 return "rejected", None
@@ -340,16 +341,12 @@ class PadPair:
 
     @classmethod
     def asking(cls, now=None):
-        """أول طلب مستني موافقة (لشباك القبول)؛ اللي عدّى وقته بيترفض لوحده."""
-        now = time.time() if now is None else now
+        """أول طلب مستني موافقة (لشباك القبول)؛ ما بيترفضش لوحده أبدًا،
+        يفضل ظاهر لحد ما المستخدم يوافق أو يرفض بنفسه."""
         with cls.lock:
             for dev_id, p in list(cls.pending.items()):
-                if p["state"] != "asking":
-                    continue
-                if now >= p["until"]:
-                    p["state"], p["at"] = "rejected", now
-                    continue
-                return dict(p, id=dev_id)
+                if p["state"] == "asking":
+                    return dict(p, id=dev_id)
             return None
 
     @classmethod
@@ -5169,12 +5166,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.t.stop()
                 self.accept()
                 return
-            self.cd.setText("بيترفض لوحده بعد %s لو مردتش" % _fmt_eta(self.p["until"] - time.time()))
+            self.cd.setText("الطلب هيفضل ظاهر هنا لحد ما تدوس قبول أو رفض")
 
         def closeEvent(self, e):
             cur = PadPair.pending.get(self.p["id"], {})
             if cur.get("state") == "asking":
-                PadPair.decide(self.p["id"], False)
+                e.ignore()  # قفل الشباك ما يرفضش — لازم قبول أو رفض صريح
+                self.raise_()
+                self.activateWindow()
+                return
             self.t.stop()
             e.accept()
 
@@ -6055,12 +6055,21 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             pass
         pa = PadPair.asking()
         if pa and (win._pad_ask is None or win._pad_ask.p["id"] != pa["id"]):
+            win.group.button(1).setChecked(True)
+            win.stack.setCurrentIndex(1)  # تاب الربط قدام، زرار القبول باين
+            win.show_front()
             d = PadAskDlg(pa)
             win._pad_ask = d
+            win._pad_raise_at = time.time()
             d.finished.connect(lambda _=0, dd=d: setattr(win, "_pad_ask", None) if win._pad_ask is dd else None)
             d.show()
             d.raise_()
             d.activateWindow()
+        elif pa and win._pad_ask is not None and time.time() - getattr(win, "_pad_raise_at", 0) > 15:
+            win._pad_raise_at = time.time()  # يفضل ظاهر فوق كل شويه لحد القرار
+            if not win._pad_ask.isVisible():
+                win._pad_ask.show()
+            win._pad_ask.raise_()
         win.refresh()
         act = next((x for x in inbox().snapshot() if x["state"] == "receiving"), None)
         x2act = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted" and o.start_at), None)
