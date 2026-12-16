@@ -1289,8 +1289,32 @@ class State:
     toasts = queue.Queue()  # (عنوان، نص) لرسايل جنب الساعة
 
 
+LOG_FILE = os.path.join(APP_DIR, "a2r-pc.log")
+_log_lock = threading.Lock()
+
+
+def log_sanitize(msg):
+    """اللوج يتبعت لتشخيص المشاكل، فمفيش توكنات ولا أسرار فيه أبدًا."""
+    return re.sub(r"\b[0-9a-fA-F]{32,}\b", "***", str(msg))
+
+
 def log(msg):
-    State.events.put(time.strftime("%H:%M:%S ") + msg)
+    """سجل زي Home: بيبان في الشباك وبيتكتب في ملف ثابت a2r-pc.log
+    (آخر ~512KB) علشان نعرف المشكلة فين لو حصلت. من غير توكنات."""
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + log_sanitize(msg)
+    State.events.put(line[11:])
+    try:
+        with _log_lock:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            if os.path.getsize(LOG_FILE) > 512 * 1024:
+                with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                    tail = f.read()[-256 * 1024:]
+                with open(LOG_FILE, "w", encoding="utf-8") as f:
+                    f.write(tail[tail.find("\n") + 1:])
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- دراع اللعب (A2R PAD)
@@ -3997,6 +4021,12 @@ def udp_loop():
             data, addr = s.recvfrom(256)
             if data.strip() == DISCOVER_MAGIC and is_lan(addr[0]):
                 s.sendto(discovery_reply(socket.gethostname()), addr)
+                seen = getattr(udp_loop, "_seen", None)
+                if seen is None:
+                    seen = udp_loop._seen = {}
+                if time.time() - seen.get(addr[0], 0) > 60:
+                    seen[addr[0]] = time.time()
+                    log("اكتشاف: موبايل من %s سأل عن الكمبيوتر وردينا عليه" % addr[0])
             elif data.strip() == SHOW_MAGIC and addr[0] == "127.0.0.1":
                 State.show_req = True  # حد فتح البرنامج تاني وهو شغال → نظهر الشباك
         except Exception:
@@ -4341,6 +4371,18 @@ class Usage:
 FW_RULE = "A2R PC"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "A2R PC"
+
+
+def _open_path(path):
+    try:
+        if IS_WIN:
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception as e:
+        log("مقدرتش أفتح %s: %s" % (path, e))
+        return False
 
 
 def exe_path():
@@ -5960,6 +6002,17 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.log_l.setObjectName("muted")
             self.log_l.setWordWrap(True)
             v.addWidget(self.log_l)
+            lrow = QtWidgets.QHBoxLayout()
+            ll = QtWidgets.QLabel("ملف اللوج (خطوات الاكتشاف والربط والأخطاء، من غير أسرار): " + LOG_FILE)
+            ll.setObjectName("muted")
+            ll.setWordWrap(True)
+            lrow.addWidget(ll, 1)
+            lob = QtWidgets.QPushButton("افتح اللوج")
+            lob.setObjectName("ghost")
+            lob.setMinimumWidth(110)
+            lob.clicked.connect(lambda: log("اتفتح ملف اللوج من الشباك") or _open_path(LOG_FILE))
+            lrow.addWidget(lob)
+            v.addLayout(lrow)
             v.addStretch(1)
             q = QtWidgets.QPushButton("اقفل البرنامج خالص")
             q.setObjectName("danger")
@@ -6254,6 +6307,7 @@ def main():
             QtWidgets.QMessageBox.information(None, "A2R PC", "البرنامج شغال بالفعل — شباكه هيظهر (أو دوّر على أيقونته جنب الساعة).\n"
                                                               "لو مظهرش: البورت 47800 مستخدم من برنامج تاني.")
         return
+    log("A2R PC فتح v%s — اللوج في %s" % (VERSION, LOG_FILE))
     srv = start_services()
     update_mark_started()
     Updater.start()
