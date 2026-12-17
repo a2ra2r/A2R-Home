@@ -2661,11 +2661,11 @@ class CastState extends ChangeNotifier {
   String? _targetIp() => way == CastWay.gm ? gm?.host : current?.ip;
 
   /// الرابط اللي الشاشة هتفتحه (مباشر أو عبر الموبايل)
-  Future<String> _urlFor(QueueItem q) async {
+  Future<String> _urlFor(QueueItem q, [File? castFile]) async {
     final ip = await phoneIpFor(_targetIp());
     if (q.file != null) {
       if (ip == null) throw StateError('الموبايل لازم يكون على نفس الواي فاي بتاع الشاشة');
-      return MediaServer.I.share(q.file!, ip);
+      return MediaServer.I.share(castFile ?? q.file!, ip);
     }
     if (q.viaPhone) {
       if (ip == null) throw StateError('الموبايل لازم يكون على نفس الواي فاي بتاع الشاشة');
@@ -2699,8 +2699,15 @@ class CastState extends ChangeNotifier {
         await _castImage(img, q.title, my);
         return;
       }
-      final mime = q.file != null ? mimeOf(q.file!.path) : q.mime ?? await probeMime(q.url, q.headers);
-      final url = await _urlFor(q);
+      // فيديو من الموبايل بصيغة الريسيفر مش بيعرض صورتها (HEVC/4K/60fps) بيطلع صوت بس:
+      // نحوّله على الموبايل الأول لـ H.264 بحد أقصى 1080p
+      var castFile = q.file;
+      if (q.file != null && mimeOf(q.file!.path).startsWith('video')) {
+        castFile = await prepareCastVideo(q.file!, _note);
+        if (my != _seq) return;
+      }
+      final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.headers);
+      final url = await _urlFor(q, castFile);
       _note('بشغّل "${q.title}" ${way == CastWay.gm ? 'بطريقة G-MScreen' : 'على ${current!.name}'}${q.viaPhone ? ' عبر الموبايل' : ''}…');
       if (way == CastWay.gm) {
         _gmMedia = gmMediaTypeFor(mime);
@@ -16983,6 +16990,24 @@ class Native {
     } catch (_) {}
   }
 
+  /// معلومات تراك الفيديو (codec/أبعاد/fps) — null لو معرفناش
+  static Future<Map<dynamic, dynamic>?> videoInfo(String src) async {
+    try {
+      return await _ch.invokeMethod<Map<dynamic, dynamic>>('videoInfo', {'src': src});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// تحويل فيديو لـ H.264 بحد أقصى 1920×1080 على الموبايل
+  static Future<bool> convertVideo(String src, String dst) async {
+    try {
+      return await _ch.invokeMethod('convertVideo', {'src': src, 'dst': dst}) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// صورة → JPEG (بيتعمل في Kotlin: بيفهم HEIC ويلف حسب EXIF)
   static Future<bool> toJpeg(String src, String dst, {int max = 1920, int quality = 90}) async {
     try {
@@ -21900,6 +21925,40 @@ Future<File> prepareCastImage(File f, {int max = 1920}) async {
   }
   if (mimeOf(f.path) == 'image/jpeg') return f;
   throw StateError('مقدرتش أحوّل الصورة لـ JPEG (نوعها: ${extOf(f.path) ?? '؟'})');
+}
+
+/// الريسيفرات القديمة (زي Salik H1) بتعرض H.264 لحد 1080p/30fps بس؛ غير كده الصوت يشتغل والصورة لا
+bool castVideoNeedsConvert(String codec, int w, int h, double fps) {
+  final longSide = w > h ? w : h;
+  final shortSide = w > h ? h : w;
+  return codec != 'video/avc' || longSide > 1920 || shortSide > 1080 || fps > 31;
+}
+
+/// يجهّز فيديو الموبايل للريسيفر: لو صيغته مش هتتعرض صورة، يحوّله H.264 ≤1080p (كاش لنفس الملف)
+Future<File> prepareCastVideo(File f, void Function(String) note) async {
+  try {
+    final info = await Native.videoInfo(f.path);
+    if (info == null) return f;
+    final codec = '${info['codec'] ?? ''}';
+    final w = (info['w'] as num?)?.toInt() ?? 0;
+    final h = (info['h'] as num?)?.toInt() ?? 0;
+    final fps = (info['fps'] as num?)?.toDouble() ?? 0;
+    AppLog.add('CAST', 'فيديو ${f.uri.pathSegments.last}: $codec ${w}x$h ${fps.toStringAsFixed(0)}fps');
+    if (!castVideoNeedsConvert(codec, w, h, fps)) return f;
+    final st = await f.stat();
+    final dir = Directory('${(await getTemporaryDirectory()).path}/cast_vid');
+    await dir.create(recursive: true);
+    final out = File('${dir.path}/vid_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}').substring(0, 16)}.mp4');
+    if (await out.exists() && await out.length() > 0) return out;
+    note('الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
+    final ok = await Native.convertVideo(f.path, out.path);
+    AppLog.add('CAST', 'تحويل الفيديو ${ok ? 'تمام ${fmtBytes(await out.length())}' : 'فشل'}');
+    if (ok) return out;
+    note('مقدرتش أحوّل الفيديو — هجرّب الأصلي، ممكن يطلع صوت من غير صورة');
+  } catch (e) {
+    AppLog.add('CAST', 'تجهيز الفيديو ✗ $e');
+  }
+  return f;
 }
 
 // ======== v4_native.dart ========
