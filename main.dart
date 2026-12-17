@@ -14552,6 +14552,54 @@ class _DishPageState extends State<DishPage> {
     symC.text = '${t.$2}';
     _save(cfg.copyWith(satName: s.name, angle: s.angle, dir: s.west ? 1 : 0, freq: t.$1, sym: t.$2, pol: t.$3));
     toast(context, '${s.label}: ${t.$1} ${t.$3 == 0 ? 'H' : 'V'} ${t.$2}');
+    await start(); // recvfix: اختيار الترددة يبدأ القياس على طول
+  }
+
+  /// recvfix: توليف من ترددات الريسيفر نفسه (طلب 24) — اختار ترددة والقياس يبدأ على طول
+  Future<void> pickReceiverTp() async {
+    List<StbTp> tps;
+    List<StbSat> sats;
+    try {
+      tps = await widget.gm.transponders();
+      sats = await widget.gm.satellites();
+    } catch (e) {
+      if (mounted) toast(context, 'الريسيفر مردّش بالترددات: $e');
+      return;
+    }
+    tps = tps.where((t) => t.freq >= 900 && t.sym >= 1000).toList();
+    if (!mounted) return;
+    if (tps.isEmpty) {
+      toast(context, 'الريسيفر مبعتش ترددات جاهزة — اختار من القاعدة أو اكتبها يدوي');
+      return;
+    }
+    String satName(int i) => sats.where((x) => x.index == i).firstOrNull?.name ?? 'قمر $i';
+    final t = await showModalBottomSheet<StbTp>(
+      context: context,
+      backgroundColor: kSurface,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (c) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.7,
+        maxChildSize: 0.92,
+        builder: (_, sc) => ListView(controller: sc, children: [
+          const Padding(padding: EdgeInsets.all(14), child: Text('ترددات الريسيفر — دوس على ترددة والقياس يبدأ', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16))),
+          for (final x in tps)
+            ListTile(
+              dense: true,
+              leading: const Icon(Icons.settings_input_antenna_rounded, color: kGold),
+              title: Text(x.label, textDirection: TextDirection.ltr),
+              subtitle: Text(satName(x.sat)),
+              onTap: () => Navigator.pop(c, x),
+            ),
+        ]),
+      ),
+    );
+    if (t == null || !mounted) return;
+    freqC.text = '${t.freq}';
+    symC.text = '${t.sym}';
+    _save(cfg.copyWith(freq: t.freq, sym: t.sym, pol: t.pol == 'V' ? 1 : 0));
+    await start();
   }
 
   Widget _drop(String label, List<String> items, int value, void Function(int) on) => DropdownButtonFormField<int>(
@@ -14747,7 +14795,9 @@ class _DishPageState extends State<DishPage> {
             onChanged: running ? null : (i) => i == null ? null : _save(cfg.copyWith(satName: kSatPresets[i].$1, angle: kSatPresets[i].$2, dir: kSatPresets[i].$3)),
           ),
           const SizedBox(height: 6),
-          OutlinedButton.icon(onPressed: running ? null : pickFromDb, icon: const Icon(Icons.travel_explore_rounded), label: const Text('اختار قمر وترددة من القاعدة (تجريبي)')),
+          OutlinedButton.icon(onPressed: running ? null : pickFromDb, icon: const Icon(Icons.travel_explore_rounded), label: const Text('اختار قمر وترددة من القاعدة — والقياس يبدأ على طول')),
+          const SizedBox(height: 6),
+          OutlinedButton.icon(onPressed: running ? null : pickReceiverTp, icon: const Icon(Icons.settings_input_antenna_rounded), label: const Text('ولّف من ترددات الريسيفر نفسه')),
           const SizedBox(height: 10),
           Row(children: [
             Expanded(child: TextField(controller: freqC, enabled: !running, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الترددة MHz', hintText: '11013', isDense: true))),
@@ -34831,10 +34881,6 @@ class TsPmtFixer {
       }
       return false;
     }
-    if (r.streams.any((s) => tsStreamKind(s.type) == 'video')) {
-      _pass('الـ PMT بتاع الريسيفر فيه صورة — مش هغيّر حاجة');
-      return true;
-    }
     if (r.isScrambled) {
       _pass('البث متشفّر — تصليح الـ PMT مش هيفيد');
       return true;
@@ -34856,9 +34902,24 @@ class TsPmtFixer {
       for (final p in spec.audioPids)
         if ((r.pidCount[p] ?? 0) > 0) p,
     ];
+    for (final x in r.streams) {
+      if (tsStreamKind(x.type) == 'audio' && (r.pidCount[x.pid] ?? 0) > 0 && !aps.contains(x.pid)) aps.add(x.pid);
+    }
     if (aps.isEmpty) {
       aps.addAll(r.pidType.entries.where((e) => tsStreamKind(e.value) == 'audio').map((e) => e.key));
     }
+    // recvfix: PMT سليم فعلاً (صورة معلنة وبتتبعت + كل صوت القايمة معلن) → سيبه.
+    // غير كده (فاضي/صورة على PID مش بيتبعت/صوت ناقص من الجدول) → ابنِ جدول صح.
+    final declaredV = r.streams.where((x) => tsStreamKind(x.type) == 'video').firstOrNull;
+    final audioMissing = aps.where((p) => !r.streams.any((x) => x.pid == p)).toList();
+    if (declaredV != null && (r.pidCount[declaredV.pid] ?? 0) > 0 && audioMissing.isEmpty) {
+      _pass('الـ PMT بتاع الريسيفر فيه صورة — مش هغيّر حاجة');
+      return true;
+    }
+    final onlyAudio = declaredV != null && (r.pidCount[declaredV.pid] ?? 0) > 0 && audioMissing.isNotEmpty;
+    final wrongPid = declaredV != null && (r.pidCount[declaredV.pid] ?? 0) == 0 && vp != declaredV.pid;
+    if ((onlyAudio || wrongPid) && !force && data.length < 512 * 1024) return false; // استنى بيانات أكتر قبل الحكم
+    if (declaredV != null && declaredV.pid == vp && vt == 0) vt = declaredV.type;
     final waiting = vt == 0 || aps.any((p) => (r.pidType[p] ?? 0) == 0);
     if (waiting && !force) return false;
     final notes = <String>[];
@@ -34897,7 +34958,7 @@ class TsPmtFixer {
     _pmt = tsBuildPmt(program, pcrPid, es);
     state = 'inject';
     final auds = es.skip(1).map((s) => '${s.pid} ${tsCodecName(s.type)}').join('، ');
-    reason = 'الـ PMT بتاع الريسيفر ${r.pmtSeen ? 'فاضي' : 'مش موجود'} — حطّيت PMT صح: صورة PID $vp ${tsCodecName(vt)}${auds.isEmpty ? '' : '، صوت $auds'}'
+    reason = 'الـ PMT بتاع الريسيفر ${!r.pmtSeen ? 'مش موجود' : (onlyAudio ? 'ناقص صوت' : (wrongPid ? 'الصورة معلنة على PID مش بيتبعت' : 'فاضي'))} — حطّيت PAT/PMT صح: صورة PID $vp ${tsCodecName(vt)}${auds.isEmpty ? '' : '، صوت $auds'}'
         '${pcrPid != vp ? ' • PCR $pcrPid' : ''}${notes.isEmpty ? '' : ' (${notes.join('، ')})'}';
     log?.call('proxy: $reason');
     log?.call('proxy: البث الخام قبل التصليح — ${tsSummary(r, data.length)}');
@@ -34962,16 +35023,24 @@ class TsNeedFix implements Exception {
   String toString() => 'الريسيفر مش باعت جدول القناة (PMT)';
 }
 
-/// hd3: 'need' = مفيش PMT خالص (ولا PAT بيشاور على PID ليه باكتات) والصورة موجودة • 'ok' = سيبه • 'wait' = لسه
+/// hd3+recvfix: 'need' = مفيش PMT أو فاضي أو الصورة معلنة غلط والصورة الحقيقية موجودة • 'ok' = سيبه • 'wait' = لسه
 String tsNeedsPmtFix(TsInfo r, TsFixSpec spec) {
   if (!r.synced || r.pktSize != 188) return 'ok';
   if (r.isScrambled) return 'ok';
-  if (r.pmtSeen || r.streams.isNotEmpty) return 'ok'; // الريسيفر باعت PMT (حتى لو فاضي) → الفحص الأعمق بيتعامل معاه
-  if (r.pmtPid > 0 && (r.pidCount[r.pmtPid] ?? 0) > 0) return 'ok';
   var vp = spec.videoPid > 0 && (r.pidCount[spec.videoPid] ?? 0) > 0 ? spec.videoPid : -1;
   if (vp < 0) vp = r.pidType.entries.where((e) => tsStreamKind(e.value) == 'video').map((e) => e.key).firstOrNull ?? -1;
-  return vp < 0 ? 'wait' : 'need';
+  if (vp < 0) return 'wait';
+  // recvfix: PMT فاضي/صوت بس/الصورة معلنة على PID مش بيتبعت والصورة الحقيقية على PID تاني → تصليح
+  final declared = r.streams.where((x) => tsStreamKind(x.type) == 'video').firstOrNull;
+  if (declared == null) return 'need';
+  if ((r.pidCount[declared.pid] ?? 0) == 0 && vp != declared.pid) return 'need';
+  return 'ok';
 }
+
+/// recvfix: مراقب «مفيش صورة» أثناء التشغيل — صوت شغال والوقت بيتحرك ومفيش صورة 12 ثانية
+/// ولسه ما جربناش تصليح الـ PMT للقناة دي → 'fix' (نفتح تاني بالتصليح)، غير كده ''
+String noPicAction({required bool noPicture, required bool advancing, required int noPicMs, required bool triedFix, required bool radio, required bool mpv}) =>
+    noPicture && advancing && noPicMs >= 12000 && !triedFix && !radio && mpv ? 'fix' : '';
 
 /// hd3: مراقبة أول البث في المحاولة العادية (من غير ما نمسك ولا نغيّر بايت) — من 512 KB لحد 1 MB
 class TsPmtWatch {
@@ -36494,6 +36563,10 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   /// hd3: الافتح الجاي بتصليح الـ PMT على طول (المحاولة العادية اكتشفت إن الـ PMT مش موجود)
   bool _fixNext = false;
 
+  /// recvfix: مراقب مفيش صورة أثناء التشغيل
+  int _noPicMs = 0;
+  bool _noPicTried = false;
+
   Future<void> _open({bool retry = false, int attempt = 0}) async {
     final gen = ++_gen;
     _audN = 0;
@@ -36504,6 +36577,8 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       _deepNext = false;
       _deepTried = false;
       _fixNext = false;
+      _noPicMs = 0;
+      _noPicTried = false;
     }
     _sameMs = 0;
     _goodMs = 0;
@@ -36565,6 +36640,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
         noPicture = nc.size.width == 0;
       });
       if (noPicture) AppLog.add('PLAYER', 'صوت من غير صورة (size=0) — المشغّل ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
+      if (noPicture && fixOn) _noPicTried = true; // التصليح اتجرب أصلاً في الفتحة دي
       if (nc is MpvChEngine && nc.deep) {
         final m = pmtMemoAction(state: nc.fixState, reason: nc.fixReason, picture: !noPicture, remembered: StbPmtFixMemo.has(ch.id));
         if (m == 'add') {
@@ -36780,6 +36856,20 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       if (_goodMs >= 30000) retries = 0; // اشتغل كويس 30 ثانية → نرجّع العداد
     }
     _lastPos = pos;
+    // recvfix: صوت شغال ومفيش صورة → بعد 12 ثانية نفتح تاني بتصليح الـ PMT (مرة واحدة للقناة)
+    if (noPicture && pos > prev) {
+      _noPicMs += 2000;
+    } else if (!noPicture) {
+      _noPicMs = 0;
+    }
+    if (noPicAction(noPicture: noPicture, advancing: pos > prev, noPicMs: _noPicMs, triedFix: _noPicTried, radio: ch.radio, mpv: engine == 'mpv') == 'fix') {
+      _noPicTried = true;
+      _noPicMs = 0;
+      _fixNext = true;
+      AppLog.add('PLAYER', 'مفيش صورة والصوت شغال من 12 ثانية — هفتح تاني بتصليح الـ PMT');
+      _open(retry: true);
+      return;
+    }
     if (playerStalled(playing: c.isPlaying, pos: pos, lastPos: prev, sameForMs: _sameMs)) {
       AppLog.add('PLAYER', 'البث علّق ${_sameMs ~/ 1000} ثانية — بعيد');
       _sameMs = 0;
