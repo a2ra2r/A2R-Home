@@ -2567,7 +2567,8 @@ class CastState extends ChangeNotifier {
   int volume = 30;
   bool searching = false;
   bool busy = false;
-  CastWay way = CastWay.dlna;
+  // الافتراضي الطريقة القديمة G-MScreen (اختيار أحمد)، والجديدة DLNA بديل يبدّل بيه يدوي من «متقدم» واختياره بيتحفظ
+  CastWay way = Store.p.getString('cast_way') == 'dlna' ? CastWay.dlna : CastWay.gm;
   int _gmMedia = 0;
   String _gmUrl = '';
   int _seq = 0;
@@ -2626,7 +2627,6 @@ class CastState extends ChangeNotifier {
           orElse: () => devices.firstWhere((d) => d.location == Store.castLocation, orElse: () => devices.first));
       _loadVolume();
     }
-    if (devices.isEmpty && gm != null) way = CastWay.gm;
     searching = false;
     notifyListeners();
   }
@@ -2649,6 +2649,7 @@ class CastState extends ChangeNotifier {
 
   void setWay(CastWay w) {
     way = w;
+    Store.p.setString('cast_way', w == CastWay.dlna ? 'dlna' : 'gm');
     notifyListeners();
   }
 
@@ -2678,12 +2679,27 @@ class CastState extends ChangeNotifier {
     if (i < 0 || i >= queue.length) return;
     if (way == CastWay.dlna && client == null) {
       if (gm != null) {
-        way = CastWay.gm;
+        way = CastWay.gm; // المرة دي بس، اختيار DLNA المحفوظ ما بيتغيرش
       } else {
         throw StateError('اختار الشاشة الأول (أو اتصل بالريسيفر من تبويب الريسيفر)');
       }
     }
-    if (way == CastWay.gm && gm == null) throw StateError('الريسيفر مش متصل — افتح تبويب الريسيفر واتصل الأول');
+    if (way == CastWay.gm && gm == null && Store.receiverIp != null) {
+      // الطريقة القديمة هي الافتراضي: نتصل بالريسيفر في الخلفية من غير ما نطلب خطوة زيادة
+      try {
+        await GmClient(Store.receiverIp!).connect();
+      } catch (e) {
+        AppLog.add('CAST', 'gm auto-connect ✗ $e');
+      }
+    }
+    if (way == CastWay.gm && gm == null) {
+      if (client != null) {
+        way = CastWay.dlna; // الريسيفر مش واصل المرة دي بس، الافتراضي المحفوظ ما بيتغيرش
+        _note('الريسيفر مش متصل — هشغّل DLNA المرة دي…');
+      } else {
+        throw StateError('الريسيفر مش متصل — افتح تبويب الريسيفر واتصل الأول');
+      }
+    }
     final my = ++_seq;
     playing = i;
     resumedFrom = null;
@@ -2699,18 +2715,8 @@ class CastState extends ChangeNotifier {
         await _castImage(img, q.title, my);
         return;
       }
-      // فيديو الموبايل على الريسيفر بيشتغل DLNA (الريسيفر بيطلب الملف ويشغّله)؛
-      // طريقة G-MScreen ممكن متطلبش الملف أصلًا فيفضل NO_MEDIA_PRESENT.
-      // لو الطريقة GM والـDLNA بتاع نفس الريسيفر ظهر دلوقتي، نرجع DLNA.
-      if (way == CastWay.gm && q.file != null && mimeOf(q.file!.path).startsWith('video')) {
-        // لو جهاز DLNA بتاع الريسيفر معروف أصلًا منكتشفش من الأول (الاكتشاف بيأخر التشغيل)
-        if (current == null || gm == null || current!.ip != gm!.host) await discover();
-        if (my != _seq) return;
-        if (current != null && gm != null && current!.ip == gm!.host) {
-          way = CastWay.dlna;
-          _note('هنشغّل الفيديو بطريقة DLNA (هي اللي الريسيفر بيطلب بيها الملف)…');
-        }
-      }
+      // الطريقة اللي أحمد مختارها هي اللي تشتغل: القديمة G-MScreen افتراضي،
+      // والجديدة DLNA بديل يبدّل بيه يدوي — مفيش تبديل تلقائي بينهم.
       // فيديو من الموبايل بصيغة الريسيفر مش بيعرض صورتها (HEVC/4K/60fps) بيطلع صوت بس:
       // نحوّله على الموبايل الأول لـ H.264 بحد أقصى 1080p
       var castFile = q.file;
@@ -2740,12 +2746,8 @@ class CastState extends ChangeNotifier {
         busy = false;
         return playIndex(i);
       }
-      // ولو الـDLNA فشل خالص والريسيفر متوصّل نجرب طريقة G-MScreen
       if (way == CastWay.dlna && gmPossible && my == _seq) {
-        _note('الـDLNA فشل — بجرب طريقة G-MScreen…');
-        way = CastWay.gm;
-        busy = false;
-        return playIndex(i);
+        _note('الـDLNA فشل — بدّل لـ G-MScreen من «متقدم» لو حبيت');
       }
       _note('مقدرتش أشغّل: ${castErrorAr(e)}');
       rethrow;
@@ -2934,18 +2936,8 @@ class CastState extends ChangeNotifier {
           await playIndex(i);
         } catch (_) {}
       } else if (way == CastWay.gm && q.file != null) {
-        // G-MScreen مطلبش الملف (NO_MEDIA_PRESENT) — نجرب DLNA بتاع نفس الريسيفر
-        await discover();
-        if (my != _seq) return;
-        if (current != null && gm != null && current!.ip == gm!.host) {
-          way = CastWay.dlna;
-          _note('الريسيفر مطلبش الملف بطريقة G-MScreen — بجرب DLNA…');
-          try {
-            await playIndex(i);
-          } catch (_) {}
-        } else {
-          _note('الشاشة لسه مبدأتش ($state). لو مفيش صورة: جرّب الطريقة التانية أو ابعت السجل');
-        }
+        // مفيش تبديل تلقائي: أحمد يبدّل لـ DLNA بنفسه من «متقدم» لو حب
+        _note('الريسيفر مطلبش الملف بالطريقة القديمة — بدّل لـ DLNA من «متقدم» لو حبيت، أو ابعت السجل');
       } else {
         _note('الشاشة لسه مبدأتش ($state). لو مفيش صورة: جرّب الطريقة التانية أو ابعت السجل');
       }
@@ -3180,30 +3172,24 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                   tilePadding: EdgeInsets.zero,
                   childrenPadding: const EdgeInsets.only(bottom: 4),
                   dense: true,
-                  title: Text('الطريقة: تلقائي${cs.gm == null && cs.devices.isEmpty ? '' : ' • دلوقتي ${cs.way == CastWay.gm ? 'عن طريق الريسيفر' : 'على الشاشة (DLNA)'}'}', style: const TextStyle(fontSize: 12.5, color: Colors.white70)),
+                  title: Text('الطريقة: ${cs.way == CastWay.gm ? 'G-MScreen (القديمة — الافتراضي)' : 'DLNA (الجديدة)'}', style: const TextStyle(fontSize: 12.5, color: Colors.white70)),
                   trailing: const Text('متقدم ▾', style: TextStyle(fontSize: 12, color: kGold)),
                   children: [
                     SizedBox(width: double.infinity, child: SegmentedButton<CastWay>(
                     showSelectedIcon: false,
                     segments: const [
-                      ButtonSegment(value: CastWay.dlna, label: Text('DLNA', style: TextStyle(fontSize: 12))),
-                      ButtonSegment(value: CastWay.gm, label: Text('G-MScreen', style: TextStyle(fontSize: 12))),
+                      ButtonSegment(value: CastWay.gm, label: Text('G-MScreen (القديمة)', style: TextStyle(fontSize: 12))),
+                      ButtonSegment(value: CastWay.dlna, label: Text('DLNA (الجديدة)', style: TextStyle(fontSize: 12))),
                     ],
                     selected: {cs.way},
-                    onSelectionChanged: (s) {
-                      if (s.first == CastWay.gm && cs.gm == null) {
-                        toast(context, 'اتصل بالريسيفر من تبويب الريسيفر الأول');
-                        return;
-                      }
-                      cs.setWay(s.first);
-                    },
+                    onSelectionChanged: (s) => cs.setWay(s.first), // القديمة افتراضي والاتصال بيتم في الخلفية وقت التشغيل
                   )),
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
                     cs.way == CastWay.gm
-                        ? 'G-MScreen: الرابط بيروح للريسيفر على اتصال الريموت (أمر 1063). لو مشتغلش ارجع لـ DLNA.'
-                        : 'DLNA زي Web Video Caster • Chromecast مش مدعوم.',
+                        ? 'G-MScreen هي الافتراضي: الرابط بيروح للريسيفر على اتصال الريموت. DLNA بديل تبدّل بيه لو حبيت، واختيارك بيتحفظ.'
+                        : 'DLNA البديل: تحويل أخف 720p وكاش ثابت عشان بداية أسرع ومن غير تقطيع. القديمة G-MScreen هي الافتراضي.',
                     style: const TextStyle(fontSize: 11, color: Colors.white60)),
               ),
                   ],
