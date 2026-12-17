@@ -1181,7 +1181,7 @@ jobs:
               }
           }
           /**
-           * تحويل فيديو الموبايل لـ H.264 بحد أقصى 1920×1080 و30fps (الصوت AAC بيتنسخ زي ما هو).
+           * تحويل فيديو الموبايل لـ H.264 بحد أقصى 1280×720 و30fps وبمعدل ثابت خفيف على الواي فاي (الصوت AAC بيتنسخ زي ما هو).
            * الريسيفرات القديمة (Salik H1) بتشغّل صوت HEVC/4K من غير صورة، فالتحويل بيحصل على الموبايل قبل الكاست.
            */
           object CastTranscoder {
@@ -1221,8 +1221,8 @@ jobs:
                           rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                           r.release()
                       } catch (_: Throwable) {}
-                      // تصغير لحد 1920×1080 مع الحفاظ على النسبة، أبعاد زوجية
-                      val scale = minOf(1.0, 1920.0 / maxOf(inW, inH), 1080.0 / minOf(inW, inH))
+                      // تصغير لحد 1280×720: أسرع تحويل وأخف على واي فاي الريسيفر (1080p بمعدل عالي كان بيقطّع)
+                      val scale = minOf(1.0, 1280.0 / maxOf(inW, inH), 720.0 / minOf(inW, inH))
                       var codedW = maxOf(2, (inW * scale).toInt() / 2 * 2)
                       var codedH = maxOf(2, (inH * scale).toInt() / 2 * 2)
                       val swap = rotation == 90 || rotation == 270
@@ -1231,13 +1231,16 @@ jobs:
                       codedW = outW; codedH = outH
                       val inFps = if (inFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) inFormat.getInteger(MediaFormat.KEY_FRAME_RATE) else 30
                       val outFps = minOf(30, maxOf(1, inFps))
-                      val bitrate = (outW.toLong() * outH * outFps * 15 / 100).toInt().coerceIn(1_000_000, 12_000_000)
+                      val bitrate = (outW.toLong() * outH * outFps * 12 / 100).toInt().coerceIn(800_000, 3_500_000)
 
                       val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH)
                       encFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                       encFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                       encFormat.setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
-                      encFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                      encFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                      if (Build.VERSION.SDK_INT >= 23) {
+                          try { encFormat.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) } catch (_: Throwable) {}
+                      }
                       if (Build.VERSION.SDK_INT >= 23) {
                           try {
                               encFormat.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
