@@ -2699,6 +2699,17 @@ class CastState extends ChangeNotifier {
         await _castImage(img, q.title, my);
         return;
       }
+      // فيديو الموبايل على الريسيفر بيشتغل DLNA (الريسيفر بيطلب الملف ويشغّله)؛
+      // طريقة G-MScreen ممكن متطلبش الملف أصلًا فيفضل NO_MEDIA_PRESENT.
+      // لو الطريقة GM والـDLNA بتاع نفس الريسيفر ظهر دلوقتي، نرجع DLNA.
+      if (way == CastWay.gm && q.file != null && mimeOf(q.file!.path).startsWith('video')) {
+        await discover();
+        if (my != _seq) return;
+        if (current != null && gm != null && current!.ip == gm!.host) {
+          way = CastWay.dlna;
+          _note('هنشغّل الفيديو بطريقة DLNA (هي اللي الريسيفر بيطلب بيها الملف)…');
+        }
+      }
       // فيديو من الموبايل بصيغة الريسيفر مش بيعرض صورتها (HEVC/4K/60fps) بيطلع صوت بس:
       // نحوّله على الموبايل الأول لـ H.264 بحد أقصى 1080p
       var castFile = q.file;
@@ -2921,6 +2932,19 @@ class CastState extends ChangeNotifier {
         try {
           await playIndex(i);
         } catch (_) {}
+      } else if (way == CastWay.gm && q.file != null) {
+        // G-MScreen مطلبش الملف (NO_MEDIA_PRESENT) — نجرب DLNA بتاع نفس الريسيفر
+        await discover();
+        if (my != _seq) return;
+        if (current != null && gm != null && current!.ip == gm!.host) {
+          way = CastWay.dlna;
+          _note('الريسيفر مطلبش الملف بطريقة G-MScreen — بجرب DLNA…');
+          try {
+            await playIndex(i);
+          } catch (_) {}
+        } else {
+          _note('الشاشة لسه مبدأتش ($state). لو مفيش صورة: جرّب الطريقة التانية أو ابعت السجل');
+        }
       } else {
         _note('الشاشة لسه مبدأتش ($state). لو مفيش صورة: جرّب الطريقة التانية أو ابعت السجل');
       }
