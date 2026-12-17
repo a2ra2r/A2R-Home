@@ -2703,7 +2703,8 @@ class CastState extends ChangeNotifier {
       // طريقة G-MScreen ممكن متطلبش الملف أصلًا فيفضل NO_MEDIA_PRESENT.
       // لو الطريقة GM والـDLNA بتاع نفس الريسيفر ظهر دلوقتي، نرجع DLNA.
       if (way == CastWay.gm && q.file != null && mimeOf(q.file!.path).startsWith('video')) {
-        await discover();
+        // لو جهاز DLNA بتاع الريسيفر معروف أصلًا منكتشفش من الأول (الاكتشاف بيأخر التشغيل)
+        if (current == null || gm == null || current!.ip != gm!.host) await discover();
         if (my != _seq) return;
         if (current != null && gm != null && current!.ip == gm!.host) {
           way = CastWay.dlna;
@@ -21970,10 +21971,13 @@ Future<File> prepareCastVideo(File f, void Function(String) note) async {
     AppLog.add('CAST', 'فيديو ${f.uri.pathSegments.last}: $codec ${w}x$h ${fps.toStringAsFixed(0)}fps');
     if (!castVideoNeedsConvert(codec, w, h, fps)) return f;
     final st = await f.stat();
-    final dir = Directory('${(await getTemporaryDirectory()).path}/cast_vid');
+    final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/cast_vid'); // كاش ثابت: المؤقت كان بيتمسح فالتحويل بيتعاد كل مرة
     await dir.create(recursive: true);
-    final out = File('${dir.path}/vid_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}').substring(0, 16)}.mp4');
-    if (await out.exists() && await out.length() > 0) return out;
+    final out = File('${dir.path}/vid2_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}').substring(0, 16)}.mp4');
+    if (await out.exists() && await out.length() > 0) {
+      AppLog.add('CAST', 'الفيديو المحوّل جاهز من الكاش — من غير تحويل');
+      return out;
+    }
     note('الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
     final ok = await Native.convertVideo(f.path, out.path);
     AppLog.add('CAST', 'تحويل الفيديو ${ok ? 'تمام ${fmtBytes(await out.length())}' : 'فشل'}');
