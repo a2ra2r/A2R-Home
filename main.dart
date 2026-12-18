@@ -33448,6 +33448,35 @@ class OwrtAp {
     // أسماء/عناوين معروفة من قرايات قبل كده ما تتمسحش ولا ترجع «اسم مش معروف»
     for (final e in ApStore.ipsOf(cfg.id).entries) ipOf.putIfAbsent(e.key, () => e.value);
     for (final e in ApStore.allClientNames.entries) if (totoGoodName(e.value)) nameOf.putIfAbsent(e.key, () => e.value);
+    // 2026-12-19: الريسيفر واصل على الأكسس وبيبان «اسم مش معروف» من غير عنوان:
+    // relayd بيمرّر الترافيك من غير ما الأكسس يعمل ARP للعميل، فجدوله فاضي
+    // عنه. بننادي العناوين المعروفة في التطبيق (الريسيفر والأجهزة المسماة)
+    // من الأكسس نفسه مرة واحدة، فيتسجل عنوان كل جهاز جنب الـ MAC الحقيقي
+    // بتاعه، وبعدها المطابقة بالعنوان تجيب اسمه من الراوتر/الأجهزة المعروفة.
+    try {
+      final cand = <String>{
+        if (Store.receiverIp != null && isIpv4(Store.receiverIp!)) Store.receiverIp!,
+        ...KnownStb.all.keys.where(isIpv4),
+        ...Store.deviceNames.keys.where(isIpv4),
+      }.where((ip) => ip != cfg.ip).take(24).toList();
+      final missing = cand.where((ip) => !ipOf.values.contains(ip)).toList();
+      if (missing.isNotEmpty) {
+        final r = await _exec('/bin/sh', [
+          '-c',
+          'for ip in ${missing.join(' ')}; do (ping -c1 -W1 -I br-lan \$ip >/dev/null 2>&1 || ping -c1 -W1 \$ip >/dev/null 2>&1) & done; wait; cat /proc/net/arp'
+        ]);
+        for (final line in r.out.split('\n')) {
+          final parts = line.trim().split(RegExp(r'\s+'));
+          if (parts.length < 4) continue;
+          final mac = normMac(parts[3]);
+          // عنوان معروف راجع بـ MAC الأكسس نفسه (المشترك) ما يتربطش بعميل
+          if (mac.length == 17 && isIpv4(parts[0]) && parts[2] != '0x0' && ipOf[mac] != cfg.ip) ipOf[mac] = parts[0];
+        }
+        AppLog.add('AP', '${cfg.name} نداء عناوين معروفة: ${missing.length} عنوان، المعروف دلوقتي ${ipOf.length}');
+      }
+    } catch (e) {
+      AppLog.add('AP', '${cfg.name} نداء عناوين معروفة ✗ $e');
+    }
     final seen = <String>{};
     final out = <TotoClient>[];
     // أجهزة الواي فاي من iwinfo (wlan0, wlan1…)
@@ -33560,6 +33589,15 @@ class OwrtAp {
       }
     } catch (e) {
       AppLog.add('AP', '${cfg.name} جدول جسر ✗ $e');
+    }
+    // اسم معروف بالعنوان (ريسيفر/جهاز مسمى في التطبيق) يبان بدل «اسم مش معروف»
+    for (final c in out) {
+      if (c.ip.isEmpty) c.ip = ipOf[c.mac] ?? '';
+      if (c.name.isEmpty && c.ip.isNotEmpty) {
+        c.name = Store.deviceNames[c.ip] ??
+            receiverLabelFor(c.ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp) ??
+            '';
+      }
     }
     clients = out;
     ApStore.setMacsOf(cfg.id, {for (final c in out) c.mac});
