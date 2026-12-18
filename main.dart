@@ -33140,7 +33140,12 @@ class ApStore {
 Future<String> apDetectType(String ip) async {
   try {
     final r = await http.get(Uri.parse('http://$ip/'), headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android) A2RHome'}).timeout(const Duration(seconds: 5));
-    return apTypeFromProbe(r.body, r.headers['server'] ?? '', r.headers['www-authenticate'] ?? '');
+    final t = apTypeFromProbe(r.body, r.headers['server'] ?? '', r.headers['www-authenticate'] ?? '');
+    if (t != 'unknown') return t;
+    // صفحة OpenWrt الأولى مفيهاش علامة واضحة — مسار LuCI نفسه علامة
+    final l = await http.get(Uri.parse('http://$ip/cgi-bin/luci/'), headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android) A2RHome'}).timeout(const Duration(seconds: 5));
+    if (l.statusCode < 400 && (l.body.toLowerCase().contains('luci') || l.body.toLowerCase().contains('openwrt'))) return 'openwrt';
+    return 'unknown';
   } catch (_) {
     return 'unknown';
   }
@@ -33236,6 +33241,10 @@ class OwrtAp {
       case 'iwinfo.devices':
         final r = await _luciExec('/bin/sh', ['-c', 'iwinfo 2>/dev/null | grep -o "^[^ ]*"']);
         return {'devices': '${r['stdout']}'.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toList()};
+      case 'iwinfo.info':
+        final r = await _luciExec('/usr/bin/iwinfo', ['${args['device']}', 'info']);
+        final mode = RegExp(r'Mode:\s*(\S+)').firstMatch('${r['stdout']}')?.group(1) ?? '';
+        return {'mode': mode};
       case 'iwinfo.assoclist':
         final r = await _luciExec('/usr/bin/iwinfo', ['${args['device']}', 'assoclist']);
         final results = <Map<String, dynamic>>[];
@@ -33344,10 +33353,27 @@ class OwrtAp {
     if (devs.isEmpty) devs = ['wlan0'];
     for (final dev in devs) {
       try {
+        // عملاء واجهة البث بس: واجهة الاتصال بالشبكة الرئيسية (Client) بتظهر
+        // فيها الشبكة الرئيسية نفسها كأنها متصل — دي مش عميل، تتستبعد.
+        String mode = '';
+        try {
+          final inf = await _call('iwinfo', 'info', {'device': dev});
+          mode = '${(inf as Map?)?['mode'] ?? ''}';
+        } catch (_) {}
+        if (mode.isNotEmpty && mode != 'Master' && mode != 'AP') {
+          AppLog.add('AP', '${cfg.name} iwinfo $dev وضعها $mode — مش واجهة بث، اتستبعدت من المتصلين');
+          continue;
+        }
+        // MAC الأكسس نفسه ما يظهرش كعميل
+        var selfMac = '';
+        try {
+          final f = await _call('file', 'read', {'path': '/sys/class/net/$dev/address'});
+          selfMac = normMac('${(f as Map?)?['data'] ?? ''}'.trim());
+        } catch (_) {}
         final a = await _call('iwinfo', 'assoclist', {'device': dev});
         for (final x in ((a as Map?)?['results'] as List? ?? const [])) {
           final m = normMac('${(x as Map)['mac'] ?? ''}');
-          if (m.length != 17 || !seen.add(m)) continue;
+          if (m.length != 17 || m == selfMac || !seen.add(m)) continue;
           final rx = ((x['rx'] as Map?)?['bytes'] as num?) ?? 0;
           final tx = ((x['tx'] as Map?)?['bytes'] as num?) ?? 0;
           final c = TotoClient(m)
@@ -34132,7 +34158,7 @@ Future<List<String>> scanForToto(String prefix, {List<String> extra = const []})
   await Future.wait(cands.map((ip) async {
     final d = TotoDevice(ip);
     try {
-      if (await d.identify() != null) found.add(ip);
+      if (await d.identify() != null || await apDetectType(ip) != 'unknown') found.add(ip);
     } catch (_) {
     } finally {
       d.close();
