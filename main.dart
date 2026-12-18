@@ -32897,12 +32897,12 @@ if [ "$1" = "status" ]; then
     [ -n "$d" ] || continue
     echo "DEV $d"
     tc class show dev "$d" 2>/dev/null
-    tc filter show dev "$d" parent ffff: 2>/dev/null
+    tc filter show dev "$d" 2>/dev/null
   done
   exit 0
 fi
 command -v tc >/dev/null 2>&1 || exit 3
-for m in sch_htb sch_ingress cls_u32 act_police; do insmod $m 2>/dev/null; done
+for m in sch_htb cls_u32; do insmod $m 2>/dev/null; done
 ERR=/tmp/a2r-speed.err; : > $ERR
 run() { "$@" 2>>$ERR || { echo "A2RFAIL: $*"; tail -2 $ERR; exit 4; }; }
 for d in $devs $updev; do
@@ -32911,26 +32911,35 @@ for d in $devs $updev; do
   tc qdisc del dev "$d" ingress 2>/dev/null
 done
 [ -s "$CONF" ] || exit 0
-# حد الأكسس كله على واجهة الاتصال بالرئيسية: يشمل الواي فاي والكبل معًا.
-# التنزيل داخل من الرئيسية (police على ingress) والرفع خارج ليها (HTB).
+# الرفع بتشكيل HTB على خروج واجهة الاتصال بالرئيسية (src الجهاز) —
+# من غير police/ingress خالص، لأن وحدة act_police مش موجودة على صورة
+# tiny دي وكانت هي سبب رفض القواعد. التنزيل HTB على خروج البث (dst).
 apdown=$(awk '$1=="AP" {print $3; exit}' "$CONF")
 apup=$(awk '$1=="AP" {print $4; exit}' "$CONF")
-if [ -n "$updev" ] && { [ "${apdown:-0}" -gt 0 ] 2>/dev/null || [ "${apup:-0}" -gt 0 ] 2>/dev/null; }; then
-  if [ "${apup:-0}" -gt 0 ] 2>/dev/null; then
-    run tc qdisc add dev "$updev" root handle 6: htb default 999
-    run tc class add dev "$updev" parent 6: classid 6:1 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k
-    run tc class add dev "$updev" parent 6:1 classid 6:999 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k
-  fi
-  if [ "${apdown:-0}" -gt 0 ] 2>/dev/null; then
-    run tc qdisc add dev "$updev" ingress handle ffff:
-    run tc filter add dev "$updev" parent ffff: protocol ip prio 1 u32 match ip src 0.0.0.0/0 police rate "${apdown}kbit" burst 64k drop flowid :1
-  fi
+anyup=$(awk '$1!="AP" && $4>0 {print 1; exit}' "$CONF")
+if [ -n "$updev" ] && { [ "${apup:-0}" -gt 0 ] 2>/dev/null || [ -n "$anyup" ]; }; then
+  cap=${apup:-0}; [ "$cap" -gt 0 ] 2>/dev/null || cap=1000000
+  run tc qdisc add dev "$updev" root handle 6: htb default 999
+  run tc class add dev "$updev" parent 6: classid 6:1 htb rate "${cap}kbit" ceil "${cap}kbit" burst 15k cburst 15k
+  run tc class add dev "$updev" parent 6:1 classid 6:999 htb rate "${cap}kbit" ceil "${cap}kbit" burst 15k cburst 15k
+  i=100
+  while read mac ip down up; do
+    [ -n "$mac" ] && [ "$mac" != "AP" ] || continue
+    rip=$(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1; exit}' /proc/net/arp)
+    [ -n "$rip" ] && ip="$rip"
+    case "$ip" in *[!0-9.]*) continue;; esac
+    if [ "$up" -gt 0 ] 2>/dev/null; then
+      run tc class add dev "$updev" parent 6:1 classid "6:$i" htb rate "${up}kbit" ceil "${up}kbit" burst 15k cburst 15k
+      run tc filter add dev "$updev" parent 6: protocol ip prio 1 u32 match ip src "$ip/32" flowid "6:$i"
+    fi
+    i=$((i + 1))
+  done < "$CONF"
 fi
 for d in $devs; do
+  dcap=${apdown:-0}; [ "$dcap" -gt 0 ] 2>/dev/null || dcap=1000000
   run tc qdisc add dev "$d" root handle 5: htb default 999
-  run tc class add dev "$d" parent 5: classid 5:1 htb rate 1000mbit ceil 1000mbit
-  run tc class add dev "$d" parent 5:1 classid 5:999 htb rate 1000mbit ceil 1000mbit
-  run tc qdisc add dev "$d" ingress handle ffff:
+  run tc class add dev "$d" parent 5: classid 5:1 htb rate "${dcap}kbit" ceil "${dcap}kbit" burst 15k cburst 15k
+  run tc class add dev "$d" parent 5:1 classid 5:999 htb rate "${dcap}kbit" ceil "${dcap}kbit" burst 15k cburst 15k
   i=100
   while read mac ip down up; do
     [ -n "$mac" ] && [ "$mac" != "AP" ] || continue
@@ -32940,9 +32949,6 @@ for d in $devs; do
     if [ "$down" -gt 0 ] 2>/dev/null; then
       run tc class add dev "$d" parent 5:1 classid "5:$i" htb rate "${down}kbit" ceil "${down}kbit" burst 15k cburst 15k
       run tc filter add dev "$d" parent 5: protocol ip prio 1 u32 match ip dst "$ip/32" flowid "5:$i"
-    fi
-    if [ "$up" -gt 0 ] 2>/dev/null; then
-      run tc filter add dev "$d" parent ffff: protocol ip prio 1 u32 match ip src "$ip/32" police rate "${up}kbit" burst 64k drop flowid :1
     fi
     i=$((i + 1))
   done < "$CONF"
@@ -32969,7 +32975,7 @@ String speedRcLocal(String existing) {
 }
 
 /// التأكد من قراية راجعة (pure): كل حد تنزيل ظاهر كـ class بنفس المعدل،
-/// وكل حد رفع ظاهر كـ police. tc بيكتب المعدلات بصيغ مختلفة (2Mbit/500Kbit).
+/// وكل حد رفع ظاهر كـ class. tc بيكتب المعدلات بصيغ مختلفة (2Mbit/500Kbit).
 bool speedVerify(String status, List<ApSpeed> limits) {
   String rateAr(int kbit) {
     if (kbit % 1000 == 0) return 'rate ${kbit ~/ 1000}Mbit';
@@ -32978,7 +32984,7 @@ bool speedVerify(String status, List<ApSpeed> limits) {
 
   for (final l in limits) {
     if (l.downKbit > 0 && !status.contains(rateAr(l.downKbit))) return false;
-    if (l.upKbit > 0 && !status.contains('police') && !status.contains(rateAr(l.upKbit))) return false;
+    if (l.upKbit > 0 && !status.contains(rateAr(l.upKbit))) return false;
   }
   return true;
 }
