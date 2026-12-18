@@ -2142,6 +2142,37 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       await _apBlockFlow(h, blocked, realMac);
       return;
     }
+    if (!blocked && route != 'direct' && route != 'gw' && route != 'me' && route != 'apSelf') {
+      // حظر تلقائي من Home على طول: نقرا أماكن الأكسس وندور على الجهاز بعنوانه،
+      // ولو لقيناه نحظره من مكانه الصح من غير ما أحمد يفتح الأماكن بنفسه.
+      toast(context, 'بدوّر على الجهاز في الأكسس…');
+      final opened = await ApHeadless.openAll();
+      String? foundMac;
+      var wired = false;
+      for (final ap in opened.list) {
+        for (final c in ap.clients) {
+          if (c.ip == h.ip && c.mac.length == 17) {
+            foundMac = c.mac;
+            wired = c.page == 'lan';
+          }
+        }
+        ap.close();
+      }
+      if (foundMac != null && wired) {
+        if (mounted) {
+          await showDialog(context: context, builder: (d) => AlertDialog(title: const Text('جهاز كبل'), content: const Text('الجهاز ده متوصل بكبل LAN في الأكسس، وحظر الواي فاي مش هيأثر عليه. افصل الكبل أو احظره من صفحة الأكسس.')));
+        }
+        return;
+      }
+      if (foundMac != null) {
+        await _apBlockFlow(h, blocked, foundMac);
+        return;
+      }
+      if (mounted) {
+        await showDialog(context: context, builder: (d) => AlertDialog(title: const Text('متمش الحظر التلقائي'), content: Text('ملقتش «${label(h)}» في متصلين الأكسس دلوقتي${opened.errs.isEmpty ? '' : '\n${opened.errs.join('\n')}'}. الحظر من الراوتر مش هيأثر عليه لأنه ورا الأكسس، ومش هحظر MAC الأكسس المشترك عشان ما أقطعش الكل.')));
+      }
+      return;
+    }
     if (!blocked && route != 'direct') {
       if (route == 'gw' || route == 'me' || route == 'unknown') {
         toast(context, route == 'unknown' ? 'سجّل دخول الراوتر الأول' : 'مينفعش تحظر ${label(h)}');
@@ -33387,6 +33418,30 @@ class OwrtAp {
         AppLog.add('AP', '${cfg.name} iwinfo $dev ✗ $e');
       }
     }
+    // أجهزة الكبل (LAN) في الأكسس: من جدول ARP بتاعه — مش عملاء واي فاي،
+    // فمش بيظهروا في iwinfo. بنستبعد الأكسس نفسه والبوابة الرئيسية.
+    try {
+      var gwIp = '';
+      try {
+        final r = await _exec('/bin/sh', ['-c', 'ip route show default 2>/dev/null | head -1']);
+        gwIp = RegExp(r'via (\d+\.\d+\.\d+\.\d+)').firstMatch(r.out)?.group(1) ?? '';
+      } catch (_) {}
+      final f = await _call('file', 'read', {'path': '/proc/net/arp'});
+      for (final line in '${(f as Map?)?['data'] ?? ''}'.split('\n').skip(1)) {
+        final parts = line.trim().split(RegExp(r'\s+'));
+        if (parts.length < 6) continue;
+        final ip = parts[0], flags = parts[2], mac = normMac(parts[3]);
+        if (!isIpv4(ip) || mac.length != 17 || flags == '0x0') continue;
+        if (ip == cfg.ip || ip == gwIp || !seen.add(mac)) continue;
+        out.add(TotoClient(mac)
+          ..ip = ip
+          ..name = nameOf[mac] ?? ''
+          ..page = 'lan'
+          ..extra = 'متوصل بكبل LAN في الأكسس');
+      }
+    } catch (e) {
+      AppLog.add('AP', '${cfg.name} ARP كبل ✗ $e');
+    }
     clients = out;
     ApStore.setMacsOf(cfg.id, {for (final c in out) c.mac});
     ApStore.setNamesOf(cfg.id, {for (final c in out) if (totoGoodName(c.name)) c.mac: c.name});
@@ -35139,7 +35194,13 @@ class _TotoPageState extends State<TotoPage> {
     });
   }
 
-  Future<void> _block(TotoClient c) => owrt != null ? _owrtEdit(c, true) : _aclEdit(c, true);
+  Future<void> _block(TotoClient c) async {
+    if (c.page == 'lan') {
+      toast(context, 'الجهاز ده على كبل LAN — حظر الواي فاي مش هيأثر عليه');
+      return;
+    }
+    return owrt != null ? _owrtEdit(c, true) : _aclEdit(c, true);
+  }
   Future<void> _unblock(TotoClient c) => owrt != null ? _owrtEdit(c, false) : _aclEdit(c, false);
 
   Future<void> _owrtEdit(TotoClient c, bool block) => _run(block ? 'بحظر…' : 'بفك الحظر…', () async {
@@ -35162,6 +35223,10 @@ class _TotoPageState extends State<TotoPage> {
   /// تحديد سرعة جهاز من المتصلين (OpenWrt بس — التوتولينك في وضع المكرر
   /// ما بيدعمش حد لكل جهاز، رسالة واضحة بدل شغل غلط)
   Future<void> _speedEdit(TotoClient c, String name) async {
+    if (c.page == 'lan') {
+      toast(context, 'الجهاز ده على كبل LAN — تحديد السرعة من واجهة البث مش هيأثر عليه');
+      return;
+    }
     if (owrt == null) {
       setState(() => status = 'تحديد سرعة لكل جهاز مش مدعوم على النوع ده في وضع المكرر — شغال على أكسس OpenWrt بس');
       return;
