@@ -30014,6 +30014,22 @@ class NewDevAlert {
       for (final e in _jsonMap('newdev_names').entries) e.key: {for (final v in (e.value as List? ?? const [])) '$v'}
     };
     final everShared = (Store.p.getStringList('newdev_shared') ?? []).toSet();
+    // متصلين أماكن الأكسس (واي فاي وكبل) يدخلوا الفحص زي الراوتر — الراوتر
+    // بيشوفهم بـ MAC الأكسس المشترك فالجهاز الجديد وراه كان بيعدّي من غير تنبيه.
+    // الدمج بالـ MAC الحقيقي فمفيش تنبيه مكرر لنفس الجهاز، وأول تشغيل ساكت زي ما هو.
+    final merged = [...list];
+    final inList = {for (final s in list) normMac(s.mac)};
+    final apNames = ApStore.allClientNames;
+    final apIps = ApStore.allClientIps;
+    final knownNames = {for (final v in names.values) ...v};
+    for (final m in ApStore.allClientMacs) {
+      if (m.length != 17 || inList.contains(m)) continue;
+      final host = apNames[m] ?? '';
+      // جهاز معروف باسمه من الراوتر ولسه شايفين MACه الحقيقي أول مرة = مش جديد
+      if (host.isNotEmpty && knownNames.contains(host.trim().toLowerCase())) seen.add(m);
+      merged.add(RouterStation(mac: m, ip: apIps[m] ?? 'عن طريق الأكسس', hostname: host, connectTime: '', wifi: true));
+    }
+    list = merged;
     final sharedNow = sharedMacsOf(list, apIp: TotoStore.ip, apSelfMacs: TotoStore.learnAp(list), apIps: ApStore.allIps, histShared: ApStore.histShared);
     everShared.addAll(sharedNow);
     final groups = DevAlias.groupsWithMe;
@@ -30465,10 +30481,9 @@ class NetWatch {
       if (DeviceWatch.all.isNotEmpty || NewDevAlert.enabled || ConnAlert.enabled || LinkAutoBlock.anyCandidate || NoLinkAlert.active) {
         final list = await r.stations();
         await DeviceWatch.update(watchPresentKeys(list));
-        await NewDevAlert.check(list);
         var aps = <ApHeadless>[];
         Set<String>? apKeys;
-        if ((ConnAlert.enabled || NoLinkAlert.active) && ApStore.list.any((a) => a.ip.isNotEmpty)) {
+        if ((ConnAlert.enabled || NoLinkAlert.active || NewDevAlert.enabled) && ApStore.list.any((a) => a.ip.isNotEmpty)) {
           final o = await ApHeadless.openAll();
           aps = o.list;
           for (final e in o.errs) {
@@ -30476,6 +30491,8 @@ class NetWatch {
           }
           apKeys = {for (final a in aps) for (final c in a.clients) ...DevAlias.expand([c.mac]).map(normMac)};
         }
+        // بعد قراية الأكسس علشان متصلينه (واي فاي وكبل) يدخلوا تنبيه الجهاز الجديد
+        await NewDevAlert.check(list);
         try {
           if (ConnAlert.enabled) await ConnAlert.check(list, apKeys);
           if (LinkAutoBlock.anyCandidate) {
@@ -33099,6 +33116,15 @@ class ApStore {
   }
 
   static void setNamesOf(String id, Map<String, String> v) => Store.p.setString('ap_names_$id', jsonEncode(v));
+  static Map<String, String> ipsOf(String id) {
+    try {
+      return Map<String, String>.from(jsonDecode(Store.p.getString('ap_ips_$id') ?? '{}') as Map);
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static void setIpsOf(String id, Map<String, String> v) => Store.p.setString('ap_ips_$id', jsonEncode(v));
   /// حدود السرعة لكل جهاز على المكان ده: mac → حد (بيتحفظ على التلفون،
   /// ونسخته على الأكسس نفسه في /etc/a2r-speed.conf)
   static Map<String, ApSpeed> speedOf(String id) {
@@ -33140,6 +33166,7 @@ class ApStore {
   static Map<String, Set<String>> get clientsByAp => {for (final a in list) a.id: macsOf(a.id)};
   static Set<String> get allSelfMacs => {for (final a in list) ...selfMacsOf(a.id), ...apMacsLearned};
   static Map<String, String> get allClientNames => {for (final a in list) ...namesOf(a.id)};
+  static Map<String, String> get allClientIps => {for (final a in list) ...ipsOf(a.id)};
   static ApCfg? apOfMac(String mac) {
     final id = apOfClient(mac, clientsByAp);
     return id.isEmpty ? null : byId(id);
@@ -33486,6 +33513,7 @@ class OwrtAp {
     clients = out;
     ApStore.setMacsOf(cfg.id, {for (final c in out) c.mac});
     ApStore.setNamesOf(cfg.id, {for (final c in out) if (totoGoodName(c.name)) c.mac: c.name});
+    ApStore.setIpsOf(cfg.id, {for (final c in out) if (c.ip.isNotEmpty) c.mac: c.ip});
     ApStore.setLastReadOf(cfg.id, DateTime.now().millisecondsSinceEpoch);
     ApStore.setLastFailOf(cfg.id, 0);
     AppLog.add('AP', '${cfg.name} (OpenWrt ${cfg.ip}): ${out.length} متصل • بث «$ssid» • فلتر=${ifaces.map((f) => f.macfilter.isEmpty ? 'none' : f.macfilter).toSet().join('/')}');
@@ -40056,6 +40084,7 @@ class TotoHeadless {
     if (res.stationPages.isNotEmpty) {
       ApStore.setMacsOf(cfg.id, {for (final c in clients) c.mac});
       ApStore.setNamesOf(cfg.id, {for (final c in clients) if (totoGoodName(c.name)) c.mac: c.name});
+      ApStore.setIpsOf(cfg.id, {for (final c in clients) if (c.ip.isNotEmpty) c.mac: c.ip});
     }
     final self = totoSelfMacsFrom(statusPairs(dev.pages['/status.htm'] ?? ''));
     if (self.isNotEmpty) ApStore.setSelfMacsOf(cfg.id, self);
