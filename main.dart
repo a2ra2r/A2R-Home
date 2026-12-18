@@ -33662,8 +33662,19 @@ class OwrtAp {
     if (block && ifaces.every((f) => f.macfilter.isEmpty || f.macfilter == 'none') && background) {
       return (ok: false, msg: 'فلتر الـ MAC على ${cfg.name} مقفول — مش هشغّله لوحدي من الخلفية. احظر أي جهاز مرة من مكان الأكسس.');
     }
+    if (block && myMacs.map(normMac).contains(m)) {
+      return (ok: false, msg: 'ده الموبايل اللي التطبيق شغال عليه — مش هحظره');
+    }
     try {
+      // 2026-12-19: الحظر مكانش بيأثر — uci set بقايمة عبر LuCI RPC وwifi reload
+      // من غير فحص كود الخروج ممكن يعدّوا شكليًا وhostapd ما يطبّقش. دلوقتي
+      // التنفيذ مباشر على الجهاز: add_list لكل MAC، commit، wifi reload،
+      // وفصل الجهاز المحظور فورًا من الواجهة، مع فحص كود الخروج واللوج.
+      final cmds = <String>[];
       for (final f in ifaces) {
+        if (!RegExp(r'^[A-Za-z0-9_]+$').hasMatch(f.sec)) {
+          return (ok: false, msg: 'اسم واجهة البث على ${cfg.name} مش مفهوم — مش هغيّر حاجة، ابعتلي السجل');
+        }
         final mode = f.macfilter.isEmpty ? 'none' : f.macfilter;
         final list = [...f.maclist];
         if (mode == 'allow') {
@@ -33673,40 +33684,46 @@ class OwrtAp {
             list.add(m);
           }
         } else {
-          // deny أو none (هيتشغل deny)
           if (block) {
             if (!list.contains(m)) list.add(m);
           } else {
             list.remove(m);
           }
-          await _call('uci', 'set', {
-            'config': 'wireless',
-            'section': f.sec,
-            'values': {'macfilter': 'deny'},
-          });
+          cmds.add("uci set wireless.${f.sec}.macfilter='deny'");
         }
-        await _call('uci', 'set', {
-          'config': 'wireless',
-          'section': f.sec,
-          'values': {'maclist': list},
-        });
+        cmds.add('uci -q delete wireless.${f.sec}.maclist');
+        for (final x in list) {
+          cmds.add("uci add_list wireless.${f.sec}.maclist='$x'");
+        }
       }
-      await _call('uci', 'commit', {'config': 'wireless'});
-      // تطبيق فعلي على hostapd
-      try {
-        await _call('file', 'exec', {'command': '/sbin/wifi', 'params': ['reload']});
-      } catch (e) {
-        AppLog.add('AP', '${cfg.name} wifi reload ✗ $e — بجرب network reload');
-        await _call('network', 'reload');
+      cmds.add('uci commit wireless');
+      cmds.add('/sbin/wifi reload');
+      if (block) {
+        cmds.add('sleep 2');
+        cmds.add('for i in /sys/class/net/wlan*; do n=\${i##*/}; iw dev "\$n" station del $m 2>/dev/null; hostapd_cli -i "\$n" deauthenticate $m >/dev/null 2>&1; done; true');
+      }
+      final run = await _exec('/bin/sh', ['-c', cmds.join('; ')]);
+      AppLog.add('AP', '${cfg.name} ${block ? 'block' : 'unblock'} exec code=${run.code} ${run.out.trim()} ${run.err.trim()}');
+      if (run.code != 0) {
+        return (ok: false, msg: '${cfg.name} رفض تنفيذ الحظر (كود ${run.code}) ${run.err.trim()} — ابعتلي السجل');
       }
       await Future.delayed(const Duration(seconds: 3));
       await read();
       final now = blocked(m);
-      final good = now == block;
-      AppLog.add('AP', '${cfg.name} بعد القراية: blocked=$now → ${good ? 'تمام' : 'مش متأكد'}');
-      return good
-          ? (ok: true, msg: block ? 'اتحظر من ${cfg.name} ✓ (اتأكدت من قايمة الأكسس)' : 'اتفك الحظر من ${cfg.name} ✓ (اتأكدت)')
-          : (ok: false, msg: 'اتبعت لـ${cfg.name} بس لما قريت تاني مش متأكد إنه اتنفذ — ابعتلي السجل');
+      var stillOn = block && clients.any((c) => normMac(c.mac) == m);
+      if (stillOn) {
+        await Future.delayed(const Duration(seconds: 5));
+        await read();
+        stillOn = clients.any((c) => normMac(c.mac) == m);
+      }
+      final good = now == block && !stillOn;
+      AppLog.add('AP', '${cfg.name} بعد القراية: blocked=$now stillOn=$stillOn → ${good ? 'تمام' : 'مش متأكد'}');
+      if (good) {
+        return (ok: true, msg: block ? 'اتحظر من ${cfg.name} ✓ وفصل من الواي فاي (اتأكدت)' : 'اتفك الحظر من ${cfg.name} ✓ (اتأكدت)');
+      }
+      return (ok: false, msg: stillOn
+          ? 'اتكتب الحظر على ${cfg.name} بس الجهاز لسه باين متصل — ابعتلي السجل'
+          : 'اتبعت لـ${cfg.name} بس لما قريت تاني مش متأكد إنه اتنفذ — ابعتلي السجل');
     } catch (e) {
       return (ok: false, msg: '${cfg.name} مردّش: $e');
     }
