@@ -33438,6 +33438,9 @@ class OwrtAp {
         }
       } catch (_) {}
     }
+    // أسماء/عناوين معروفة من قرايات قبل كده ما تتمسحش ولا ترجع «اسم مش معروف»
+    for (final e in ApStore.ipsOf(cfg.id).entries) ipOf.putIfAbsent(e.key, () => e.value);
+    for (final e in ApStore.allClientNames.entries) if (totoGoodName(e.value)) nameOf.putIfAbsent(e.key, () => e.value);
     final seen = <String>{};
     final out = <TotoClient>[];
     // أجهزة الواي فاي من iwinfo (wlan0, wlan1…)
@@ -33528,9 +33531,32 @@ class OwrtAp {
     } catch (e) {
       AppLog.add('AP', '${cfg.name} ARP كبل ✗ $e');
     }
+    // المتصلين الحقيقيين من جدول الجسر بواجهاتهم: بث/كبل بس،
+    // وواجهة الاتصال بالرئيسية (sta/client) بره — الريسيفر يبان لو متصل فعلًا.
+    try {
+      final b = await _exec('/bin/sh', ['-c', 'bridge fdb show br br-lan 2>/dev/null']);
+      for (final line in b.out.split('\n')) {
+        final parts = line.trim().split(RegExp(r'\s+'));
+        if (parts.length < 3) continue;
+        final mac = normMac(parts[0]);
+        final devIdx = parts.indexOf('dev');
+        final dev = devIdx >= 0 && devIdx + 1 < parts.length ? parts[devIdx + 1] : '';
+        if (mac.length != 17 || dev.isEmpty || line.contains(' permanent')) continue;
+        if (dev.contains('sta') || dev.contains('client') || dev == 'br-lan') continue;
+        if (!seen.add(mac)) continue;
+        final wired = dev.startsWith('eth') || dev.startsWith('lan');
+        out.add(TotoClient(mac)
+          ..ip = ipOf[mac] ?? ''
+          ..name = nameOf[mac] ?? ''
+          ..page = wired ? 'lan' : dev
+          ..extra = wired ? 'متوصل بكبل LAN في الأكسس' : '');
+      }
+    } catch (e) {
+      AppLog.add('AP', '${cfg.name} جدول جسر ✗ $e');
+    }
     clients = out;
     ApStore.setMacsOf(cfg.id, {for (final c in out) c.mac});
-    ApStore.setNamesOf(cfg.id, {for (final c in out) if (totoGoodName(c.name)) c.mac: c.name});
+    ApStore.setNamesOf(cfg.id, {...ApStore.namesOf(cfg.id), for (final c in out) if (totoGoodName(c.name)) c.mac: c.name});
     ApStore.setIpsOf(cfg.id, {for (final c in out) if (c.ip.isNotEmpty) c.mac: c.ip});
     ApStore.setLastReadOf(cfg.id, DateTime.now().millisecondsSinceEpoch);
     ApStore.setLastFailOf(cfg.id, 0);
@@ -35538,7 +35564,7 @@ class _TotoPageState extends State<TotoPage> {
         ? widget.labelOf(z)
         : (c.name.isNotEmpty
             ? c.name
-            : (TotoStore.clientNames[c.mac] ??
+            : (ApStore.allClientNames[c.mac] ?? TotoStore.clientNames[c.mac] ??
                 // رسيفر معروف على العنوان ده؟ (نفس كشف الرسيفر بتاع صفحة الشبكة)
                 (receiverLabelFor(c.ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp) ?? '(اسم مش معروف)')));
     final name = me ? meLabel(z == null ? base : (isBadHostName(z.name) ? c.name : z.name)) : base;
