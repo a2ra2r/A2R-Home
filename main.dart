@@ -33752,21 +33752,24 @@ class OwrtAp {
         'echo A2R_BLOCK_START',
         'found=0',
         "for sec in \$(uci -q show wireless | sed -n \"s/^wireless\\.\\([^.=]*\\)=wifi-iface\$/\\1/p\"); do",
-        '  mode=\$(uci -q get wireless.\$sec.mode)',
+        '  mode=\$(uci -q get "wireless.\$sec.mode")',
         '  [ "\$mode" = "ap" ] || continue',
         '  found=1',
-        '  echo "iface \$sec filter=\$(uci -q get wireless.\$sec.macfilter)"',
+        '  echo "iface \$sec filter=\$(uci -q get "wireless.\$sec.macfilter")"',
       ];
+      // اسم القسم ممكن يبقى @wifi-iface[1] — الأقواس من غير اقتباس ممكن
+      // الشل يفسّرها، فكل نداءات uci على القسم مقتبسة.
       if (allowMode) {
         cmds.add(block
-            ? "  uci -q del_list wireless.\$sec.maclist='$m' || true"
-            : "  uci -q get wireless.\$sec.maclist | grep -qi '$m' || uci add_list wireless.\$sec.maclist='$m'");
+            ? "  uci -q del_list \"wireless.\$sec.maclist\"='$m' || true"
+            : "  uci -q get \"wireless.\$sec.maclist\" | grep -qi '$m' || uci add_list \"wireless.\$sec.maclist\"='$m'");
       } else {
-        cmds.add("  uci set wireless.\$sec.macfilter='deny'");
+        cmds.add("  uci set \"wireless.\$sec.macfilter\"='deny'");
         cmds.add(block
-            ? "  uci -q get wireless.\$sec.maclist | grep -qi '$m' || uci add_list wireless.\$sec.maclist='$m'"
-            : "  uci -q del_list wireless.\$sec.maclist='$m' || true");
+            ? "  uci -q get \"wireless.\$sec.maclist\" | grep -qi '$m' || uci add_list \"wireless.\$sec.maclist\"='$m'"
+            : "  uci -q del_list \"wireless.\$sec.maclist\"='$m' || true");
       }
+      cmds.add('  echo "after \$sec maclist=\$(uci -q get "wireless.\$sec.maclist")"');
       cmds.addAll([
         'done',
         'echo "found=\$found"',
