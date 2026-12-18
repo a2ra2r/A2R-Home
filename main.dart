@@ -35077,7 +35077,8 @@ class _TotoPageState extends State<TotoPage> {
       refuse = speedRefuse(mac: c.mac, ip: c.ip, downKbit: down, upKbit: up, myMacs: _myMacs, confirmedMe: true);
     }
     if (refuse != null) {
-      setState(() => status = refuse);
+      final msg = refuse;
+      setState(() => status = msg);
       return;
     }
     await _run('بطبّق تحديد السرعة…', () async {
