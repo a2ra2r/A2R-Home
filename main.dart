@@ -1993,8 +1993,9 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       if (type.isNotEmpty && type != 'جهاز') type,
       if (h.vendor.isNotEmpty) h.vendor.split(RegExp(r'[,(]')).first.trim(),
     ].join(' • ');
-    final canBlock = router != null && h.mac.isNotEmpty && !isMe && route != 'gw' && route != 'apSelf';
     final viaAp = route == 'ap' || route == 'apMac' || route == 'apGuess' || (sharedMac && route != 'apSelf');
+    // جهاز ورا أكسس: الحظر بيتنفذ من مكان الأكسس، فمش مربوط بدخول الراوتر
+    final canBlock = !isMe && route != 'gw' && route != 'apSelf' && (viaAp || (router != null && h.mac.isNotEmpty));
     return Card(
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
@@ -2379,11 +2380,11 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
               }
             },
           ),
-          if (router != null && h.mac.isNotEmpty && !isMe)
+          if (!isMe && _route(h) != 'gw' && _route(h) != 'apSelf' && (_route(h) != 'direct' || (router != null && h.mac.isNotEmpty)))
             ListTile(
               leading: Icon(blocked ? Icons.lock_open : Icons.block, color: blocked ? Colors.green : Colors.redAccent),
               title: Text(blocked ? 'فك الحظر' : 'احظر من الواي فاي'),
-              subtitle: Text(_route(h) == 'direct' ? 'مباشر على الراوتر — فلتر MAC في الراوتر (القايمة السودا)' : (kRouteAr[_route(h)] ?? '') + ' — الحظر من صفحة الأكسس'),
+              subtitle: Text(_route(h) == 'direct' ? 'مباشر على الراوتر — فلتر MAC في الراوتر (القايمة السودا)' : (kRouteAr[_route(h)] ?? '') + ' — الحظر هيتنفذ من مكان الأكسس لوحده'),
               onTap: () async {
                 Navigator.pop(c);
                 await _blockFlow(h, blocked);
