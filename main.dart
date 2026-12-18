@@ -458,7 +458,7 @@ class Badge2 extends StatelessWidget {
 void toast(BuildContext c, String m) {
   if (!c.mounted) return;
   ScaffoldMessenger.of(c).hideCurrentSnackBar();
-  ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m)));
+  ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(AppLog.redact(m))));
 }
 
 Future<String?> askText(BuildContext c, String title, {String initial = '', String hint = '', bool obscure = false, TextInputType? type}) {
@@ -15916,7 +15916,8 @@ class AppLog extends ChangeNotifier {
     return s
         // v16: توكنات الراوتر والكوكيز والأرقام التعريفية مبتتسجلش
         .replaceAllMapped(RegExp(r'"(RD|LD|AD|stok|token|session\w*|cookie|authorization|imei|imsi|iccid|msisdn|wan_ipaddr|wan_ipv6addr\w*)"\s*:\s*"[^"]*"', caseSensitive: false), (m) => '"${m[1]}":"***"')
-        .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9_])(RD|LD|stok|token|cookie|session\w*)=([^&\s;]*)', caseSensitive: false), (m) => '${m[1]}=***')
+        .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9_])(RD|LD|stok|token|cookie|auth|session\w*)=([^&\s;]*)', caseSensitive: false), (m) => '${m[1]}=***')
+        .replaceAllMapped(RegExp(r'https?://[^\s"<>]+'), (m) => 'رابط داخلي')
         .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9])([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){2}):[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}(?![0-9A-Za-z])'), (m) => '${m[1]}:**:**:**')
         .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9])[0-9a-fA-F]{32}(?![A-Za-z0-9])'), (m) => '<hex32>')
         .replaceAllMapped(RegExp(r'\b(sn|S/N)[= ](\d{4,})\d{4}\b'), (m) => '${m[1]}=…${m[0]!.substring(m[0]!.length - 4)}')
@@ -33271,7 +33272,29 @@ class OwrtAp {
   String ssid = '';
   OwrtAp(this.cfg);
 
-  Future<dynamic> _ubus(String obj, String method, Map<String, dynamic> args) async {
+  String _clean(Object e) => AppLog.redact('$e');
+  bool _connErr(Object e) {
+    final t = '$e';
+    return t.contains('SocketException') || t.contains('ClientException') || t.contains('TimeoutException') || t.contains('Connection') || t.contains('timed out');
+  }
+
+  Future<dynamic> _retry(Future<dynamic> Function() f) async {
+    Object? last;
+    for (var i = 0; i < 3; i++) {
+      try {
+        return await f();
+      } catch (e) {
+        last = e;
+        if (!_connErr(e) || i == 2) throw StateError(_clean(e));
+        AppLog.add('AP', '${cfg.name} الاتصال قطع — إعادة محاولة ${i + 2}');
+        await Future.delayed(Duration(seconds: 2 + i * 3));
+      }
+    }
+    throw StateError(_clean(last ?? ''));
+  }
+
+  Future<dynamic> _ubus(String obj, String method, Map<String, dynamic> args) => _retry(() => _ubusOnce(obj, method, args));
+  Future<dynamic> _ubusOnce(String obj, String method, Map<String, dynamic> args) async {
     final r = await http
         .post(Uri.parse('http://${cfg.ip}/ubus'),
             headers: {'Content-Type': 'application/json'},
@@ -33292,7 +33315,8 @@ class OwrtAp {
     return res.length > 1 ? res[1] : null;
   }
 
-  Future<dynamic> _rpc(String api, String method, List<dynamic> params) async {
+  Future<dynamic> _rpc(String api, String method, List<dynamic> params) => _retry(() => _rpcOnce(api, method, params));
+  Future<dynamic> _rpcOnce(String api, String method, List<dynamic> params) async {
     final r = await http
         .post(Uri.parse('http://${cfg.ip}/cgi-bin/luci/rpc/$api${_luciAuth.isEmpty ? '' : '?auth=$_luciAuth'}'),
             headers: {'Content-Type': 'application/json'},
@@ -33458,6 +33482,7 @@ class OwrtAp {
         if (Store.receiverIp != null && isIpv4(Store.receiverIp!)) Store.receiverIp!,
         ...KnownStb.all.keys.where(isIpv4),
         ...Store.deviceNames.keys.where(isIpv4),
+        ...ApStore.ipsOf(cfg.id).values.where(isIpv4),
       }.where((ip) => ip != cfg.ip).take(24).toList();
       final missing = cand.where((ip) => !ipOf.values.contains(ip)).toList();
       if (missing.isNotEmpty) {
@@ -33681,7 +33706,7 @@ class OwrtAp {
           ? (ok: true, msg: 'اتطبق تحديد السرعة على ${cfg.name} ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
           : (ok: false, msg: 'اتبعتت القواعد لـ${cfg.name} بس لما قريت تاني مش متأكد إنها شغالة — ابعتلي السجل');
     } catch (e) {
-      return (ok: false, msg: '${cfg.name} مردّش: $e');
+      return (ok: false, msg: '${cfg.name} مردّش: ${_clean(e)}');
     }
   }
 
@@ -33764,18 +33789,30 @@ class OwrtAp {
       } else {
         cmds.add('for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i "\$n" deny_acl DEL_MAC $m >/dev/null 2>&1; done; true');
       }
-      final run = await _exec('/bin/sh', ['-c', cmds.join('; ')]);
+      // التنفيذ منفصل على الجهاز: إعادة تحميل الواي فاي بتفصل الموبايل نفسه
+      // لو واصل على الأكسس، فلو الأمر مربوط بالاتصال هيموت في النص.
+      await _writeFile('/tmp/a2r-block.sh', '${cmds.join('\n')}\n');
+      final run = await _exec('/bin/sh', ['-c', 'nohup /bin/sh /tmp/a2r-block.sh >/tmp/a2r-block.log 2>&1 & echo A2R_STARTED']);
       AppLog.add('AP', '${cfg.name} ${block ? 'block' : 'unblock'} exec code=${run.code} ${run.out.trim()} ${run.err.trim()}');
       if (run.code != 0) {
         return (ok: false, msg: '${cfg.name} رفض تنفيذ الحظر (كود ${run.code}) ${run.err.trim()} — ابعتلي السجل');
       }
-      await Future.delayed(const Duration(seconds: 3));
-      await read();
+      var readOk = false;
+      for (var i = 0; i < 5 && !readOk; i++) {
+        await Future.delayed(Duration(seconds: i == 0 ? 7 : 4));
+        try {
+          await read();
+          readOk = true;
+        } catch (e) {
+          AppLog.add('AP', '${cfg.name} قراية بعد الحظر ✗ ${_clean(e)} — إعادة محاولة');
+        }
+      }
+      if (!readOk) return (ok: false, msg: 'اتبعت الحظر لـ${cfg.name} بس الاتصال بيه لسه مقطوع — دوس اقرا تاني بعد ثواني');
       final now = blocked(m);
       var stillOn = block && clients.any((c) => normMac(c.mac) == m);
       if (stillOn) {
         await Future.delayed(const Duration(seconds: 5));
-        await read();
+        try { await read(); } catch (_) {}
         stillOn = clients.any((c) => normMac(c.mac) == m);
       }
       final good = now == block && !stillOn;
@@ -33787,7 +33824,7 @@ class OwrtAp {
           ? 'اتكتب الحظر على ${cfg.name} بس الجهاز لسه باين متصل — ابعتلي السجل'
           : 'اتبعت لـ${cfg.name} بس لما قريت تاني مش متأكد إنه اتنفذ — ابعتلي السجل');
     } catch (e) {
-      return (ok: false, msg: '${cfg.name} مردّش: $e');
+      return (ok: false, msg: '${cfg.name} مردّش: ${_clean(e)}');
     }
   }
 
