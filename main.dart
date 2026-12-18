@@ -32828,6 +32828,8 @@ String speedAr(ApSpeed l) => 'تنزيل ${speedMbpsAr(l.downKbit)} • رفع $
 /// ملف القواعد اللي بيتحفظ على الأكسس (pure): سطر لكل جهاز
 String speedConfText(List<ApSpeed> limits) => [
       for (final l in limits)
+        if (l.mac == 'AP' && (l.downKbit > 0 || l.upKbit > 0)) 'AP 0.0.0.0 ${l.downKbit} ${l.upKbit}',
+      for (final l in limits)
         if (normMac(l.mac).length == 17 && isIpv4(l.ip) && (l.downKbit > 0 || l.upKbit > 0))
           '${normMac(l.mac)} ${l.ip} ${l.downKbit} ${l.upKbit}',
     ].join('\n');
@@ -32871,8 +32873,10 @@ for d in /sys/class/net/wlan*; do
   [ "$m" = "Master" ] && devs="$devs $n"
 done
 [ -z "$devs" ] && devs="wlan0"
+updev=$(ip route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
 if [ "$1" = "status" ]; then
-  for d in $devs; do
+  for d in $devs $updev; do
+    [ -n "$d" ] || continue
     echo "DEV $d"
     tc class show dev "$d" 2>/dev/null
     tc filter show dev "$d" parent ffff: 2>/dev/null
@@ -32880,11 +32884,27 @@ if [ "$1" = "status" ]; then
   exit 0
 fi
 command -v tc >/dev/null 2>&1 || exit 3
-for d in $devs; do
+for d in $devs $updev; do
+  [ -n "$d" ] || continue
   tc qdisc del dev "$d" root 2>/dev/null
   tc qdisc del dev "$d" ingress 2>/dev/null
 done
 [ -s "$CONF" ] || exit 0
+# حد الأكسس كله على واجهة الاتصال بالرئيسية: يشمل الواي فاي والكبل معًا.
+# التنزيل داخل من الرئيسية (police على ingress) والرفع خارج ليها (HTB).
+apdown=$(awk '$1=="AP" {print $3; exit}' "$CONF")
+apup=$(awk '$1=="AP" {print $4; exit}' "$CONF")
+if [ -n "$updev" ] && { [ "${apdown:-0}" -gt 0 ] 2>/dev/null || [ "${apup:-0}" -gt 0 ] 2>/dev/null; }; then
+  if [ "${apup:-0}" -gt 0 ] 2>/dev/null; then
+    tc qdisc add dev "$updev" root handle 6: htb default 999 || exit 4
+    tc class add dev "$updev" parent 6: classid 6:1 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k || exit 4
+    tc class add dev "$updev" parent 6:1 classid 6:999 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k || exit 4
+  fi
+  if [ "${apdown:-0}" -gt 0 ] 2>/dev/null; then
+    tc qdisc add dev "$updev" ingress handle ffff: || exit 4
+    tc filter add dev "$updev" parent ffff: protocol ip prio 1 u32 match ip src 0.0.0.0/0 police rate "${apdown}kbit" burst 64k drop flowid :1 || exit 4
+  fi
+fi
 for d in $devs; do
   tc qdisc add dev "$d" root handle 5: htb default 999 || exit 4
   tc class add dev "$d" parent 5: classid 5:1 htb rate 1000mbit ceil 1000mbit || exit 4
@@ -32892,7 +32912,7 @@ for d in $devs; do
   tc qdisc add dev "$d" ingress handle ffff: || exit 4
   i=100
   while read mac ip down up; do
-    [ -n "$mac" ] || continue
+    [ -n "$mac" ] && [ "$mac" != "AP" ] || continue
     rip=$(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1; exit}' /proc/net/arp)
     [ -n "$rip" ] && ip="$rip"
     case "$ip" in *[!0-9.]*) continue;; esac
@@ -35296,6 +35316,46 @@ class _TotoPageState extends State<TotoPage> {
     });
   }
 
+  Future<void> _apSpeedEdit() async {
+    if (owrt == null) return;
+    final cur = ApStore.speedOf(cfg.id)['AP'];
+    final downC = TextEditingController(text: cur != null && cur.downKbit > 0 ? '${cur.downKbit / 1000}' : '');
+    final upC = TextEditingController(text: cur != null && cur.upKbit > 0 ? '${cur.upKbit / 1000}' : '');
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('سرعة الأكسس كله'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: downC, keyboardType: const TextInputType.numberWithOptions(decimal: true), textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'سرعة التنزيل (ميجا)', hintText: 'سيبها فاضية = من غير حد')),
+          const SizedBox(height: 8),
+          TextField(controller: upC, keyboardType: const TextInputType.numberWithOptions(decimal: true), textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'سرعة الرفع (ميجا)', hintText: 'سيبها فاضية = من غير حد')),
+          const SizedBox(height: 8),
+          const Text('الحد ده على الأكسس كله (واي فاي وكبل) ومنفصل عن حد كل جهاز، وبيفضل بعد الريستارت.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+        ]),
+        actions: [
+          if (cur != null) TextButton(onPressed: () => Navigator.pop(ctx, 'clear'), child: const Text('إلغاء التحديد', style: TextStyle(color: kBad))),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('رجوع')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'save'), child: const Text('طبّق')),
+        ],
+      ),
+    );
+    if (action == null || !mounted) return;
+    final all = ApStore.speedOf(cfg.id);
+    if (action == 'clear') {
+      all.remove('AP');
+    } else {
+      final down = speedKbitFromMbps(downC.text);
+      final up = speedKbitFromMbps(upC.text);
+      if (down < 0 || up < 0) { toast(context, 'اكتب أرقام صح بالميجا'); return; }
+      if (down == 0 && up == 0) { all.remove('AP'); } else { all['AP'] = (mac: 'AP', ip: '0.0.0.0', name: 'الأكسس كله', downKbit: down, upKbit: up); }
+    }
+    ApStore.setSpeedOf(cfg.id, all);
+    await _run('بطبّق سرعة الأكسس…', () async {
+      final r = await owrt!.applySpeed(all.values.toList());
+      status = r.msg;
+    });
+  }
+
   Future<void> _speedCancel(String mac, String name) async {
     if (owrt == null) return;
     if (!await confirm(context, 'تلغي تحديد سرعة $name من ${cfg.name}؟ هيرجع من غير حد.')) return;
@@ -35547,7 +35607,15 @@ class _TotoPageState extends State<TotoPage> {
             SectionTitle('تحديد السرعة لكل جهاز (${ApStore.speedOf(cfg.id).length})', icon: Icons.speed_rounded),
             const Text('اختار جهاز من المتصلين فوق (⋮ ثم «تحديد السرعة») وحدد تنزيله ورفعه بالميجا. الحد للجهاز ده بس وبيفضل بعد ريستارت الأكسس، وسقف الخط الكلي زي ما ظبطته.',
                 style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
-            for (final sp in ApStore.speedOf(cfg.id).values)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.router_rounded, color: kGold),
+                title: const Text('سرعة الأكسس كله'),
+                subtitle: Text(ApStore.speedOf(cfg.id)['AP'] == null ? 'من غير حد — يشمل الواي فاي والكبل' : '${speedAr(ApStore.speedOf(cfg.id)['AP']!)} • يشمل الواي فاي والكبل', style: const TextStyle(fontSize: 12)),
+                trailing: TextButton(onPressed: busy ? null : _apSpeedEdit, child: const Text('حدد')),
+              ),
+            ),
+            for (final sp in ApStore.speedOf(cfg.id).values.where((e) => e.mac != 'AP'))
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.speed_rounded, color: kGold),
