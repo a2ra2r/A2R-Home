@@ -33459,6 +33459,27 @@ class OwrtAp {
           ..page = 'lan'
           ..extra = 'متوصل بكبل LAN في الأكسس');
       }
+      // جدول الجسر كمان: جهاز الكبل بيبان فيه حتى لو سطر ARP ناقص/قديم.
+      // الجهاز المطفي مش هيبان في أي جدول — ده طبيعي مش فشل قراية.
+      try {
+        final gwMac = ipOf.entries.where((e) => e.value == gwIp).map((e) => e.key).toSet();
+        final selfMacs = ipOf.entries.where((e) => e.value == cfg.ip).map((e) => e.key).toSet();
+        final b = await _exec('/bin/sh', ['-c', 'brctl showmacs br-lan 2>/dev/null']);
+        for (final line in b.out.split('\n').skip(1)) {
+          final parts = line.trim().split(RegExp(r'\s+'));
+          if (parts.length < 3) continue;
+          final mac = normMac(parts[1]);
+          if (mac.length != 17 || parts[2] == 'yes') continue; // yes = الأكسس نفسه
+          if (gwMac.contains(mac) || selfMacs.contains(mac) || !seen.add(mac)) continue;
+          out.add(TotoClient(mac)
+            ..ip = ipOf[mac] ?? ''
+            ..name = nameOf[mac] ?? ''
+            ..page = 'lan'
+            ..extra = 'متوصل بكبل LAN في الأكسس');
+        }
+      } catch (e) {
+        AppLog.add('AP', '${cfg.name} جدول جسر كبل ✗ $e');
+      }
     } catch (e) {
       AppLog.add('AP', '${cfg.name} ARP كبل ✗ $e');
     }
@@ -33483,7 +33504,18 @@ class OwrtAp {
   }
 
   Future<void> _writeFile(String path, String data) async {
-    await _call('file', 'write', {'path': path, 'data': data});
+    // LuCI fs.writefile بيطلب Base64/LuaSocket على صورة tiny (مش موجودة)،
+    // فالكتابة على مسار LuCI بتتم بتنفيذ printf من غير أي ترميز.
+    if (!_luci) {
+      try {
+        await _call('file', 'write', {'path': path, 'data': data});
+        return;
+      } catch (e) {
+        AppLog.add('AP', '${cfg.name} ubus file.write ✗ $e — بكتب بتنفيذ مباشر');
+      }
+    }
+    final r = await _exec('/bin/sh', ['-c', 'printf %s ${_shq(data)} > ${_shq(path)}']);
+    if (r.code != 0) throw StateError('كتابة $path على الأكسس فشلت (كود ${r.code}) ${r.err.trim()}');
   }
 
   /// تطبيق حدود السرعة على الأكسس + حفظها عليه (ترجع بعد الريستارت) +
