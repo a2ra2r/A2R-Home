@@ -32742,6 +32742,175 @@ String apBytesAr(num bytes) {
   return '${(bytes / 1073741824).toStringAsFixed(2)} جيجا';
 }
 
+
+// === تحديد سرعة لكل جهاز على أكسس OpenWrt (2026-12-18) ===
+// أحمد: «ضيف اختيار الجهاز وتحديد السرعة في Home» + «انا عايز احدد لجهاز معين مش الكل».
+// qos-scripts اللي اتثبت على الـLG بيعمل أولويات ونسب من سقف الخط، مش حد صلب
+// برقم ميجا لكل جهاز — فالحد هنا tc/HTB على واجهة البث نفسها: التنزيل تشكيل
+// HTB على خروج البث (dst الجهاز)، والرفع police على دخول البث (src الجهاز).
+// كده سقف الخط الكلي اللي أحمد ظبطه في QoS (WWAN) ما بيتلمسش، وعملاء relayd
+// بيعدّوا على واجهة البث رايح جاي فالحد يمسكهم. القواعد بتتحفظ على الأكسس
+// (/etc/a2r-speed.conf + سكربت + rc.local/hotplug) فترجع بعد الريستارت،
+// والتطبيق يعيد تطبيقها مع كل قراية (عنوان اتغير/واي فاي اتعاد تشغيله).
+
+typedef ApSpeed = ({String mac, String ip, String name, int downKbit, int upKbit});
+
+/// تحويل خانة ميجا لكيلوبت (pure): فاضي/0 = من غير حد في الاتجاه ده.
+/// بيرجع -1 لو القيمة غلط.
+int speedKbitFromMbps(String v) {
+  final t = v.trim().replaceAll(',', '.').replaceAll('٫', '.');
+  if (t.isEmpty) return 0;
+  final n = double.tryParse(t);
+  if (n == null || n.isNaN || n.isInfinite) return -1;
+  if (n == 0) return 0;
+  if (n < 0.1 || n > 1000) return -1;
+  return (n * 1000).round();
+}
+
+/// رفض/قبول تحديد قبل ما يتبعت أي حاجة (pure)
+String? speedRefuse({
+  required String mac,
+  required String ip,
+  required int downKbit,
+  required int upKbit,
+  Set<String> myMacs = const {},
+  bool confirmedMe = false,
+}) {
+  if (normMac(mac).length != 17) return 'الـ MAC ده مش كامل — مش هحدد بيه';
+  if (!isIpv4(ip)) return 'عنوان الجهاز مش معروف دلوقتي — اقرا المتصلين تاني واختاره وهو متصل';
+  if (downKbit < 0 || upKbit < 0) return 'اكتب السرعة بالميجا من 0.1 لـ 1000، وسيب الاتجاه اللي مش عايز تحدده فاضي';
+  if (downKbit == 0 && upKbit == 0) return 'اكتب سرعة تنزيل أو رفع على الأقل — الاتنين فاضيين يعني مفيش تحديد';
+  if (myMacs.map(normMac).contains(normMac(mac)) && !confirmedMe) {
+    return 'ده الموبايل اللي التطبيق شغال عليه — تحديد سرعته هيبطّأك انت. أكّد لو قصدك فعلًا.';
+  }
+  return null;
+}
+
+String speedMbpsAr(int kbit) {
+  if (kbit <= 0) return 'من غير حد';
+  final m = kbit / 1000;
+  return '${m == m.roundToDouble() ? m.toInt() : m.toStringAsFixed(1)} ميجا';
+}
+
+String speedAr(ApSpeed l) => 'تنزيل ${speedMbpsAr(l.downKbit)} • رفع ${speedMbpsAr(l.upKbit)}';
+
+/// ملف القواعد اللي بيتحفظ على الأكسس (pure): سطر لكل جهاز
+String speedConfText(List<ApSpeed> limits) => [
+      for (final l in limits)
+        if (normMac(l.mac).length == 17 && isIpv4(l.ip) && (l.downKbit > 0 || l.upKbit > 0))
+          '${normMac(l.mac)} ${l.ip} ${l.downKbit} ${l.upKbit}',
+    ].join('\n');
+
+List<ApSpeed> speedParseConf(String text) {
+  final out = <ApSpeed>[];
+  for (final line in text.split('\n')) {
+    final p = line.trim().split(RegExp(r'\s+'));
+    if (p.length < 4) continue;
+    final down = int.tryParse(p[2]) ?? -1;
+    final up = int.tryParse(p[3]) ?? -1;
+    if (normMac(p[0]).length != 17 || !isIpv4(p[1]) || down < 0 || up < 0 || (down == 0 && up == 0)) continue;
+    out.add((mac: normMac(p[0]), ip: p[1], name: '', downKbit: down, upKbit: up));
+  }
+  return out;
+}
+
+/// تحديث عناوين الأجهزة المحددة من قراية المتصلين (pure): اللي عنوانه اتغير
+/// يتحدث، واللي مش متصل دلوقتي يفضل بآخر عنوان معروف (قاعدته تفضل موجودة).
+List<ApSpeed> speedMergeIps(List<ApSpeed> limits, Map<String, String> ipByMac) => [
+      for (final l in limits)
+        (
+          mac: l.mac,
+          ip: (ipByMac[normMac(l.mac)]?.isNotEmpty == true && isIpv4(ipByMac[normMac(l.mac)]!)) ? ipByMac[normMac(l.mac)]! : l.ip,
+          name: l.name,
+          downKbit: l.downKbit,
+          upKbit: l.upKbit,
+        ),
+    ];
+
+/// سكربت الأكسس (pure): بيتبني من هنا ويتكتب على الجهاز زي ما هو.
+/// بيشتغل على واجهات البث بس (Master) — سقف QoS على WWAN ما بيتلمسش.
+String speedScriptText() => r'''#!/bin/sh
+# A2R Home: per-device speed limits on the broadcast interface(s) only.
+CONF=/etc/a2r-speed.conf
+devs=""
+for d in /sys/class/net/wlan*; do
+  [ -e "$d" ] || continue
+  n=$(basename "$d")
+  m=$(iwinfo "$n" info 2>/dev/null | sed -n 's/.*Mode: \([A-Za-z]*\).*/\1/p')
+  [ "$m" = "Master" ] && devs="$devs $n"
+done
+[ -z "$devs" ] && devs="wlan0"
+if [ "$1" = "status" ]; then
+  for d in $devs; do
+    echo "DEV $d"
+    tc class show dev "$d" 2>/dev/null
+    tc filter show dev "$d" parent ffff: 2>/dev/null
+  done
+  exit 0
+fi
+command -v tc >/dev/null 2>&1 || exit 3
+for d in $devs; do
+  tc qdisc del dev "$d" root 2>/dev/null
+  tc qdisc del dev "$d" ingress 2>/dev/null
+done
+[ -s "$CONF" ] || exit 0
+for d in $devs; do
+  tc qdisc add dev "$d" root handle 5: htb default 999 || exit 4
+  tc class add dev "$d" parent 5: classid 5:1 htb rate 1000mbit ceil 1000mbit || exit 4
+  tc class add dev "$d" parent 5:1 classid 5:999 htb rate 1000mbit ceil 1000mbit || exit 4
+  tc qdisc add dev "$d" ingress handle ffff: || exit 4
+  i=100
+  while read mac ip down up; do
+    [ -n "$mac" ] || continue
+    rip=$(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1; exit}' /proc/net/arp)
+    [ -n "$rip" ] && ip="$rip"
+    case "$ip" in *[!0-9.]*) continue;; esac
+    if [ "$down" -gt 0 ] 2>/dev/null; then
+      tc class add dev "$d" parent 5:1 classid "5:$i" htb rate "${down}kbit" ceil "${down}kbit" burst 15k cburst 15k || exit 4
+      tc filter add dev "$d" parent 5: protocol ip prio 1 u32 match ip dst "$ip/32" flowid "5:$i" || exit 4
+    fi
+    if [ "$up" -gt 0 ] 2>/dev/null; then
+      tc filter add dev "$d" parent ffff: protocol ip prio 1 u32 match ip src "$ip/32" police rate "${up}kbit" burst 64k drop flowid :1 || exit 4
+    fi
+    i=$((i + 1))
+  done < "$CONF"
+done
+exit 0
+''';
+
+/// rc.local مع خطاف رجوع القواعد بعد الريستارت (pure) — بلوك واحد بس،
+/// وبيتحط قبل exit 0 لو موجودة، وباقي الملف زي ما هو.
+String speedRcLocal(String existing) {
+  const begin = '# A2R-SPEED-BEGIN';
+  const end = '# A2R-SPEED-END';
+  var body = existing;
+  final b = body.indexOf(begin);
+  final e = body.indexOf(end);
+  if (b >= 0 && e > b) body = body.substring(0, b) + body.substring(e + end.length);
+  body = body.trimRight();
+  const block = '$begin\n/usr/sbin/a2r-speed >/dev/null 2>&1\n$end';
+  if (body.endsWith('exit 0')) {
+    body = body.substring(0, body.length - 'exit 0'.length).trimRight();
+    return '$body\n$block\nexit 0\n';
+  }
+  return '${body.isEmpty ? '#!/bin/sh' : body}\n$block\nexit 0\n';
+}
+
+/// التأكد من قراية راجعة (pure): كل حد تنزيل ظاهر كـ class بنفس المعدل،
+/// وكل حد رفع ظاهر كـ police. tc بيكتب المعدلات بصيغ مختلفة (2Mbit/500Kbit).
+bool speedVerify(String status, List<ApSpeed> limits) {
+  String rateAr(int kbit) {
+    if (kbit % 1000 == 0) return 'rate ${kbit ~/ 1000}Mbit';
+    return 'rate ${kbit}Kbit';
+  }
+
+  for (final l in limits) {
+    if (l.downKbit > 0 && !status.contains(rateAr(l.downKbit))) return false;
+    if (l.upKbit > 0 && !status.contains('police') && !status.contains(rateAr(l.upKbit))) return false;
+  }
+  return true;
+}
+
 // === AP-PURE-END ===
 
 /// مكان أكسس واحد: عنوانه ونوعه واسم مكانه. الباسورد في المخزن الآمن بس.
@@ -32840,7 +33009,7 @@ class ApStore {
   static Future<void> remove(String id) async {
     save(list.where((a) => a.id != id).toList());
     await _sec.delete(key: 'ap_pw_$id');
-    for (final k in ['ap_macs_', 'ap_names_', 'ap_self_', 'ap_read_', 'ap_fail_', 'ap_failkind_', 'sched_ap_applied_']) {
+    for (final k in ['ap_macs_', 'ap_names_', 'ap_self_', 'ap_read_', 'ap_fail_', 'ap_failkind_', 'sched_ap_applied_', 'ap_speed_']) {
       await Store.p.remove('$k$id');
     }
     if (activeId == id) activeId = list.isEmpty ? '' : list.first.id;
@@ -32879,6 +33048,33 @@ class ApStore {
   }
 
   static void setNamesOf(String id, Map<String, String> v) => Store.p.setString('ap_names_$id', jsonEncode(v));
+  /// حدود السرعة لكل جهاز على المكان ده: mac → حد (بيتحفظ على التلفون،
+  /// ونسخته على الأكسس نفسه في /etc/a2r-speed.conf)
+  static Map<String, ApSpeed> speedOf(String id) {
+    try {
+      final raw = jsonDecode(Store.p.getString('ap_speed_$id') ?? '{}') as Map;
+      return {
+        for (final e in raw.entries)
+          normMac('${e.key}'): (
+            mac: normMac('${e.key}'),
+            ip: '${(e.value as Map)['ip'] ?? ''}',
+            name: '${(e.value as Map)['name'] ?? ''}',
+            downKbit: ((e.value as Map)['down'] as num?)?.toInt() ?? 0,
+            upKbit: ((e.value as Map)['up'] as num?)?.toInt() ?? 0,
+          ),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static void setSpeedOf(String id, Map<String, ApSpeed> v) => Store.p.setString(
+        'ap_speed_$id',
+        jsonEncode({
+          for (final e in v.entries) e.key: {'ip': e.value.ip, 'name': e.value.name, 'down': e.value.downKbit, 'up': e.value.upKbit},
+        }),
+      );
+
   static int lastReadOf(String id) => Store.p.getInt('ap_read_$id') ?? (id == 'ap1' ? Store.p.getInt('toto_last_read') : null) ?? 0;
   static void setLastReadOf(String id, int v) => Store.p.setInt('ap_read_$id', v);
   static int lastFailOf(String id) => Store.p.getInt('ap_fail_$id') ?? 0;
@@ -33064,9 +33260,80 @@ class OwrtAp {
     ApStore.setLastReadOf(cfg.id, DateTime.now().millisecondsSinceEpoch);
     ApStore.setLastFailOf(cfg.id, 0);
     AppLog.add('AP', '${cfg.name} (OpenWrt ${cfg.ip}): ${out.length} متصل • بث «$ssid» • فلتر=${ifaces.map((f) => f.macfilter.isEmpty ? 'none' : f.macfilter).toSet().join('/')}');
+    await reapplySpeed();
   }
 
   bool? blocked(String mac) => owrtBlocked(ifaces, mac);
+
+  Future<({int code, String out, String err})> _exec(String command, [List<String> params = const []]) async {
+    final r = await _call('file', 'exec', {'command': command, 'params': params}) as Map?;
+    return (
+      code: (r?['code'] as num?)?.toInt() ?? -1,
+      out: '${r?['stdout'] ?? ''}',
+      err: '${r?['stderr'] ?? ''}',
+    );
+  }
+
+  Future<void> _writeFile(String path, String data) async {
+    await _call('file', 'write', {'path': path, 'data': data});
+  }
+
+  /// تطبيق حدود السرعة على الأكسس + حفظها عليه (ترجع بعد الريستارت) +
+  /// قراية راجعة للتأكيد. قايمة فاضية = تنضيف كل القواعد.
+  /// مفيش تثبيت حزم بصمت: لو tc ناقصة رسالة واضحة باسمها.
+  Future<({bool ok, String msg})> applySpeed(List<ApSpeed> limits) async {
+    try {
+      final chk = await _exec('/bin/sh', ['-c', 'command -v tc']);
+      if (chk.code != 0) {
+        return (
+          ok: false,
+          msg: 'إضافة تحديد السرعة (tc) مش مثبّتة على ${cfg.name} — ثبّتها من صفحة الأكسس: System ثم Software ثم اكتب tc، وبعدين جرّب تاني. التطبيق مش هيثبّت حاجة لوحده.'
+        );
+      }
+      await _writeFile('/etc/a2r-speed.conf', speedConfText(limits));
+      await _writeFile('/usr/sbin/a2r-speed', speedScriptText());
+      // خطافات الرجوع بعد الريستارت: rc.local + hotplug (من غير لمس باقي الملف)
+      try {
+        final rc = await _call('file', 'read', {'path': '/etc/rc.local'}) as Map?;
+        await _writeFile('/etc/rc.local', speedRcLocal('${rc?['data'] ?? ''}'));
+      } catch (_) {
+        await _writeFile('/etc/rc.local', speedRcLocal(''));
+      }
+      await _exec('/bin/sh', ['-c', 'mkdir -p /etc/hotplug.d/iface']);
+      await _writeFile('/etc/hotplug.d/iface/99-a2r-speed',
+          '#!/bin/sh\n[ "\$ACTION" = "ifup" ] && /usr/sbin/a2r-speed >/dev/null 2>&1\ntrue\n');
+      await _exec('/bin/chmod', ['+x', '/usr/sbin/a2r-speed', '/etc/hotplug.d/iface/99-a2r-speed', '/etc/rc.local']);
+      final run = await _exec('/usr/sbin/a2r-speed');
+      AppLog.add('AP', '${cfg.name} speed apply ${limits.length} حد → code=${run.code} ${run.err.trim()}');
+      if (run.code == 3) {
+        return (ok: false, msg: 'إضافة تحديد السرعة (tc) مش مثبّتة على ${cfg.name} — ثبّتها من صفحة الأكسس (System ثم Software) وبعدين جرّب تاني');
+      }
+      if (run.code != 0) {
+        return (ok: false, msg: 'الأكسس رفض قواعد السرعة (كود ${run.code}) — ابعتلي السجل');
+      }
+      if (limits.isEmpty) return (ok: true, msg: 'اتشال تحديد السرعة من ${cfg.name} ✓ والقواعد اتنضفت');
+      final st = await _exec('/usr/sbin/a2r-speed', ['status']);
+      final good = speedVerify(st.out, limits);
+      AppLog.add('AP', '${cfg.name} speed verify=$good');
+      return good
+          ? (ok: true, msg: 'اتطبق تحديد السرعة على ${cfg.name} ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
+          : (ok: false, msg: 'اتبعتت القواعد لـ${cfg.name} بس لما قريت تاني مش متأكد إنها شغالة — ابعتلي السجل');
+    } catch (e) {
+      return (ok: false, msg: '${cfg.name} مردّش: $e');
+    }
+  }
+
+  /// إعادة تطبيق الحدود المحفوظة بعد كل قراية (عنوان اتغير/الواي فاي اتعاد
+  /// تشغيله بعد حظر) — صامتة، الفشل بيتلوج بس ومبيكسرش القراية.
+  Future<void> reapplySpeed() async {
+    final saved = ApStore.speedOf(cfg.id);
+    if (saved.isEmpty) return;
+    final merged = speedMergeIps(saved.values.toList(), {for (final c in clients) c.mac: c.ip});
+    ApStore.setSpeedOf(cfg.id, {for (final l in merged) l.mac: l});
+    final r = await applySpeed(merged);
+    if (!r.ok) AppLog.add('AP', '${cfg.name} speed reapply ✗ ${r.msg}');
+  }
+
 
   /// حظر/فك على واجهات البث + تطبيق (wifi reload) + قراية تانية للتأكد.
   /// ملحوظة: reload بيفصل المتصلين ثواني ويرجعوا — زي Save & Apply في LuCI.
@@ -34754,6 +35021,89 @@ class _TotoPageState extends State<TotoPage> {
         clients = owrt!.clients;
       });
 
+
+  /// تحديد سرعة جهاز من المتصلين (OpenWrt بس — التوتولينك في وضع المكرر
+  /// ما بيدعمش حد لكل جهاز، رسالة واضحة بدل شغل غلط)
+  Future<void> _speedEdit(TotoClient c, String name) async {
+    if (owrt == null) {
+      setState(() => status = 'تحديد سرعة لكل جهاز مش مدعوم على النوع ده في وضع المكرر — شغال على أكسس OpenWrt بس');
+      return;
+    }
+    final cur = ApStore.speedOf(cfg.id)[c.mac];
+    final downC = TextEditingController(text: cur == null || cur.downKbit == 0 ? '' : '${cur.downKbit / 1000}');
+    final upC = TextEditingController(text: cur == null || cur.upKbit == 0 ? '' : '${cur.upKbit / 1000}');
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('تحديد سرعة $name'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('${c.ip.isEmpty ? c.mac : c.ip} • على ${cfg.name}', style: const TextStyle(color: kMuted, fontSize: 12)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: downC,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            textDirection: TextDirection.ltr,
+            decoration: const InputDecoration(labelText: 'سرعة التنزيل (ميجا)', hintText: 'سيبها فاضية = من غير حد'),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: upC,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            textDirection: TextDirection.ltr,
+            decoration: const InputDecoration(labelText: 'سرعة الرفع (ميجا)', hintText: 'سيبها فاضية = من غير حد'),
+          ),
+          const SizedBox(height: 8),
+          const Text('الحد ده للجهاز ده بس، وسقف الخط الكلي اللي ظبطته في الأكسس زي ما هو.',
+              style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+        ]),
+        actions: [
+          if (cur != null) TextButton(onPressed: () => Navigator.pop(ctx, 'clear'), child: const Text('إلغاء التحديد', style: TextStyle(color: kBad))),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('رجوع')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'save'), child: const Text('طبّق')),
+        ],
+      ),
+    );
+    if (action == null || !mounted) return;
+    if (action == 'clear') {
+      await _speedCancel(c.mac, name);
+      return;
+    }
+    final down = speedKbitFromMbps(downC.text);
+    final up = speedKbitFromMbps(upC.text);
+    final me = _isMe(c);
+    var refuse = speedRefuse(mac: c.mac, ip: c.ip, downKbit: down, upKbit: up, myMacs: _myMacs, confirmedMe: false);
+    if (refuse != null && me && refuse.contains('الموبايل اللي التطبيق')) {
+      if (!await confirm(context, '$refuse\n\nمتأكد إنك عايز تحدد سرعة موبايلك انت؟')) return;
+      refuse = speedRefuse(mac: c.mac, ip: c.ip, downKbit: down, upKbit: up, myMacs: _myMacs, confirmedMe: true);
+    }
+    if (refuse != null) {
+      setState(() => status = refuse);
+      return;
+    }
+    await _run('بطبّق تحديد السرعة…', () async {
+      final all = ApStore.speedOf(cfg.id);
+      all[c.mac] = (mac: c.mac, ip: c.ip, name: name, downKbit: down, upKbit: up);
+      ApStore.setSpeedOf(cfg.id, all);
+      final r = await owrt!.applySpeed(all.values.toList());
+      status = r.ok ? '$name: ${speedAr(all[c.mac]!)} ✓' : r.msg;
+      if (!r.ok && cur == null) {
+        all.remove(c.mac);
+        ApStore.setSpeedOf(cfg.id, all);
+      }
+    });
+  }
+
+  Future<void> _speedCancel(String mac, String name) async {
+    if (owrt == null) return;
+    if (!await confirm(context, 'تلغي تحديد سرعة $name من ${cfg.name}؟ هيرجع من غير حد.')) return;
+    await _run('بلغي تحديد السرعة…', () async {
+      final all = ApStore.speedOf(cfg.id)..remove(mac);
+      ApStore.setSpeedOf(cfg.id, all);
+      final r = await owrt!.applySpeed(all.values.toList());
+      status = r.msg;
+    });
+  }
+
   Widget _wrongSubnetCard() {
     final ip = ipC.text.trim();
     final p = TotoStore.homePrefix.isNotEmpty ? TotoStore.homePrefix : (net?.prefix ?? '192.168.7');
@@ -34835,13 +35185,15 @@ class _TotoPageState extends State<TotoPage> {
             if (offline) 'مش متصل دلوقتي',
             if (!offline && (z?.ip ?? c.ip).isNotEmpty) z?.ip ?? c.ip,
             if (!offline && z != null) 'على الراوتر كمان (نفس الجهاز)',
-            if (c.extra.isNotEmpty) c.extra
+            if (c.extra.isNotEmpty) c.extra,
+            if (ApStore.speedOf(cfg.id)[c.mac] case final sp?) 'سرعة محددة: ${speedAr(sp)}',
           ].join(' • '),
           style: const TextStyle(fontSize: 12)),
       trailing: PopupMenuButton<String>(
         onSelected: (v) => switch (v) {
           'b' => _block(c),
           'u' => _unblock(c),
+          's' => _speedEdit(c, name),
           'me' => _markMe(c, true),
           'notme' => _markMe(c, false),
           _ => _sameAs(c),
@@ -34849,6 +35201,7 @@ class _TotoPageState extends State<TotoPage> {
         itemBuilder: (_) => [
           if (!blocked && !me) PopupMenuItem(value: 'b', child: Text(acl?.mode == 'allow' ? 'احظره (شيله من قايمة المسموح) — تجريبي' : 'احظره من الأكسس (تجريبي)')),
           if (blocked || inList) PopupMenuItem(value: 'u', child: Text(acl?.mode == 'allow' ? 'رجّعه لقايمة المسموح (تجريبي)' : 'فك الحظر (تجريبي)')),
+          PopupMenuItem(value: 's', child: Text(ApStore.speedOf(cfg.id).containsKey(c.mac) ? 'تحديد السرعة (محددة دلوقتي)' : 'تحديد السرعة')),
           if (!me) const PopupMenuItem(value: 'me', child: Text('ده الموبايل ده (MAC تاني بتاعه)')),
           if (me && DevAlias.me.contains(c.mac)) const PopupMenuItem(value: 'notme', child: Text('ده مش الموبايل ده')),
           if (!me) const PopupMenuItem(value: 'same', child: Text('ده نفس جهاز تاني…')),
@@ -34987,6 +35340,30 @@ class _TotoPageState extends State<TotoPage> {
               ),
             ),
           for (final c in clients) Card(child: _clientTile(c, acl: acl, blocked: owrt?.blocked(c.mac) ?? false)),
+          if (owrt != null) ...[
+            SectionTitle('تحديد السرعة لكل جهاز (${ApStore.speedOf(cfg.id).length})', icon: Icons.speed_rounded),
+            const Text('اختار جهاز من المتصلين فوق (⋮ ثم «تحديد السرعة») وحدد تنزيله ورفعه بالميجا. الحد للجهاز ده بس وبيفضل بعد ريستارت الأكسس، وسقف الخط الكلي زي ما ظبطته.',
+                style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+            for (final sp in ApStore.speedOf(cfg.id).values)
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.speed_rounded, color: kGold),
+                  title: Text(sp.name.isEmpty ? sp.mac : sp.name),
+                  subtitle: Text('${sp.ip} • ${speedAr(sp)}${clients.any((c) => c.mac == sp.mac) ? '' : ' • مش متصل دلوقتي'}',
+                      style: const TextStyle(fontSize: 12)),
+                  trailing: TextButton(
+                    onPressed: busy ? null : () => _speedCancel(sp.mac, sp.name.isEmpty ? sp.mac : sp.name),
+                    child: const Text('إلغاء التحديد', style: TextStyle(color: kBad)),
+                  ),
+                ),
+              ),
+          ],
+          if (dev != null)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('تحديد سرعة لكل جهاز مش مدعوم على النوع ده في وضع المكرر — شغال على أكسس OpenWrt بس.',
+                  style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
+            ),
           if (acl != null) ...[
             SectionTitle(
                 acl.mode == 'allow'
