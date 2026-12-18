@@ -32902,6 +32902,9 @@ if [ "$1" = "status" ]; then
   exit 0
 fi
 command -v tc >/dev/null 2>&1 || exit 3
+for m in sch_htb sch_ingress cls_u32 act_police; do insmod $m 2>/dev/null; done
+ERR=/tmp/a2r-speed.err; : > $ERR
+run() { "$@" 2>>$ERR || { echo "A2RFAIL: $*"; tail -2 $ERR; exit 4; }; }
 for d in $devs $updev; do
   [ -n "$d" ] || continue
   tc qdisc del dev "$d" root 2>/dev/null
@@ -32914,20 +32917,20 @@ apdown=$(awk '$1=="AP" {print $3; exit}' "$CONF")
 apup=$(awk '$1=="AP" {print $4; exit}' "$CONF")
 if [ -n "$updev" ] && { [ "${apdown:-0}" -gt 0 ] 2>/dev/null || [ "${apup:-0}" -gt 0 ] 2>/dev/null; }; then
   if [ "${apup:-0}" -gt 0 ] 2>/dev/null; then
-    tc qdisc add dev "$updev" root handle 6: htb default 999 || exit 4
-    tc class add dev "$updev" parent 6: classid 6:1 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k || exit 4
-    tc class add dev "$updev" parent 6:1 classid 6:999 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k || exit 4
+    run tc qdisc add dev "$updev" root handle 6: htb default 999
+    run tc class add dev "$updev" parent 6: classid 6:1 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k
+    run tc class add dev "$updev" parent 6:1 classid 6:999 htb rate "${apup}kbit" ceil "${apup}kbit" burst 15k cburst 15k
   fi
   if [ "${apdown:-0}" -gt 0 ] 2>/dev/null; then
-    tc qdisc add dev "$updev" ingress handle ffff: || exit 4
-    tc filter add dev "$updev" parent ffff: protocol ip prio 1 u32 match ip src 0.0.0.0/0 police rate "${apdown}kbit" burst 64k drop flowid :1 || exit 4
+    run tc qdisc add dev "$updev" ingress handle ffff:
+    run tc filter add dev "$updev" parent ffff: protocol ip prio 1 u32 match ip src 0.0.0.0/0 police rate "${apdown}kbit" burst 64k drop flowid :1
   fi
 fi
 for d in $devs; do
-  tc qdisc add dev "$d" root handle 5: htb default 999 || exit 4
-  tc class add dev "$d" parent 5: classid 5:1 htb rate 1000mbit ceil 1000mbit || exit 4
-  tc class add dev "$d" parent 5:1 classid 5:999 htb rate 1000mbit ceil 1000mbit || exit 4
-  tc qdisc add dev "$d" ingress handle ffff: || exit 4
+  run tc qdisc add dev "$d" root handle 5: htb default 999
+  run tc class add dev "$d" parent 5: classid 5:1 htb rate 1000mbit ceil 1000mbit
+  run tc class add dev "$d" parent 5:1 classid 5:999 htb rate 1000mbit ceil 1000mbit
+  run tc qdisc add dev "$d" ingress handle ffff:
   i=100
   while read mac ip down up; do
     [ -n "$mac" ] && [ "$mac" != "AP" ] || continue
@@ -32935,11 +32938,11 @@ for d in $devs; do
     [ -n "$rip" ] && ip="$rip"
     case "$ip" in *[!0-9.]*) continue;; esac
     if [ "$down" -gt 0 ] 2>/dev/null; then
-      tc class add dev "$d" parent 5:1 classid "5:$i" htb rate "${down}kbit" ceil "${down}kbit" burst 15k cburst 15k || exit 4
-      tc filter add dev "$d" parent 5: protocol ip prio 1 u32 match ip dst "$ip/32" flowid "5:$i" || exit 4
+      run tc class add dev "$d" parent 5:1 classid "5:$i" htb rate "${down}kbit" ceil "${down}kbit" burst 15k cburst 15k
+      run tc filter add dev "$d" parent 5: protocol ip prio 1 u32 match ip dst "$ip/32" flowid "5:$i"
     fi
     if [ "$up" -gt 0 ] 2>/dev/null; then
-      tc filter add dev "$d" parent ffff: protocol ip prio 1 u32 match ip src "$ip/32" police rate "${up}kbit" burst 64k drop flowid :1 || exit 4
+      run tc filter add dev "$d" parent ffff: protocol ip prio 1 u32 match ip src "$ip/32" police rate "${up}kbit" burst 64k drop flowid :1
     fi
     i=$((i + 1))
   done < "$CONF"
@@ -33572,13 +33575,18 @@ class OwrtAp {
       await _writeFile('/etc/hotplug.d/iface/99-a2r-speed',
           '#!/bin/sh\n[ "\$ACTION" = "ifup" ] && /usr/sbin/a2r-speed >/dev/null 2>&1\ntrue\n');
       await _exec('/bin/chmod', ['+x', '/usr/sbin/a2r-speed', '/etc/hotplug.d/iface/99-a2r-speed', '/etc/rc.local']);
-      final run = await _exec('/usr/sbin/a2r-speed');
-      AppLog.add('AP', '${cfg.name} speed apply ${limits.length} حد → code=${run.code} ${run.err.trim()}');
+      final run = await _exec('/bin/sh', ['-c', '/usr/sbin/a2r-speed 2>&1']);
+      AppLog.add('AP', '${cfg.name} speed apply ${limits.length} حد → code=${run.code} ${run.out.trim()} ${run.err.trim()}');
       if (run.code == 3) {
         return (ok: false, msg: 'إضافة تحديد السرعة (tc) مش مثبّتة على ${cfg.name} — ثبّتها من صفحة الأكسس (System ثم Software) وبعدين جرّب تاني');
       }
       if (run.code != 0) {
-        return (ok: false, msg: 'الأكسس رفض قواعد السرعة (كود ${run.code}) — ابعتلي السجل');
+        final why = '${run.out} ${run.err}';
+        if (why.contains('No such file') || why.contains('not supported') || why.contains('Unknown qdisc') || why.contains('Cannot find')) {
+          return (ok: false, msg: 'ناقصة حزمة تحديد السرعة على ${cfg.name} — ثبّت kmod-sched من صفحة الأكسس: System ثم Software، وبعدين رستر وجرّب تاني');
+        }
+        final first = why.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).firstOrNull ?? '';
+        return (ok: false, msg: 'الأكسس رفض قواعد السرعة: $first — ابعتلي السجل');
       }
       if (limits.isEmpty) return (ok: true, msg: 'اتشال تحديد السرعة من ${cfg.name} ✓ والقواعد اتنضفت');
       final st = await _exec('/usr/sbin/a2r-speed', ['status']);
