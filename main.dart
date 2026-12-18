@@ -32671,9 +32671,16 @@ String? zteBlockRefuse(
 }
 
 /// واجهات البث في OpenWrt من uci get wireless (pure)
+/// 2026-12-19: الرد الحقيقي من ubus وLuCI get_all متداخل
+/// {section: {option: value}} مش مسطّح wireless.sec.option — القراية المسطّحة
+/// كانت بترجع صفر واجهة فالحظر عمره ما وصل للجهاز. بنقرا الصيغتين.
 List<({String sec, String ssid, String macfilter, List<String> maclist})> owrtApIfaces(Map<String, dynamic> values) {
   final secs = <String, Map<String, dynamic>>{};
   for (final e in values.entries) {
+    if (e.value is Map) {
+      secs[e.key] = (e.value as Map).cast<String, dynamic>();
+      continue;
+    }
     final p = e.key.split('.');
     if (p.length < 3) continue;
     secs.putIfAbsent(p[1], () => {})[p.sublist(2).join('.')] = e.value;
@@ -33670,11 +33677,14 @@ class OwrtAp {
       // من غير فحص كود الخروج ممكن يعدّوا شكليًا وhostapd ما يطبّقش. دلوقتي
       // التنفيذ مباشر على الجهاز: add_list لكل MAC، commit، wifi reload،
       // وفصل الجهاز المحظور فورًا من الواجهة، مع فحص كود الخروج واللوج.
-      final cmds = <String>[];
+      final cmds = <String>['set -e'];
       for (final f in ifaces) {
-        if (!RegExp(r'^[A-Za-z0-9_]+$').hasMatch(f.sec)) {
+        if (!RegExp(r'^[A-Za-z0-9_@\[\]-]+$').hasMatch(f.sec)) {
           return (ok: false, msg: 'اسم واجهة البث على ${cfg.name} مش مفهوم — مش هغيّر حاجة، ابعتلي السجل');
         }
+        // اسم القسم ممكن يبقى @wifi-iface[0] — لازم يتحط بين علامات تنصيص
+        // وإلا الشل يوسّع القوسين كنمط ملفات والأمر يبوظ.
+        final sec = _shq('wireless.${f.sec}');
         final mode = f.macfilter.isEmpty ? 'none' : f.macfilter;
         final list = [...f.maclist];
         if (mode == 'allow') {
@@ -33689,18 +33699,32 @@ class OwrtAp {
           } else {
             list.remove(m);
           }
-          cmds.add("uci set wireless.${f.sec}.macfilter='deny'");
+          cmds.add("uci set $sec.macfilter='deny'");
         }
-        cmds.add('uci -q delete wireless.${f.sec}.maclist');
+        cmds.add('uci -q delete $sec.maclist || true');
         for (final x in list) {
-          cmds.add("uci add_list wireless.${f.sec}.maclist='$x'");
+          cmds.add("uci add_list $sec.maclist='$x'");
         }
       }
       cmds.add('uci commit wireless');
-      cmds.add('/sbin/wifi reload');
+      // تأكيد على الجهاز نفسه إن القايمة اتكتبت قبل أي إعادة تحميل
+      for (final f in ifaces) {
+        final sec = _shq('wireless.${f.sec}');
+        final expectListed = f.macfilter == 'allow' ? !block : block;
+        cmds.add(expectListed
+            ? "uci -q get $sec.maclist | grep -qi '$m'"
+            : "! uci -q get $sec.maclist | grep -qi '$m'");
+      }
+      cmds.add('echo A2R_UCI_OK');
+      // إعادة تحميل الواي فاي عشان hostapd يقرا الفلتر الجديد، وبعدها حظر
+      // فوري على واجهة البث نفسها (deny_acl) وفصل الجهاز — relayd ما بيمنعش
+      // فلتر hostapd لأنه على الارتباط نفسه قبل أي تمرير.
+      cmds.add('/sbin/wifi reload 2>/dev/null || /etc/init.d/network reload >/dev/null 2>&1 || true');
+      cmds.add('sleep 3');
       if (block) {
-        cmds.add('sleep 2');
-        cmds.add('for i in /sys/class/net/wlan*; do n=\${i##*/}; iw dev "\$n" station del $m 2>/dev/null; hostapd_cli -i "\$n" deauthenticate $m >/dev/null 2>&1; done; true');
+        cmds.add('for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i "\$n" deny_acl ADD_MAC $m >/dev/null 2>&1; hostapd_cli -i "\$n" deauthenticate $m >/dev/null 2>&1; iw dev "\$n" station del $m 2>/dev/null; done; true');
+      } else {
+        cmds.add('for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i "\$n" deny_acl DEL_MAC $m >/dev/null 2>&1; done; true');
       }
       final run = await _exec('/bin/sh', ['-c', cmds.join('; ')]);
       AppLog.add('AP', '${cfg.name} ${block ? 'block' : 'unblock'} exec code=${run.code} ${run.out.trim()} ${run.err.trim()}');
