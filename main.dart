@@ -33152,12 +33152,17 @@ class OwrtAp {
   final ApCfg cfg;
   String _sid = '00000000000000000000000000000000';
   int _id = 0;
+  // بديل LuCI RPC (luci-mod-rpc): على صورة tiny الدخول بـubus بينجح بس قراية
+  // uci بتترفض Access denied (صلاحيات rpcd ناقصة)، فبنكمّل بنفس الباسورد
+  // عن طريق /cgi-bin/luci/rpc اللي LuCI نفسه بيستخدمه.
+  bool _luci = false;
+  String _luciAuth = '';
   List<TotoClient> clients = [];
   List<({String sec, String ssid, String macfilter, List<String> maclist})> ifaces = [];
   String ssid = '';
   OwrtAp(this.cfg);
 
-  Future<dynamic> _call(String obj, String method, [Map<String, dynamic> args = const {}]) async {
+  Future<dynamic> _ubus(String obj, String method, Map<String, dynamic> args) async {
     final r = await http
         .post(Uri.parse('http://${cfg.ip}/ubus'),
             headers: {'Content-Type': 'application/json'},
@@ -33170,7 +33175,7 @@ class OwrtAp {
         .timeout(const Duration(seconds: 10));
     final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
     if (j is! Map) throw StateError('رد غريب من الأكسس');
-    if (j['error'] != null) throw StateError('الأكسس رفض الطلب (${(j['error'] as Map)['message'] ?? j['error']})');
+    if (j['error'] != null) throw StateError('الأكسس رفض الطلب (${(j['error'] as Map)['message'] ?? j['error']}) على $obj.$method');
     final res = j['result'];
     if (res is! List || res.isEmpty) throw StateError('رد ناقص من الأكسس');
     final code = (res[0] as num?)?.toInt() ?? -1;
@@ -33178,20 +33183,121 @@ class OwrtAp {
     return res.length > 1 ? res[1] : null;
   }
 
+  Future<dynamic> _rpc(String api, String method, List<dynamic> params) async {
+    final r = await http
+        .post(Uri.parse('http://${cfg.ip}/cgi-bin/luci/rpc/$api${_luciAuth.isEmpty ? '' : '?auth=$_luciAuth'}'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'id': ++_id, 'method': method, 'params': params}))
+        .timeout(const Duration(seconds: 15));
+    final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+    if (j is! Map) throw StateError('رد غريب من الأكسس (LuCI $api.$method)');
+    if (j['error'] != null) throw StateError('الأكسس رفض الطلب (${j['error']}) على LuCI $api.$method');
+    return j['result'];
+  }
+
+  String _shq(String v) => "'${v.replaceAll("'", "'\\''")}'";
+
+  /// تنفيذ أمر عن طريق LuCI sys.exec مع كود الخروج في آخر سطر.
+  Future<Map<String, dynamic>> _luciExec(String command, List<String> params) async {
+    final cmd = [command, ...params.map(_shq)].join(' ');
+    final out = '${await _rpc('sys', 'exec', ['$cmd; echo __A2R_CODE__\$?']) ?? ''}';
+    final m = RegExp(r'__A2R_CODE__(\d+)\s*$').firstMatch(out);
+    return {
+      'code': m == null ? 0 : int.parse(m.group(1)!),
+      'stdout': m == null ? out : out.substring(0, m.start),
+      'stderr': '',
+    };
+  }
+
+  Future<dynamic> _luciCall(String obj, String method, Map<String, dynamic> args) async {
+    switch ('$obj.$method') {
+      case 'uci.get':
+        final all = await _rpc('uci', 'get_all', ['${args['config']}']);
+        return {'values': all is Map ? all.cast<String, dynamic>() : <String, dynamic>{}};
+      case 'uci.set':
+        final values = (args['values'] as Map?) ?? const {};
+        for (final e in values.entries) {
+          await _rpc('uci', 'set', ['${args['config']}', '${args['section']}', '${e.key}', e.value]);
+        }
+        return null;
+      case 'uci.commit':
+        await _rpc('uci', 'commit', ['${args['config']}']);
+        return null;
+      case 'system.board':
+        return {'hostname': '${await _rpc('sys', 'hostname', const []) ?? ''}', 'model': ''};
+      case 'file.read':
+        return {'data': '${await _rpc('fs', 'readfile', ['${args['path']}']) ?? ''}'};
+      case 'file.write':
+        await _rpc('fs', 'writefile', ['${args['path']}', '${args['data']}']);
+        return null;
+      case 'file.exec':
+        return _luciExec('${args['command']}', [for (final x in (args['params'] as List? ?? const [])) '$x']);
+      case 'iwinfo.devices':
+        final r = await _luciExec('/bin/sh', ['-c', 'iwinfo 2>/dev/null | grep -o "^[^ ]*"']);
+        return {'devices': '${r['stdout']}'.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toList()};
+      case 'iwinfo.assoclist':
+        final r = await _luciExec('/usr/bin/iwinfo', ['${args['device']}', 'assoclist']);
+        final results = <Map<String, dynamic>>[];
+        Map<String, dynamic>? cur;
+        for (final line in '${r['stdout']}'.split('\n')) {
+          final mac = RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})').firstMatch(line)?.group(1);
+          if (mac != null && !line.trimLeft().startsWith('RX:') && !line.trimLeft().startsWith('TX:')) {
+            cur = {'mac': mac, 'rx': {'bytes': 0}, 'tx': {'bytes': 0}};
+            results.add(cur);
+          }
+          final rx = RegExp(r'RX:.*?(\d+) B').firstMatch(line)?.group(1);
+          final tx = RegExp(r'TX:.*?(\d+) B').firstMatch(line)?.group(1);
+          if (cur != null && rx != null) cur['rx'] = {'bytes': int.parse(rx)};
+          if (cur != null && tx != null) cur['tx'] = {'bytes': int.parse(tx)};
+        }
+        return {'results': results};
+      case 'network.reload':
+        return _luciExec('/etc/init.d/network', ['reload']);
+      default:
+        throw StateError('طلب مش مدعوم على مسار LuCI: $obj.$method');
+    }
+  }
+
+  Future<dynamic> _call(String obj, String method, [Map<String, dynamic> args = const {}]) =>
+      _luci ? _luciCall(obj, method, args) : _ubus(obj, method, args);
+
   /// دخول مرة واحدة. بيرجع سبب الفشل بالعربي أو null لو تمام.
+  /// الدخول بـubus لوحده مش كفاية: بنجرّب قراية uci بعديه، ولو اترفضت
+  /// (صلاحيات rpcd ناقصة على صورة tiny) بنبدّل لمسار LuCI RPC بنفس الباسورد.
   Future<String?> login(String pass) async {
+    final user = cfg.user.isEmpty ? 'root' : cfg.user;
+    Object? ubusErr;
     try {
-      final r = await _call('session', 'login', {'username': cfg.user.isEmpty ? 'root' : cfg.user, 'password': pass});
+      final r = await _ubus('session', 'login', {'username': user, 'password': pass});
       final sid = (r as Map?)?['ubus_rpc_session']?.toString() ?? '';
-      if (sid.isEmpty) return 'الدخول مانفعش — اتأكد من اسم المستخدم وباسورد إدارة الأكسس';
+      if (sid.isEmpty) throw StateError('الدخول مانفعش');
       _sid = sid;
+      AppLog.add('AP', '${cfg.name} ubus login ✓ — بجرب قراية uci');
+      await _ubus('uci', 'get', {'config': 'wireless'});
+      AppLog.add('AP', '${cfg.name} ubus uci ✓');
       return null;
     } catch (e) {
-      final s = '$e';
+      ubusErr = e;
+      AppLog.add('AP', '${cfg.name} ubus ✗ $e — بجرب مسار LuCI');
+    }
+    try {
+      _luci = true;
+      _luciAuth = '';
+      final token = await _rpc('auth', 'login', [user, pass]);
+      if (token == null || '$token'.isEmpty) throw StateError('LuCI رفض الدخول');
+      _luciAuth = '$token';
+      await _luciCall('uci', 'get', {'config': 'wireless'});
+      AppLog.add('AP', '${cfg.name} LuCI RPC login + uci ✓');
+      return null;
+    } catch (e) {
+      _luci = false;
+      _luciAuth = '';
+      AppLog.add('AP', '${cfg.name} LuCI RPC ✗ $e');
+      final s = '$ubusErr $e';
       if (s.contains('كود 6') || s.contains('Access denied') || s.contains('رفض')) {
-        return 'اسم المستخدم أو باسورد إدارة الأكسس غلط';
+        return 'اسم المستخدم أو باسورد إدارة الأكسس غلط — أو إضافة luci-mod-rpc مش مثبّتة على الأكسس (System ثم Software)';
       }
-      return 'مقدرتش أكلم الأكسس على ${cfg.ip}: $e';
+      return 'مقدرتش أكلم الأكسس على ${cfg.ip}: $ubusErr';
     }
   }
 
@@ -34717,8 +34823,12 @@ class _TotoPageState extends State<TotoPage> {
     return code < 400;
   }
 
-  void _openWeb([String page = '/home.htm']) =>
-      Navigator.push(context, MaterialPageRoute(builder: (_) => BrowserPage(initialUrl: 'http://${ipC.text.trim()}$page')));
+  // الكورة بتفتح صفحة الجهاز حسب نوع المكان: OpenWrt العنوان لوحده،
+  // والتوتولينك /home.htm زي ما هو.
+  void _openWeb([String? page]) => Navigator.push(
+      context,
+      MaterialPageRoute(
+          builder: (_) => BrowserPage(initialUrl: 'http://${ipC.text.trim()}${page ?? (cfg.isOwrt ? '/' : '/home.htm')}')));
 
   Future<void> _reboot() => _run('ريستارت…', () async {
         final f = findRebootForm(dev!.forms);
