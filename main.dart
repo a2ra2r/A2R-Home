@@ -2165,12 +2165,20 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         }
         return;
       }
+      // مش باين في متصلين اللحظة دي: نستخدم آخر قراية محفوظة (عنوانه المعروف
+      // من قراية سابقة) أو MACه الحقيقي لو معروف ومش مشترك، ونحظره من الأكسس.
+      if (foundMac == null) {
+        for (final e in ApStore.allClientIps.entries) {
+          if (e.value == h.ip && e.key.length == 17 && !shared.contains(e.key)) foundMac = e.key;
+        }
+        if (foundMac == null && realMac.length == 17 && !shared.contains(realMac)) foundMac = realMac;
+      }
       if (foundMac != null) {
         await _apBlockFlow(h, blocked, foundMac);
         return;
       }
       if (mounted) {
-        await showDialog(context: context, builder: (d) => AlertDialog(title: const Text('متمش الحظر التلقائي'), content: Text('ملقتش «${label(h)}» في متصلين الأكسس دلوقتي${opened.errs.isEmpty ? '' : '\n${opened.errs.join('\n')}'}. الحظر من الراوتر مش هيأثر عليه لأنه ورا الأكسس، ومش هحظر MAC الأكسس المشترك عشان ما أقطعش الكل.')));
+        await showDialog(context: context, builder: (d) => AlertDialog(title: const Text('متمش الحظر التلقائي'), content: Text('ملقتش «${label(h)}» ورا أي أكسس (لا في المتصلين دلوقتي ولا في آخر قراية محفوظة)${opened.errs.isEmpty ? '' : '\n${opened.errs.join('\n')}'}. الحظر من الراوتر مش هيأثر عليه لأنه ورا الأكسس، ومش هحظر MAC الأكسس المشترك عشان ما أقطعش الكل.')));
       }
       return;
     }
@@ -35315,6 +35323,22 @@ class _TotoPageState extends State<TotoPage> {
       });
 
 
+  /// اختصارات السرعة زي حد سرعة الراوتر: دوسة تكتب الرقم في الخانتين
+  Widget _speedPresets(TextEditingController downC, TextEditingController upC) => Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final p in kBwPresets)
+            ActionChip(
+              label: Text('${p.$1} • ${p.$2}'),
+              onPressed: () {
+                downC.text = p.$1;
+                upC.text = p.$1;
+              },
+            ),
+        ],
+      );
+
   /// تحديد سرعة جهاز من المتصلين (OpenWrt بس — التوتولينك في وضع المكرر
   /// ما بيدعمش حد لكل جهاز، رسالة واضحة بدل شغل غلط)
   Future<void> _speedEdit(TotoClient c, String name) async {
@@ -35349,6 +35373,10 @@ class _TotoPageState extends State<TotoPage> {
             textDirection: TextDirection.ltr,
             decoration: const InputDecoration(labelText: 'سرعة الرفع (ميجا)', hintText: 'سيبها فاضية = من غير حد'),
           ),
+          const SizedBox(height: 8),
+          const Text('اختصارات: ميجا • كيلوبت (بتكتب الرقم في الخانتين وتقدر تعدّله)', style: TextStyle(color: kMuted, fontSize: 12)),
+          const SizedBox(height: 6),
+          _speedPresets(downC, upC),
           const SizedBox(height: 8),
           const Text('الحد ده للجهاز ده بس، وسقف الخط الكلي اللي ظبطته في الأكسس زي ما هو.',
               style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
@@ -35404,6 +35432,10 @@ class _TotoPageState extends State<TotoPage> {
           TextField(controller: downC, keyboardType: const TextInputType.numberWithOptions(decimal: true), textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'سرعة التنزيل (ميجا)', hintText: 'سيبها فاضية = من غير حد')),
           const SizedBox(height: 8),
           TextField(controller: upC, keyboardType: const TextInputType.numberWithOptions(decimal: true), textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'سرعة الرفع (ميجا)', hintText: 'سيبها فاضية = من غير حد')),
+          const SizedBox(height: 8),
+          const Text('اختصارات: ميجا • كيلوبت (بتكتب الرقم في الخانتين وتقدر تعدّله)', style: TextStyle(color: kMuted, fontSize: 12)),
+          const SizedBox(height: 6),
+          _speedPresets(downC, upC),
           const SizedBox(height: 8),
           const Text('الحد ده على الأكسس كله (واي فاي وكبل) ومنفصل عن حد كل جهاز، وبيفضل بعد الريستارت.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
         ]),
