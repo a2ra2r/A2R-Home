@@ -33148,6 +33148,7 @@ Future<String> apDetectType(String ip) async {
 
 /// عميل OpenWrt (18.06.9): ubus JSON-RPC على /ubus بنفس دخول LuCI (root + باسورد
 /// الإدارة اللي أحمد كتبه في التطبيق — مفيش باسورد في الكود).
+/// بناء 101 وقع في sdkmanager بتاع بيئة البناء مش في الكود، فدي إعادة بناء.
 class OwrtAp {
   final ApCfg cfg;
   String _sid = '00000000000000000000000000000000';
