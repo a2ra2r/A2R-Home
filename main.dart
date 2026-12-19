@@ -32906,8 +32906,15 @@ for d in /sys/class/net/wlan*; do
   m=$(iwinfo "$n" info 2>/dev/null | sed -n 's/.*Mode: \([A-Za-z]*\).*/\1/p')
   [ "$m" = "Master" ] && devs="$devs $n"
 done
-[ -z "$devs" ] && devs="wlan0"
-updev=$(ip route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
+updev=""
+for d in /sys/class/net/wlan*; do
+  [ -e "$d" ] || continue
+  n=$(basename "$d")
+  m=$(iwinfo "$n" info 2>/dev/null | sed -n 's/.*Mode: \([A-Za-z]*\).*/\1/p')
+  [ "$m" = "Client" ] && updev="$n"
+done
+[ -n "$updev" ] || updev=$(ip route show default 2>/dev/null | sed -n 's/.* dev \(wlan[^ ]*\).*/\1/p' | head -1)
+echo "A2R_DEVS devs=$devs up=$updev"
 if [ "$1" = "status" ]; then
   for d in $devs $updev; do
     [ -n "$d" ] || continue
@@ -32993,14 +33000,22 @@ String speedRcLocal(String existing) {
 /// التأكد من قراية راجعة (pure): كل حد تنزيل ظاهر كـ class بنفس المعدل،
 /// وكل حد رفع ظاهر كـ class. tc بيكتب المعدلات بصيغ مختلفة (2Mbit/500Kbit).
 bool speedVerify(String status, List<ApSpeed> limits) {
-  String rateAr(int kbit) {
-    if (kbit % 1000 == 0) return 'rate ${kbit ~/ 1000}Mbit';
-    return 'rate ${kbit}Kbit';
+  bool hasRate(int kbit) {
+    // tc بيكتب المعدل بصيغ مختلفة: 1000kbit تبقى 1Mbit و1024kbit تبقى
+    // 1Mbit برضو، و2048kbit تبقى 2Mbit — الاختصارات الجاهزة 1024-based
+    // فالتحقق لازم يقبل الصيغتين وإلا يقول مش متأكد والحد شغال.
+    final forms = <String>{
+      'rate ${kbit}Kbit',
+      if (kbit % 1000 == 0) 'rate ${kbit ~/ 1000}Mbit',
+      if (kbit % 1024 == 0) 'rate ${kbit ~/ 1024}Mbit',
+      if (kbit >= 1000) 'rate ${(kbit / 1000).toStringAsFixed(kbit % 1000 == 0 ? 0 : 3)}Mbit',
+    };
+    return forms.any(status.contains);
   }
 
   for (final l in limits) {
-    if (l.downKbit > 0 && !status.contains(rateAr(l.downKbit))) return false;
-    if (l.upKbit > 0 && !status.contains(rateAr(l.upKbit))) return false;
+    if (l.downKbit > 0 && !hasRate(l.downKbit)) return false;
+    if (l.upKbit > 0 && !hasRate(l.upKbit)) return false;
   }
   return true;
 }
@@ -33704,7 +33719,7 @@ class OwrtAp {
       if (limits.isEmpty) return (ok: true, msg: 'اتشال تحديد السرعة من ${cfg.name} ✓ والقواعد اتنضفت');
       final st = await _exec('/usr/sbin/a2r-speed', ['status']);
       final good = speedVerify(st.out, limits);
-      AppLog.add('AP', '${cfg.name} speed verify=$good');
+      AppLog.add('AP', '${cfg.name} speed verify=$good ${st.out.split('\n').firstOrNull ?? ''}');
       return good
           ? (ok: true, msg: 'اتطبق تحديد السرعة على ${cfg.name} ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
           : (ok: false, msg: 'اتبعتت القواعد لـ${cfg.name} بس لما قريت تاني مش متأكد إنها شغالة — ابعتلي السجل');
@@ -33774,24 +33789,23 @@ class OwrtAp {
         'done',
         'echo "found=\$found"',
         '[ "\$found" = "1" ] || exit 5',
-        'uci commit wireless',
+        'uci commit wireless || exit 6',
         'echo A2R_UCI_OK',
         'uci -q show wireless | grep -i maclist || echo A2R_NO_MACLIST',
-        '/sbin/wifi reload 2>/dev/null || /etc/init.d/network reload >/dev/null 2>&1 || true',
-        'sleep 3',
-        block
-            ? 'for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i \"\$n\" deny_acl ADD_MAC $m; hostapd_cli -i \"\$n\" deauthenticate $m; iw dev \"\$n\" station del $m 2>/dev/null; done; true'
-            : 'for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i \"\$n\" deny_acl DEL_MAC $m; done; true',
-        'echo A2R_BLOCK_DONE',
       ]);
-      // التنفيذ منفصل على الجهاز: إعادة تحميل الواي فاي بتفصل الموبايل نفسه
-      // لو واصل على الأكسس، فلو الأمر مربوط بالاتصال هيموت في النص.
+      // مرحلة الكتابة بتتنفذ وتتأكد وهي متصلة (سريعة)، وإعادة تحميل الواي
+      // فاي بس هي المنفصلة عشان بتفصل الموبايل نفسه لو واصل على الأكسس.
+      // قبل كده الكل كان منفصل فالكتابة ممكن ما تكملش وblocked=false.
       await _writeFile('/tmp/a2r-block.sh', '${cmds.join('\n')}\n');
-      final run = await _exec('/bin/sh', ['-c', 'nohup /bin/sh /tmp/a2r-block.sh >/tmp/a2r-block.log 2>&1 & echo A2R_STARTED']);
-      AppLog.add('AP', '${cfg.name} ${block ? 'block' : 'unblock'} exec code=${run.code} ${run.out.trim()} ${run.err.trim()}');
-      if (run.code != 0) {
-        return (ok: false, msg: '${cfg.name} رفض تنفيذ الحظر (كود ${run.code}) ${run.err.trim()} — ابعتلي السجل');
+      final run = await _exec('/bin/sh', ['/tmp/a2r-block.sh']);
+      AppLog.add('AP', '${cfg.name} ${block ? 'block' : 'unblock'} write code=${run.code} ${run.out.trim().replaceAll('\n', ' | ')} ${run.err.trim()}');
+      if (run.code != 0 || !run.out.contains('A2R_UCI_OK')) {
+        return (ok: false, msg: '${cfg.name} رفض كتابة الحظر (كود ${run.code}) — ابعتلي السجل');
       }
+      final reload = block
+          ? '/sbin/wifi reload >/dev/null 2>&1; sleep 3; for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i \"\$n\" deny_acl ADD_MAC $m >/dev/null 2>&1; hostapd_cli -i \"\$n\" deauthenticate $m >/dev/null 2>&1; iw dev \"\$n\" station del $m 2>/dev/null; done; echo A2R_BLOCK_DONE >>/tmp/a2r-block.log'
+          : 'for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i \"\$n\" deny_acl DEL_MAC $m >/dev/null 2>&1; done; /sbin/wifi reload >/dev/null 2>&1; echo A2R_BLOCK_DONE >>/tmp/a2r-block.log';
+      await _exec('/bin/sh', ['-c', 'nohup /bin/sh -c ${_shq(reload)} >/dev/null 2>&1 & echo A2R_STARTED']);
       var readOk = false;
       for (var i = 0; i < 5 && !readOk; i++) {
         await Future.delayed(Duration(seconds: i == 0 ? 7 : 4));
