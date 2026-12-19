@@ -2373,11 +2373,31 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     return '$line1\n$line2\n${kRouteAr[route] ?? ''}';
   }
 
+  /// جهاز Link المربوط بالجهاز ده (بالعنوان، أو بالماك المعروف لو مش ماك الأكسس المشترك)
+  LinkDev? _linkDevFor(LanHost h) {
+    for (final d in LinkStore.devs) {
+      if (d.kind != 'link') continue;
+      if (d.host.trim() == h.ip) return d;
+    }
+    if (!_sharedMac(h) && h.mac.isNotEmpty) {
+      for (final d in LinkStore.devs) {
+        if (d.kind != 'link') continue;
+        final macs = [Store.p.getString('link_ab_mac_${d.id}') ?? '', LinkCut.savedMac(d.id), ...LinkCut.savedMacs(d.id)].map(normMac);
+        if (macs.contains(normMac(h.mac))) return d;
+      }
+    }
+    return null;
+  }
+
   Future<void> _hostSheet(LanHost h, bool blocked, bool isMe) async {
+    final linkDev = _linkDevFor(h);
     await showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       builder: (c) => SafeArea(
-        child: Wrap(children: [
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(c).size.height * 0.85),
+          child: ListView(shrinkWrap: true, children: [
           ListTile(
             title: Text(label(h), style: const TextStyle(fontWeight: FontWeight.w800)),
             subtitle: Text(_hostDetails(h), style: const TextStyle(fontSize: 12.5)),
@@ -2405,6 +2425,20 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                 await _blockFlow(h, blocked);
               },
             ),
+          if (linkDev != null)
+            ListTile(
+              leading: const Icon(Icons.speed_rounded, color: kGold),
+              title: const Text('حد سرعة الجهاز (Link)'),
+              subtitle: const Text('تفعيل/إيقاف وحد التنزيل والرفع للجهاز ده'),
+              onTap: () {
+                Navigator.pop(c);
+                Navigator.push(context, MaterialPageRoute(builder: (_) => LinkDevicePage(dev: linkDev)));
+              },
+            ),
+          ListTile(leading: const Icon(Icons.copy), title: const Text('انسخ البيانات'), onTap: () {
+            Clipboard.setData(ClipboardData(text: '${label(h)} ${h.ip} ${h.mac} ${h.vendor}'));
+            Navigator.pop(c);
+          }),
           ListTile(leading: const Icon(Icons.network_ping), title: const Text('Ping'), onTap: () {
             Navigator.pop(c);
             _ping(h.ip);
@@ -2449,11 +2483,8 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
               Navigator.pop(c);
               launchUrl(Uri.parse('http://${h.ip}${h.openPorts.contains(80) ? '' : ':8080'}'), mode: LaunchMode.externalApplication);
             }),
-          ListTile(leading: const Icon(Icons.copy), title: const Text('انسخ البيانات'), onTap: () {
-            Clipboard.setData(ClipboardData(text: '${label(h)} ${h.ip} ${h.mac} ${h.vendor}'));
-            Navigator.pop(c);
-          }),
-        ]),
+          ]),
+        ),
       ),
     );
   }
