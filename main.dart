@@ -36521,7 +36521,12 @@ class _TotoPageState extends State<TotoPage> {
           ],
 
           if (owrt != null) ...[
-            SectionTitle('القايمة البيضاء', icon: Icons.verified_user_rounded),
+            // 2026-12-19 أحمد: القايمة البيضاء والمحظورين في نفس الاختيار/القسم
+            const SectionTitle('القايمة البيضاء والمحظورين', icon: Icons.verified_user_rounded),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 2),
+              child: Text('القايمة البيضاء', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: kGold)),
+            ),
             Card(
               child: ListTile(
                 leading: const Icon(Icons.verified_user_rounded, color: kGold),
@@ -36551,10 +36556,28 @@ class _TotoPageState extends State<TotoPage> {
               ),
             ],
           ],
-          if (owrt != null && owrt!.ifaces.any((f) => f.macfilter == 'deny')) ...[
-            SectionTitle('محظورين من ${cfg.name}', icon: Icons.block_rounded),
-            for (final m in {for (final f in owrt!.ifaces) ...f.maclist})
-              if (!clients.any((c) => c.mac == m)) Card(child: _clientTile(TotoClient(m), blocked: true, offline: true)),
+          if (owrt != null) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+              child: Text('المحظورين من ${cfg.name}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: kGold)),
+            ),
+            if (owrt!.ifaces.any((f) => f.macfilter == 'deny')) ...[
+              for (final m in {for (final f in owrt!.ifaces) ...f.maclist})
+                if (!clients.any((c) => c.mac == m)) Card(child: _clientTile(TotoClient(m), blocked: true, offline: true)),
+              if ({for (final f in owrt!.ifaces) ...f.maclist}.every((m) => clients.any((c) => c.mac == m)))
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 2, 16, 2),
+                  child: Text('المحظورين باينين في المتصلين فوق.', style: TextStyle(color: kMuted, fontSize: 12)),
+                ),
+            ] else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 2),
+                child: Text(
+                    owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow')
+                        ? 'القايمة البيضاء مفعّلة — أي جهاز مش فيها محظور من الاتصال بالأكسس ده.'
+                        : 'مفيش محظورين من الأكسس ده دلوقتي. احظر أي جهاز من قايمته (⋮) وهيبان هنا.',
+                    style: const TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+              ),
           ],
           if (owrt != null)
             const Padding(
