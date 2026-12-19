@@ -33004,12 +33004,20 @@ String apDnsScriptText() => r"""#!/bin/sh
 CONF=/etc/a2r-dns.conf
 DNS1=""
 [ -f "$CONF" ] && DNS1=$(head -1 "$CONF" | tr -d ' \r')
+# صورة tiny ممكن وحدات nat مش محمّلة — حمّلها قبل أي قاعدة
+for m in nf_conntrack nf_nat xt_nat iptable_nat ip_tables x_tables; do
+  modprobe $m 2>/dev/null
+done
+command -v iptables >/dev/null 2>&1 || { echo "A2R_DNS_NO_IPTABLES"; exit 5; }
 iptables -t nat -N A2R_DNS 2>/dev/null
-iptables -t nat -F A2R_DNS
-iptables -t nat -C PREROUTING -j A2R_DNS 2>/dev/null || iptables -t nat -I PREROUTING -j A2R_DNS
+iptables -t nat -F A2R_DNS 2>/dev/null || { echo "A2R_DNS_NO_NAT"; exit 6; }
+iptables -t nat -C PREROUTING -j A2R_DNS 2>/dev/null || iptables -t nat -I PREROUTING -j A2R_DNS || { echo "A2R_DNS_NO_HOOK"; exit 7; }
 if [ -n "$DNS1" ]; then
-  iptables -t nat -A A2R_DNS -p udp --dport 53 ! -d "$DNS1" -j DNAT --to-destination "$DNS1:53" || exit 4
-  iptables -t nat -A A2R_DNS -p tcp --dport 53 ! -d "$DNS1" -j DNAT --to-destination "$DNS1:53" || exit 4
+  iptables -t nat -A A2R_DNS -p udp --dport 53 ! -d "$DNS1" -j DNAT --to-destination "$DNS1:53" || { echo "A2R_DNS_RULE_FAIL"; exit 4; }
+  iptables -t nat -A A2R_DNS -p tcp --dport 53 ! -d "$DNS1" -j DNAT --to-destination "$DNS1:53" || { echo "A2R_DNS_RULE_FAIL"; exit 4; }
+  # تأكيد فعلي: القاعدة موجودة والسلسلة مربوطة بـ PREROUTING
+  iptables -t nat -S A2R_DNS 2>/dev/null | grep -q "DNAT.*$DNS1" || { echo "A2R_DNS_NOT_VERIFIED"; exit 8; }
+  iptables -t nat -S PREROUTING 2>/dev/null | grep -q "A2R_DNS" || { echo "A2R_DNS_NOT_HOOKED"; exit 8; }
   echo "A2R_DNS_ON $DNS1"
 else
   echo "A2R_DNS_OFF"
@@ -33694,6 +33702,7 @@ class OwrtAp {
     ApStore.setLastFailOf(cfg.id, 0);
     AppLog.add('AP', '${cfg.name} (OpenWrt ${cfg.ip}): ${out.length} متصل • بث «$ssid» • فلتر=${ifaces.map((f) => f.macfilter.isEmpty ? 'none' : f.macfilter).toSet().join('/')}');
     await reapplySpeed();
+    await reapplyDns();
   }
 
   bool? blocked(String mac) => owrtBlocked(ifaces, mac);
@@ -33808,6 +33817,10 @@ class OwrtAp {
       final run = await _exec('/bin/sh', ['-c', '/usr/sbin/a2r-dns 2>&1']);
       AppLog.add('AP', '${cfg.name} dns apply ${dns1.isEmpty ? 'off' : dns1} → code=${run.code} ${run.out.trim()} ${run.err.trim()}');
       if (run.code != 0) {
+        final out = '${run.out} ${run.err}';
+        if (out.contains('A2R_DNS_NO_IPTABLES') || out.contains('A2R_DNS_NO_NAT') || out.contains('A2R_DNS_RULE_FAIL')) {
+          return (ok: false, msg: 'حزمة توجيه الـ DNS مش مثبّتة على ${cfg.name} — ثبّتها من صفحة الأكسس: System ثم Software ثم اكتب kmod-ipt-nat، وبعدين رستر وجرّب تاني. التطبيق مش هيثبّت حاجة لوحده.');
+        }
         return (ok: false, msg: 'الأكسس رفض قواعد الـ DNS (كود ${run.code}) — ابعتلي السجل');
       }
       final st = await _exec('/bin/sh', ['-c', 'iptables -t nat -S A2R_DNS 2>/dev/null']);
@@ -33826,13 +33839,32 @@ class OwrtAp {
     }
   }
 
+  /// الـ DNS المفعّل فعليًا: من ملف الإعداد + قواعد التوجيه موجودة ومربوطة.
+  /// ملف مكتوب من غير قواعد = مش مفعّل، فبيرجع فاضي بصراحة.
   Future<String> currentDns() async {
     try {
-      final r = await _exec('/bin/sh', ['-c', 'cat /etc/a2r-dns.conf 2>/dev/null | head -1']);
+      final r = await _exec('/bin/sh', ['-c',
+        'D=\$(head -1 /etc/a2r-dns.conf 2>/dev/null | tr -d " \\r"); '
+        '[ -n "\$D" ] && iptables -t nat -S A2R_DNS 2>/dev/null | grep -q "DNAT.*\$D" '
+        '&& iptables -t nat -S PREROUTING 2>/dev/null | grep -q A2R_DNS && echo "\$D"']);
       return r.out.trim();
     } catch (_) {
       return '';
     }
+  }
+
+  /// إعادة تطبيق DNS الأكسس لو ملف الإعداد موجود والقواعد وقعت
+  /// (ريستارت/إعادة تحميل فايروول) — زي إعادة تطبيق حدود السرعة.
+  Future<void> reapplyDns() async {
+    try {
+      final r = await _exec('/bin/sh', ['-c', 'head -1 /etc/a2r-dns.conf 2>/dev/null']);
+      final want = r.out.trim();
+      if (want.isEmpty || !isIpv4(want)) return;
+      if (await currentDns() == want) return;
+      AppLog.add('AP', '${cfg.name} dns reapply $want');
+      final res = await applyDns(want);
+      if (!res.ok) AppLog.add('AP', '${cfg.name} dns reapply ✗ ${res.msg}');
+    } catch (_) {}
   }
 
 
