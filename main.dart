@@ -2685,6 +2685,8 @@ class CastState extends ChangeNotifier {
   bool busy = false;
   // الافتراضي الطريقة القديمة G-MScreen (اختيار أحمد)، والجديدة DLNA بديل يبدّل بيه يدوي من «متقدم» واختياره بيتحفظ
   CastWay way = Store.p.getString('cast_way') == 'dlna' ? CastWay.dlna : CastWay.gm;
+  // اختيار إضافي (مش إجباري): تقليل دقة فيديو الموبايل لحد 720p قبل الإرسال للريسيفر
+  bool downscaleVideo = Store.p.getBool('cast_downscale') ?? false;
   int _gmMedia = 0;
   String _gmUrl = '';
   int _seq = 0;
@@ -2769,6 +2771,12 @@ class CastState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setDownscaleVideo(bool v) {
+    downscaleVideo = v;
+    Store.p.setBool('cast_downscale', v);
+    notifyListeners();
+  }
+
   void _note(String s) {
     note = s;
     AppLog.add('CAST', s);
@@ -2837,7 +2845,7 @@ class CastState extends ChangeNotifier {
       // نحوّله على الموبايل الأول لـ H.264 بحد أقصى 1080p
       var castFile = q.file;
       if (q.file != null && mimeOf(q.file!.path).startsWith('video')) {
-        castFile = await prepareCastVideo(q.file!, _note);
+        castFile = await prepareCastVideo(q.file!, _note, downscale: downscaleVideo);
         if (my != _seq) return;
       }
       final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.headers);
@@ -3307,6 +3315,14 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                         ? 'G-MScreen هي الافتراضي: الرابط بيروح للريسيفر على اتصال الريموت. DLNA بديل تبدّل بيه لو حبيت، واختيارك بيتحفظ.'
                         : 'DLNA البديل: تحويل أخف 720p وكاش ثابت عشان بداية أسرع ومن غير تقطيع. القديمة G-MScreen هي الافتراضي.',
                     style: const TextStyle(fontSize: 11, color: Colors.white60)),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('تقليل جودة الفيديو قبل الإرسال', style: TextStyle(fontSize: 12.5)),
+                subtitle: const Text('اختيار جديد ومش هو الافتراضي: فيديو الموبايل يتحوّل لحد 720p ويتثبت تدويره قبل ما يروح للريسيفر، عشان ما يقطعش.', style: TextStyle(fontSize: 11, color: Colors.white60)),
+                value: cs.downscaleVideo,
+                onChanged: cs.setDownscaleVideo,
               ),
                   ],
                 ),
@@ -22121,15 +22137,21 @@ Future<File> prepareCastImage(File f, {int max = 1920}) async {
   throw StateError('مقدرتش أحوّل الصورة لـ JPEG (نوعها: ${extOf(f.path) ?? '؟'})');
 }
 
-/// الريسيفرات القديمة (زي Salik H1) بتعرض H.264 لحد 1080p/30fps بس؛ غير كده الصوت يشتغل والصورة لا
-bool castVideoNeedsConvert(String codec, int w, int h, double fps) {
+/// الريسيفرات القديمة (زي Salik H1) بتعرض H.264 لحد 1080p/30fps بس؛ غير كده الصوت يشتغل والصورة لا.
+/// [downscale] اختيار أحمد الإضافي (مش إجباري): يقلل لحد 720p، ويثبت التدوير جوه الصورة،
+/// ويخفف المعدل العالي اللي بيقطع على الواي فاي.
+bool castVideoNeedsConvert(String codec, int w, int h, double fps,
+    {bool downscale = false, int rotation = 0, int bitrate = 0}) {
   final longSide = w > h ? w : h;
   final shortSide = w > h ? h : w;
-  return codec != 'video/avc' || longSide > 1920 || shortSide > 1080 || fps > 31;
+  if (codec != 'video/avc' || longSide > 1920 || shortSide > 1080 || fps > 31) return true;
+  if (!downscale) return false;
+  return longSide > 1280 || shortSide > 720 || rotation % 360 != 0 || bitrate > 4000000;
 }
 
-/// يجهّز فيديو الموبايل للريسيفر: لو صيغته مش هتتعرض صورة، يحوّله H.264 ≤1080p (كاش لنفس الملف)
-Future<File> prepareCastVideo(File f, void Function(String) note) async {
+/// يجهّز فيديو الموبايل للريسيفر: لو صيغته مش هتتعرض صورة يحوّله H.264،
+/// ولو اختيار تقليل الدقة شغال يحوّله لحد 720p مع تثبيت التدوير (كاش لنفس الملف)
+Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscale = false}) async {
   try {
     final info = await Native.videoInfo(f.path);
     if (info == null) return f;
@@ -22137,8 +22159,10 @@ Future<File> prepareCastVideo(File f, void Function(String) note) async {
     final w = (info['w'] as num?)?.toInt() ?? 0;
     final h = (info['h'] as num?)?.toInt() ?? 0;
     final fps = (info['fps'] as num?)?.toDouble() ?? 0;
-    AppLog.add('CAST', 'فيديو ${f.uri.pathSegments.last}: $codec ${w}x$h ${fps.toStringAsFixed(0)}fps');
-    if (!castVideoNeedsConvert(codec, w, h, fps)) return f;
+    final rotation = (info['rotation'] as num?)?.toInt() ?? 0;
+    final bitrate = (info['bitrate'] as num?)?.toInt() ?? 0;
+    AppLog.add('CAST', 'فيديو ${f.uri.pathSegments.last}: $codec ${w}x$h ${fps.toStringAsFixed(0)}fps دوران $rotation معدل $bitrate تقليل ${downscale ? 'شغال' : 'مقفول'}');
+    if (!castVideoNeedsConvert(codec, w, h, fps, downscale: downscale, rotation: rotation, bitrate: bitrate)) return f;
     final st = await f.stat();
     final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/cast_vid'); // كاش ثابت: المؤقت كان بيتمسح فالتحويل بيتعاد كل مرة
     await dir.create(recursive: true);
@@ -22147,7 +22171,9 @@ Future<File> prepareCastVideo(File f, void Function(String) note) async {
       AppLog.add('CAST', 'الفيديو المحوّل جاهز من الكاش — من غير تحويل');
       return out;
     }
-    note('الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
+    note(downscale
+        ? 'بقلل جودة الفيديو لحد 720p وبثبت تدويره قبل الإرسال للريسيفر، استنى شوية…'
+        : 'الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
     final ok = await Native.convertVideo(f.path, out.path);
     AppLog.add('CAST', 'تحويل الفيديو ${ok ? 'تمام ${fmtBytes(await out.length())}' : 'فشل'}');
     if (ok) return out;
