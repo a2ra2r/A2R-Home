@@ -32997,6 +32997,42 @@ done
 exit 0
 ''';
 
+
+/// سكربت DNS الأكسس (pure): يوجّه طلبات DNS متصلين الأكسس للعنوان
+/// المختار بس، من غير لمس DNS الراوتر الأساسي. ملف الإعداد فاضي = إلغاء.
+String apDnsScriptText() => r"""#!/bin/sh
+CONF=/etc/a2r-dns.conf
+DNS1=""
+[ -f "$CONF" ] && DNS1=$(head -1 "$CONF" | tr -d ' \r')
+iptables -t nat -N A2R_DNS 2>/dev/null
+iptables -t nat -F A2R_DNS
+iptables -t nat -C PREROUTING -j A2R_DNS 2>/dev/null || iptables -t nat -I PREROUTING -j A2R_DNS
+if [ -n "$DNS1" ]; then
+  iptables -t nat -A A2R_DNS -p udp --dport 53 ! -d "$DNS1" -j DNAT --to-destination "$DNS1:53" || exit 4
+  iptables -t nat -A A2R_DNS -p tcp --dport 53 ! -d "$DNS1" -j DNAT --to-destination "$DNS1:53" || exit 4
+  echo "A2R_DNS_ON $DNS1"
+else
+  echo "A2R_DNS_OFF"
+fi
+exit 0
+""";
+
+String apDnsRcLocal(String existing) {
+  const begin = '# A2R-DNS-BEGIN';
+  const end = '# A2R-DNS-END';
+  var body = existing;
+  final b = body.indexOf(begin);
+  final e = body.indexOf(end);
+  if (b >= 0 && e > b) body = body.substring(0, b) + body.substring(e + end.length);
+  body = body.trimRight();
+  const block = '$begin\n/usr/sbin/a2r-dns >/dev/null 2>&1\n$end';
+  if (body.endsWith('exit 0')) {
+    body = body.substring(0, body.length - 'exit 0'.length).trimRight();
+    return '$body\n$block\nexit 0\n';
+  }
+  return '${body.isEmpty ? '#!/bin/sh' : body}\n$block\nexit 0\n';
+}
+
 /// rc.local مع خطاف رجوع القواعد بعد الريستارت (pure) — بلوك واحد بس،
 /// وبيتحط قبل exit 0 لو موجودة، وباقي الملف زي ما هو.
 String speedRcLocal(String existing) {
@@ -33752,6 +33788,51 @@ class OwrtAp {
     ApStore.setSpeedOf(cfg.id, {for (final l in merged) l.mac: l});
     final r = await applySpeed(merged);
     if (!r.ok) AppLog.add('AP', '${cfg.name} speed reapply ✗ ${r.msg}');
+  }
+
+
+  /// DNS الأكسس لوحده: توجيه DNS متصلين المكان ده للعنوان المختار،
+  /// محفوظ على الجهاز ويرجع بعد الريستارت، وقراية راجعة للتأكيد.
+  /// dns1 فاضية = إلغاء ورجوع لـ DNS الراوتر الأساسي.
+  Future<({bool ok, String msg})> applyDns(String dns1) async {
+    try {
+      await _writeFile('/etc/a2r-dns.conf', dns1.isEmpty ? '' : '$dns1\n');
+      await _writeFile('/usr/sbin/a2r-dns', apDnsScriptText());
+      try {
+        final rc = await _call('file', 'read', {'path': '/etc/rc.local'}) as Map?;
+        await _writeFile('/etc/rc.local', apDnsRcLocal('${rc?['data'] ?? ''}'));
+      } catch (_) {
+        await _writeFile('/etc/rc.local', apDnsRcLocal(''));
+      }
+      await _exec('/bin/chmod', ['+x', '/usr/sbin/a2r-dns', '/etc/rc.local']);
+      final run = await _exec('/bin/sh', ['-c', '/usr/sbin/a2r-dns 2>&1']);
+      AppLog.add('AP', '${cfg.name} dns apply ${dns1.isEmpty ? 'off' : dns1} → code=${run.code} ${run.out.trim()} ${run.err.trim()}');
+      if (run.code != 0) {
+        return (ok: false, msg: 'الأكسس رفض قواعد الـ DNS (كود ${run.code}) — ابعتلي السجل');
+      }
+      final st = await _exec('/bin/sh', ['-c', 'iptables -t nat -S A2R_DNS 2>/dev/null']);
+      final on = st.out.contains('DNAT') && (dns1.isEmpty || st.out.contains(dns1));
+      AppLog.add('AP', '${cfg.name} dns verify on=$on');
+      if (dns1.isEmpty) {
+        return on
+            ? (ok: false, msg: 'لسه فيه قواعد DNS على ${cfg.name} — ابعتلي السجل')
+            : (ok: true, msg: 'رجع DNS ${cfg.name} لـ DNS الراوتر الأساسي ✓');
+      }
+      return on
+          ? (ok: true, msg: 'اتطبق DNS $dns1 على متصلين ${cfg.name} بس ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
+          : (ok: false, msg: 'اتبعت الـ DNS لـ${cfg.name} بس لما قريت تاني مش متأكد إنه شغال — ابعتلي السجل');
+    } catch (e) {
+      return (ok: false, msg: '${cfg.name} مردّش: ${_clean(e)}');
+    }
+  }
+
+  Future<String> currentDns() async {
+    try {
+      final r = await _exec('/bin/sh', ['-c', 'cat /etc/a2r-dns.conf 2>/dev/null | head -1']);
+      return r.out.trim();
+    } catch (_) {
+      return '';
+    }
   }
 
 
@@ -35374,6 +35455,59 @@ class _TotoPageState extends State<TotoPage> {
             : 'اتبعت، بس لما قريت تاني: الجهاز ${listed ? 'لسه' : 'مش'} في القايمة والوضع ${after?.modeAr ?? '؟'} — ابعتلي «شارك صفحات الجهاز»';
       });
 
+
+  // DNS الأكسس OpenWrt لوحده غير الراوتر الأساسي
+  Future<void> _owrtDns() async {
+    final cur = await owrt!.currentDns();
+    if (!mounted) return;
+    final pick = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) {
+        final p1 = TextEditingController();
+        return SafeArea(
+          child: Padding(
+            padding: EdgeInsets.only(bottom: MediaQuery.of(c).viewInsets.bottom),
+            child: ListView(shrinkWrap: true, padding: const EdgeInsets.all(12), children: [
+              Text(cur.isEmpty ? 'DNS الأكسس دلوقتي: زي الراوتر الأساسي' : 'DNS الأكسس دلوقتي: $cur',
+                  textDirection: TextDirection.ltr, textAlign: TextAlign.right, style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 6),
+              const Text('ده بيأثر على اللي متصلين بالأكسس ده بس، والراوتر الأساسي وباقي البيت زي ما هم.',
+                  style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+              for (final x in kDnsPresets)
+                ListTile(
+                  dense: true,
+                  title: Text(x.name),
+                  subtitle: Text(x.primary, textDirection: TextDirection.ltr, textAlign: TextAlign.right),
+                  onTap: () => Navigator.pop(c, x.primary),
+                ),
+              Row(children: [
+                Expanded(child: TextField(controller: p1, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'DNS'))),
+                const SizedBox(width: 8),
+                FilledButton(onPressed: () => Navigator.pop(c, p1.text.trim()), child: const Text('طبّق')),
+              ]),
+              if (cur.isNotEmpty)
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.undo_rounded),
+                  label: const Text('ارجع لـ DNS الراوتر الأساسي'),
+                  onPressed: () => Navigator.pop(c, ''),
+                ),
+            ]),
+          ),
+        );
+      },
+    );
+    if (pick == null) return;
+    if (pick.isNotEmpty && !isIpv4(pick)) {
+      if (mounted) toast(context, 'اكتب عنوان صحيح زي 8.8.8.8');
+      return;
+    }
+    await _run('بغيّر DNS الأكسس…', () async {
+      final r = await owrt!.applyDns(pick);
+      status = r.msg;
+    });
+  }
+
   // fix19: DNS الأكسس (تعديل DNS بس من فورم صفحة LAN Settings)
   Future<void> _dns() async {
     final d = findTotoDnsForm(dev!.forms, dev!.pages);
@@ -35952,7 +36086,7 @@ class _TotoPageState extends State<TotoPage> {
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _ssid, icon: const Icon(Icons.wifi_rounded), label: const Text('اسم الواي فاي')),
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _key, icon: const Icon(Icons.key_rounded), label: const Text('باسورد الواي فاي')),
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _reboot, icon: const Icon(Icons.restart_alt_rounded), label: const Text('ريستارت')),
-            OutlinedButton.icon(onPressed: busy || dev == null ? null : _dns, icon: const Icon(Icons.dns_rounded), label: const Text('DNS الأكسس')),
+            OutlinedButton.icon(onPressed: busy || (dev == null && owrt == null) ? null : (owrt != null ? _owrtDns : _dns), icon: const Icon(Icons.dns_rounded), label: const Text('DNS الأكسس')),
             if (widget.router != null)
               OutlinedButton.icon(
                 onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => RouterDnsPage(router: widget.router!))),
