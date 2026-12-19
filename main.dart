@@ -35814,24 +35814,70 @@ class _TotoPageState extends State<TotoPage> {
 
 
 
-  /// اختيار أجهزة القايمة البيضاء: بحث في الموجودين في الشبكة واختيار
-  /// منهم، أو كتابة MAC يدويًا (أحمد 2026-12-19).
-  Future<Set<String>?> _whitelistPick(Set<String> initial) async {
+  /// اختيار أجهزة القايمة البيضاء: الموجودين في الشبكة دلوقتي بس
+  /// (متصلين الأكسس + اللي الراوتر شايفهم حاليًا) بأسمائهم، وموبايل
+  /// أحمد مرة واحدة بالماك اللي واصل بيه فعلًا — من غير ماكات قديمة/
+  /// وهمية من الأسماء المحفوظة (أحمد 2026-12-19: «الماكات دي مش موجودة»).
+  /// الكتابة اليدوية MAC/آي بي لسه موجودة لجهاز مش باين دلوقتي.
+  Future<Set<String>?> _whitelistPick(Set<String> initial, {bool preserveAbsent = false}) async {
+    final mine = _myMacs.map(normMac).where((m) => m.length == 17).toSet();
+    final myIp = net?.ip ?? '';
+    final apNow = [for (final c in clients) if (c.page != 'lan' && normMac(c.mac).length == 17) c];
+    final hostsNow = [for (final h in widget.hosts) if (h.miss == 0 && normMac(h.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(h.mac))) h];
+    // ماك موبايلي اللي واصل بيه فعلًا دلوقتي (على الأكسس أولًا)
+    String? phoneMac;
+    for (final c in apNow) {
+      if (myIp.isNotEmpty && c.ip == myIp) { phoneMac = normMac(c.mac); break; }
+    }
+    phoneMac ??= apNow.where((c) => mine.contains(normMac(c.mac))).map((c) => normMac(c.mac)).firstOrNull;
+    phoneMac ??= hostsNow.where((h) => myIp.isNotEmpty && h.ip == myIp).map((h) => normMac(h.mac)).firstOrNull;
+
+    String nameFor(String mac, String ip, String raw, LanHost? host) {
+      final custom = Store.deviceNames[mac] ?? (ip.isEmpty ? null : Store.deviceNames[ip]);
+      final known = (custom != null && custom.trim().isNotEmpty)
+          ? custom.trim()
+          : (raw.isNotEmpty && totoGoodName(raw)
+              ? raw
+              : (ApStore.allClientNames[mac] ?? TotoStore.clientNames[mac] ??
+                  receiverLabelFor(ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp)));
+      if (mac == phoneMac) {
+        final meName = (known != null && known.isNotEmpty) ? known : (host != null && !isBadHostName(host.name) ? host.name : '');
+        return meLabel(meName);
+      }
+      if (host != null) return widget.labelOf(host);
+      return (known != null && known.isNotEmpty) ? known : '(اسم مش معروف)';
+    }
+
     final cand = <String, String>{};
-    for (final c in clients) {
-      if (c.page != 'lan') cand[c.mac] = c.name.isNotEmpty ? c.name : (ApStore.allClientNames[c.mac] ?? c.mac);
+    final candSub = <String, String>{};
+    final seenIps = <String>{};
+    void addCand(String mac, String ip, String raw, LanHost? host, bool onAp) {
+      mac = normMac(mac);
+      if (mac.length != 17 || cand.containsKey(mac) || TotoStore.knownApMacs.contains(mac)) return;
+      // موبايلي مرة واحدة: أي ماك تاني بتاعه (قديم/عشوائي) ما يبانش
+      if (phoneMac != null && mac != phoneMac && (mine.contains(mac) || (myIp.isNotEmpty && ip == myIp))) return;
+      // نفس الجهاز باين مرتين (أكسس + راوتر) أو ماكين مربوطين «نفس الجهاز»
+      if (ip.isNotEmpty && seenIps.contains(ip)) return;
+      if (cand.keys.any((k) => DevAlias.expand([k]).contains(mac))) return;
+      cand[mac] = nameFor(mac, ip, raw, host);
+      candSub[mac] = onAp ? 'متصل بالأكسس دلوقتي' : 'موجود في الشبكة دلوقتي';
+      if (ip.isNotEmpty) seenIps.add(ip);
     }
-    for (final h in widget.hosts) {
-      final m = normMac(h.mac);
-      if (m.length == 17 && !TotoStore.knownApMacs.contains(m)) cand.putIfAbsent(m, () => widget.labelOf(h));
+
+    for (final c in apNow) {
+      addCand(c.mac, c.ip, c.name, hostsNow.where((h) => normMac(h.mac) == normMac(c.mac) || (c.ip.isNotEmpty && h.ip == c.ip)).firstOrNull, true);
     }
-    for (final e in ApStore.allClientNames.entries) {
-      if (normMac(e.key).length == 17) cand.putIfAbsent(normMac(e.key), () => e.value);
+    for (final h in hostsNow) {
+      addCand(h.mac, h.ip, h.name, h, false);
     }
-    for (final m in initial) {
-      cand.putIfAbsent(m, () => ApStore.allClientNames[m] ?? m);
-    }
-    final sel = {...initial};
+    final initialN = initial.map(normMac).where((m) => m.length == 17).toSet();
+    final sel = <String>{for (final m in initialN) if (cand.containsKey(m)) m};
+    if (phoneMac != null && initialN.any(mine.contains)) sel.add(phoneMac);
+    // تعديل قايمة مفعّلة: اللي فيها ومش متصل دلوقتي يضل زي ما هو (مش باين)
+    final hidden = preserveAbsent
+        ? initialN.where((m) => !cand.containsKey(m) && !(phoneMac != null && mine.contains(m))).toSet()
+        : <String>{};
+    sel.addAll(hidden);
     final searchC = TextEditingController();
     final manualC = TextEditingController();
     var query = '';
@@ -35847,8 +35893,11 @@ class _TotoPageState extends State<TotoPage> {
             content: SizedBox(
               width: double.maxFinite,
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const Text('ابحث في الموجودين في الشبكة وعلّم على المسموح، أو اكتب MAC جهاز يدويًا وضيفه. موبايلك لازم يبقى متعلّم عليه عشان ما تتقفلش برا.',
+                const Text('دول الموجودين في الشبكة دلوقتي. علّم على المسموح، أو اكتب MAC جهاز يدويًا وضيفه. موبايلك لازم يبقى متعلّم عليه عشان ما تتقفلش برا.',
                     style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+                if (hidden.isNotEmpty)
+                  Text('وفيه ${hidden.length} جهاز في القايمة مش متصل دلوقتي، هيضلوا فيها زي ما هم.',
+                      style: const TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
                 const SizedBox(height: 8),
                 TextField(
                   controller: searchC,
@@ -35871,7 +35920,7 @@ class _TotoPageState extends State<TotoPage> {
                       if (m.length != 17 && isIpv4(manualC.text.trim())) {
                         // كتب آي بي: نلاقي الماك بتاعه من الشبكة (متصلين الأكسس/الراوتر)
                         final ip = manualC.text.trim();
-                        m = clients.where((c) => c.ip == ip).map((c) => c.mac).firstOrNull ??
+                        m = clients.where((c) => c.ip == ip).map((c) => normMac(c.mac)).firstOrNull ??
                             widget.hosts.where((h) => h.ip == ip && normMac(h.mac).length == 17).map((h) => normMac(h.mac)).firstOrNull ??
                             '';
                         if (m.length != 17) {
@@ -35883,9 +35932,18 @@ class _TotoPageState extends State<TotoPage> {
                         setD(() => manualErr = 'اكتب MAC كامل أو آي بي جهاز متصل بالشبكة');
                         return;
                       }
+                      if (phoneMac != null && m != phoneMac && mine.contains(m)) {
+                        setD(() => manualErr = 'ده ماك قديم لموبايلك — موبايلك موجود في القايمة بالماك اللي واصل بيه دلوقتي');
+                        return;
+                      }
                       setD(() {
                         manualErr = '';
-                        cand.putIfAbsent(m, () => ApStore.allClientNames[m] ?? m);
+                        if (!cand.containsKey(m)) {
+                          final host = hostsNow.where((h) => normMac(h.mac) == m).firstOrNull;
+                          final cl = apNow.where((c) => normMac(c.mac) == m).firstOrNull;
+                          cand[m] = nameFor(m, cl?.ip ?? host?.ip ?? '', cl?.name ?? host?.name ?? '', host);
+                          candSub[m] = cl != null ? 'متصل بالأكسس دلوقتي' : (host != null ? 'موجود في الشبكة دلوقتي' : 'اتضاف يدويًا');
+                        }
                         sel.add(m);
                         manualC.clear();
                         query = '';
@@ -35906,7 +35964,7 @@ class _TotoPageState extends State<TotoPage> {
                               contentPadding: EdgeInsets.zero,
                               value: sel.contains(e.key),
                               title: Text(e.value, overflow: TextOverflow.ellipsis),
-                              subtitle: Text('${e.key}${clients.any((c) => c.mac == e.key) ? ' • متصل دلوقتي' : ''}${_myMacs.map(normMac).contains(e.key) ? ' • الموبايل ده' : ''}',
+                              subtitle: Text('${e.key} • ${candSub[e.key] ?? ''}${e.key == phoneMac ? ' • الموبايل ده' : ''}',
                                   style: const TextStyle(fontSize: 11)),
                               onChanged: (v) => setD(() => v == true ? sel.add(e.key) : sel.remove(e.key)),
                             ),
@@ -35939,7 +35997,8 @@ class _TotoPageState extends State<TotoPage> {
     }
     final initial = <String>{
       for (final c in clients) if (c.page != 'lan') c.mac,
-      ..._myMacs.map(normMac),
+      // موبايلي: علامة واحدة بس، والاختيار بيحوّلها لماكه الحالي
+      if (_myMacs.isNotEmpty) _myMacs.map(normMac).first,
     };
     final sel = await _whitelistPick(initial);
     if (sel == null || !mounted) return;
@@ -35954,7 +36013,7 @@ class _TotoPageState extends State<TotoPage> {
   Future<void> _whitelistAdd() async {
     if (owrt == null) return;
     final cur = {for (final f in owrt!.ifaces) ...f.maclist};
-    final sel = await _whitelistPick(cur);
+    final sel = await _whitelistPick(cur, preserveAbsent: true);
     if (sel == null || !mounted) return;
     await _run('بحدّث القايمة البيضاء…', () async {
       final r = await owrt!.applyWhitelist(true, sel.toList(), myMacs: _myMacs);
