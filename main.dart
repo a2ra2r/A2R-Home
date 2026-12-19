@@ -36184,21 +36184,27 @@ class _TotoPageState extends State<TotoPage> {
     // 2026-12-01: الجهاز على الراوتر بأي MAC بتاعه (اتربطوا) — بس مش بـ MAC الأكسس
     final macs = DevAlias.expand([c.mac]);
     final z = widget.hosts.where((h) => h.mac.isNotEmpty && macs.contains(normMac(h.mac)) && !TotoStore.knownApMacs.contains(normMac(h.mac))).firstOrNull ??
-        // MACs مش متطابقة (راندوم/اتغيّر): نفس العنوان = نفس الجهاز
-        widget.hosts.where((h) => c.ip.isNotEmpty && h.ip == c.ip && !TotoStore.knownApMacs.contains(normMac(h.mac))).firstOrNull;
+        // MACs مش متطابقة (راندوم/اتغيّر): نفس العنوان = نفس الجهاز،
+        // حتى لو الراوتر شايفه بـ MAC الأكسس المشترك — الاسم منه برضو
+        widget.hosts.where((h) => c.ip.isNotEmpty && h.ip == c.ip).firstOrNull;
     final inList = acl?.has(c.mac) ?? false;
     // fix19: الشارة حسب الوضع: «مسموح» في وضع Allow، «محظور» في وضع Deny بس
     if (acl != null) blocked = (acl.mode == 'deny' && inList) || (acl.mode == 'allow' && !inList && acl.entries.isNotEmpty);
     final allowed = acl?.mode == 'allow' && inList;
     final me = _isMe(c);
-    final base = z != null
-        ? widget.labelOf(z)
-        : (c.name.isNotEmpty
+    final custom = Store.deviceNames[c.mac] ?? (c.ip.isEmpty ? null : Store.deviceNames[c.ip]);
+    final known = (custom != null && custom.trim().isNotEmpty)
+        ? custom.trim()
+        : (c.name.isNotEmpty && totoGoodName(c.name)
             ? c.name
             : (ApStore.allClientNames[c.mac] ?? TotoStore.clientNames[c.mac] ??
-                // رسيفر معروف على العنوان ده؟ (نفس كشف الرسيفر بتاع صفحة الشبكة)
-                (receiverLabelFor(c.ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp) ?? '(اسم مش معروف)')));
-    final name = me ? meLabel(z == null ? base : (isBadHostName(z.name) ? c.name : z.name)) : base;
+                receiverLabelFor(c.ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp)));
+    final base = z != null ? widget.labelOf(z) : (known ?? '(اسم مش معروف)');
+    // الموبايل ده عمره ما يبقى «اسم مش معروف»: اسمه المعروف أو «الموبايل ده» بس
+    final meName = (known != null && known.isNotEmpty && known != '(اسم مش معروف)')
+        ? known
+        : (z != null && !isBadHostName(z.name) ? z.name : '');
+    final name = me ? meLabel(meName) : base;
     return ListTile(
       leading: Icon(blocked ? Icons.block_rounded : (me ? Icons.person_pin : Icons.devices_other_rounded), color: offline ? kMuted : (blocked ? kBad : kGold)),
       title: Row(children: [
@@ -36472,18 +36478,6 @@ class _TotoPageState extends State<TotoPage> {
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _key, icon: const Icon(Icons.key_rounded), label: const Text('باسورد الواي فاي')),
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _reboot, icon: const Icon(Icons.restart_alt_rounded), label: const Text('ريستارت')),
             OutlinedButton.icon(onPressed: busy || (dev == null && owrt == null) ? null : (owrt != null ? _owrtDns : _dns), icon: const Icon(Icons.dns_rounded), label: const Text('DNS الأكسس')),
-            if (widget.router != null)
-              OutlinedButton.icon(
-                onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => RouterDnsPage(router: widget.router!))),
-                icon: const Icon(Icons.dns_outlined),
-                label: const Text('DNS الراوتر (لكل البيت)'),
-              ),
-            if (widget.router != null)
-              OutlinedButton.icon(
-                onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => RouterBandwidthPage(router: widget.router!))),
-                icon: const Icon(Icons.speed_rounded),
-                label: const Text('حد السرعة (تجريبي)'),
-              ),
           ]),
           const Padding(
             padding: EdgeInsets.only(top: 8),
