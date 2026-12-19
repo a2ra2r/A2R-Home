@@ -35861,22 +35861,60 @@ class _TotoPageState extends State<TotoPage> {
       if (myIp.isNotEmpty && c.ip == myIp) { phoneMac = normMac(c.mac); break; }
     }
     phoneMac ??= apNow.where((c) => mine.contains(normMac(c.mac))).map((c) => normMac(c.mac)).firstOrNull;
+    // موبايلي على الأكسس بماك عشوائي مش معروف (جهاز واحد بس كده): هو ده
+    // ماكه اللي واصل بيه فعلًا، فيبان مرة واحدة باسمه بدل «اسم مش معروف»
+    // وصف تاني من الراوتر (أحمد 2026-12-19: «مش ظاهر الأسماء الصح»).
+    final guess = _meGuess;
+    if (guess != null) phoneMac = normMac(guess.mac);
     phoneMac ??= hostsNow.where((h) => myIp.isNotEmpty && h.ip == myIp).map((h) => normMac(h.mac)).firstOrNull;
 
     String nameFor(String mac, String ip, String raw, LanHost? host) {
-      final custom = Store.deviceNames[mac] ?? (ip.isEmpty ? null : Store.deviceNames[ip]);
-      final known = (custom != null && custom.trim().isNotEmpty)
-          ? custom.trim()
-          : (raw.isNotEmpty && totoGoodName(raw)
-              ? raw
-              : (ApStore.allClientNames[mac] ?? TotoStore.clientNames[mac] ??
-                  receiverLabelFor(ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp)));
+      // العنوان المعروف من قرايات الأكسس لو العميل جاي من غير عنوان
+      final knownIp = ip.isNotEmpty ? ip : (ApStore.ipsOf(cfg.id)[mac] ?? '');
+      final alias = DevAlias.expand([mac]);
+      String? pick(Iterable<String?> vs) {
+        for (final v in vs) {
+          if (v != null && v.trim().isNotEmpty && !v.contains('اسم مش معروف')) return v.trim();
+        }
+        return null;
+      }
+
+      // الاسم اللي سمّاه أحمد: بالماك أو ماك مربوط بيه أو بالعنوان
+      final custom = pick([
+        Store.deviceNames[mac],
+        for (final m in alias) Store.deviceNames[m],
+        if (knownIp.isNotEmpty) Store.deviceNames[knownIp],
+        if (knownIp.isNotEmpty) Store.deviceNames['ip:$knownIp'],
+      ]);
+      final hostLabel = host == null ? null : pick([widget.labelOf(host)]);
+      final known = pick([
+        custom,
+        hostLabel,
+        if (raw.isNotEmpty && totoGoodName(raw)) raw,
+        ApStore.allClientNames[mac],
+        for (final m in alias) ApStore.allClientNames[m],
+        DeviceHistory.all[mac]?.name,
+        for (final m in alias) DeviceHistory.all[m]?.name,
+        if (knownIp.isNotEmpty) DeviceHistory.all['ip:$knownIp']?.name,
+        NameCache.of(mac)?.name,
+        if (knownIp.isNotEmpty) NameCache.of('ip:$knownIp')?.name,
+        if (knownIp.isNotEmpty)
+          receiverLabelFor(knownIp, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp),
+      ]);
       if (mac == phoneMac) {
-        final meName = (known != null && known.isNotEmpty) ? known : (host != null && !isBadHostName(host.name) ? host.name : '');
+        // اسم موبايلي من صفّه في الراوتر/أسمائه المعروفة لو ماك الأكسس عشوائي
+        final meHost = hostsNow.where((h) => myIp.isNotEmpty && h.ip == myIp).firstOrNull;
+        final meName = pick([
+              known,
+              if (meHost != null) widget.labelOf(meHost),
+              for (final m in mine) Store.deviceNames[m],
+              for (final m in mine) DeviceHistory.all[m]?.name,
+              if (meHost != null && !isBadHostName(meHost.name)) meHost.name,
+            ]) ??
+            '';
         return meLabel(meName);
       }
-      if (host != null) return widget.labelOf(host);
-      return (known != null && known.isNotEmpty) ? known : '(اسم مش معروف)';
+      return known ?? '(اسم مش معروف)';
     }
 
     final cand = <String, String>{};
@@ -35896,7 +35934,9 @@ class _TotoPageState extends State<TotoPage> {
     }
 
     for (final c in apNow) {
-      addCand(c.mac, c.ip, c.name, hostsNow.where((h) => normMac(h.mac) == normMac(c.mac) || (c.ip.isNotEmpty && h.ip == c.ip)).firstOrNull, true);
+      final cIp = c.ip.isNotEmpty ? c.ip : (ApStore.ipsOf(cfg.id)[normMac(c.mac)] ?? '');
+      addCand(c.mac, cIp, c.name,
+          hostsNow.where((h) => normMac(h.mac) == normMac(c.mac) || DevAlias.expand([normMac(c.mac)]).contains(normMac(h.mac)) || (cIp.isNotEmpty && h.ip == cIp)).firstOrNull, true);
     }
     for (final h in hostsNow) {
       addCand(h.mac, h.ip, h.name, h, false);
