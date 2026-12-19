@@ -2687,6 +2687,8 @@ class CastState extends ChangeNotifier {
   CastWay way = Store.p.getString('cast_way') == 'dlna' ? CastWay.dlna : CastWay.gm;
   // اختيار إضافي (مش إجباري): تقليل دقة فيديو الموبايل لحد 720p قبل الإرسال للريسيفر
   bool downscaleVideo = Store.p.getBool('cast_downscale') ?? false;
+  // تدوير إضافي لفيديو الموبايل قبل الإرسال (0 = من غير تدوير، وهو الافتراضي)
+  int rotateVideo = const [0, 90, 180, 270].contains(Store.p.getInt('cast_rotate')) ? Store.p.getInt('cast_rotate')! : 0;
   int _gmMedia = 0;
   String _gmUrl = '';
   int _seq = 0;
@@ -2777,6 +2779,12 @@ class CastState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setRotateVideo(int v) {
+    rotateVideo = const [0, 90, 180, 270].contains(v) ? v : 0;
+    Store.p.setInt('cast_rotate', rotateVideo);
+    notifyListeners();
+  }
+
   void _note(String s) {
     note = s;
     AppLog.add('CAST', s);
@@ -2845,7 +2853,7 @@ class CastState extends ChangeNotifier {
       // نحوّله على الموبايل الأول لـ H.264 بحد أقصى 1080p
       var castFile = q.file;
       if (q.file != null && mimeOf(q.file!.path).startsWith('video')) {
-        castFile = await prepareCastVideo(q.file!, _note, downscale: downscaleVideo);
+        castFile = await prepareCastVideo(q.file!, _note, downscale: downscaleVideo, rotate: rotateVideo);
         if (my != _seq) return;
       }
       final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.headers);
@@ -3323,6 +3331,25 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                 subtitle: const Text('اختيار جديد ومش هو الافتراضي: فيديو الموبايل يتحوّل لحد 720p ويتثبت تدويره قبل ما يروح للريسيفر، عشان ما يقطعش.', style: TextStyle(fontSize: 11, color: Colors.white60)),
                 value: cs.downscaleVideo,
                 onChanged: cs.setDownscaleVideo,
+              ),
+              const Padding(
+                padding: EdgeInsets.only(top: 6, bottom: 4),
+                child: Text('تدوير الفيديو قبل الإرسال', style: TextStyle(fontSize: 12.5)),
+              ),
+              SizedBox(width: double.infinity, child: SegmentedButton<int>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(value: 0, label: Text('من غير', style: TextStyle(fontSize: 11.5))),
+                  ButtonSegment(value: 90, label: Text('يمين 90°', style: TextStyle(fontSize: 11.5))),
+                  ButtonSegment(value: 180, label: Text('180°', style: TextStyle(fontSize: 11.5))),
+                  ButtonSegment(value: 270, label: Text('شمال 90°', style: TextStyle(fontSize: 11.5))),
+                ],
+                selected: {cs.rotateVideo},
+                onSelectionChanged: (s) => cs.setRotateVideo(s.first),
+              )),
+              const Padding(
+                padding: EdgeInsets.only(top: 4),
+                child: Text('بيتطبق على فيديو الموبايل لما تشغّله للريسيفر، والتدوير بيتثبت جوه الصورة. الافتراضي «من غير».', style: TextStyle(fontSize: 11, color: Colors.white60)),
               ),
                   ],
                 ),
@@ -17193,10 +17220,10 @@ class Native {
     }
   }
 
-  /// تحويل فيديو لـ H.264 بحد أقصى 1920×1080 على الموبايل
-  static Future<bool> convertVideo(String src, String dst) async {
+  /// تحويل فيديو لـ H.264 على الموبايل، مع تدوير إضافي اختياري (0/90/180/270)
+  static Future<bool> convertVideo(String src, String dst, {int rotate = 0}) async {
     try {
-      return await _ch.invokeMethod('convertVideo', {'src': src, 'dst': dst}) == true;
+      return await _ch.invokeMethod('convertVideo', {'src': src, 'dst': dst, 'rotate': rotate}) == true;
     } catch (_) {
       return false;
     }
@@ -22141,9 +22168,10 @@ Future<File> prepareCastImage(File f, {int max = 1920}) async {
 /// [downscale] اختيار أحمد الإضافي (مش إجباري): يقلل لحد 720p، ويثبت التدوير جوه الصورة،
 /// ويخفف المعدل العالي اللي بيقطع على الواي فاي.
 bool castVideoNeedsConvert(String codec, int w, int h, double fps,
-    {bool downscale = false, int rotation = 0, int bitrate = 0}) {
+    {bool downscale = false, int rotation = 0, int bitrate = 0, int rotate = 0}) {
   final longSide = w > h ? w : h;
   final shortSide = w > h ? h : w;
+  if (rotate % 360 != 0) return true; // أحمد اختار تدوير: لازم تحويل عشان يتثبت جوه الصورة
   if (codec != 'video/avc' || longSide > 1920 || shortSide > 1080 || fps > 31) return true;
   if (!downscale) return false;
   return longSide > 1280 || shortSide > 720 || rotation % 360 != 0 || bitrate > 4000000;
@@ -22151,7 +22179,7 @@ bool castVideoNeedsConvert(String codec, int w, int h, double fps,
 
 /// يجهّز فيديو الموبايل للريسيفر: لو صيغته مش هتتعرض صورة يحوّله H.264،
 /// ولو اختيار تقليل الدقة شغال يحوّله لحد 720p مع تثبيت التدوير (كاش لنفس الملف)
-Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscale = false}) async {
+Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscale = false, int rotate = 0}) async {
   try {
     final info = await Native.videoInfo(f.path);
     if (info == null) return f;
@@ -22161,20 +22189,22 @@ Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscal
     final fps = (info['fps'] as num?)?.toDouble() ?? 0;
     final rotation = (info['rotation'] as num?)?.toInt() ?? 0;
     final bitrate = (info['bitrate'] as num?)?.toInt() ?? 0;
-    AppLog.add('CAST', 'فيديو ${f.uri.pathSegments.last}: $codec ${w}x$h ${fps.toStringAsFixed(0)}fps دوران $rotation معدل $bitrate تقليل ${downscale ? 'شغال' : 'مقفول'}');
-    if (!castVideoNeedsConvert(codec, w, h, fps, downscale: downscale, rotation: rotation, bitrate: bitrate)) return f;
+    AppLog.add('CAST', 'فيديو ${f.uri.pathSegments.last}: $codec ${w}x$h ${fps.toStringAsFixed(0)}fps دوران $rotation تدوير مختار $rotate معدل $bitrate تقليل ${downscale ? 'شغال' : 'مقفول'}');
+    if (!castVideoNeedsConvert(codec, w, h, fps, downscale: downscale, rotation: rotation, bitrate: bitrate, rotate: rotate)) return f;
     final st = await f.stat();
     final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/cast_vid'); // كاش ثابت: المؤقت كان بيتمسح فالتحويل بيتعاد كل مرة
     await dir.create(recursive: true);
-    final out = File('${dir.path}/vid2_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}').substring(0, 16)}.mp4');
+    final out = File('${dir.path}/vid2_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}${rotate == 0 ? '' : '|r$rotate'}').substring(0, 16)}.mp4');
     if (await out.exists() && await out.length() > 0) {
       AppLog.add('CAST', 'الفيديو المحوّل جاهز من الكاش — من غير تحويل');
       return out;
     }
-    note(downscale
-        ? 'بقلل جودة الفيديو لحد 720p وبثبت تدويره قبل الإرسال للريسيفر، استنى شوية…'
-        : 'الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
-    final ok = await Native.convertVideo(f.path, out.path);
+    note(rotate % 360 != 0
+        ? 'بدوّر الفيديو ${rotate == 90 ? 'يمين 90°' : rotate == 270 ? 'شمال 90°' : '180°'} وبثبته جوه الصورة قبل الإرسال للريسيفر، استنى شوية…'
+        : downscale
+            ? 'بقلل جودة الفيديو لحد 720p وبثبت تدويره قبل الإرسال للريسيفر، استنى شوية…'
+            : 'الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
+    final ok = await Native.convertVideo(f.path, out.path, rotate: rotate);
     AppLog.add('CAST', 'تحويل الفيديو ${ok ? 'تمام ${fmtBytes(await out.length())}' : 'فشل'}');
     if (ok) return out;
     note('مقدرتش أحوّل الفيديو — هجرّب الأصلي، ممكن يطلع صوت من غير صورة');
