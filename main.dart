@@ -32867,13 +32867,18 @@ String speedMbpsAr(int kbit) {
 String speedAr(ApSpeed l) => 'تنزيل ${speedMbpsAr(l.downKbit)} • رفع ${speedMbpsAr(l.upKbit)}';
 
 /// ملف القواعد اللي بيتحفظ على الأكسس (pure): سطر لكل جهاز
-String speedConfText(List<ApSpeed> limits) => [
-      for (final l in limits)
-        if (l.mac == 'AP' && (l.downKbit > 0 || l.upKbit > 0)) 'AP 0.0.0.0 ${l.downKbit} ${l.upKbit}',
-      for (final l in limits)
-        if (normMac(l.mac).length == 17 && isIpv4(l.ip) && (l.downKbit > 0 || l.upKbit > 0))
-          '${normMac(l.mac)} ${l.ip} ${l.downKbit} ${l.upKbit}',
-    ].join('\n');
+String speedConfText(List<ApSpeed> limits) {
+  final lines = [
+    for (final l in limits)
+      if (l.mac == 'AP' && (l.downKbit > 0 || l.upKbit > 0)) 'AP 0.0.0.0 ${l.downKbit} ${l.upKbit}',
+    for (final l in limits)
+      if (normMac(l.mac).length == 17 && isIpv4(l.ip) && (l.downKbit > 0 || l.upKbit > 0))
+        '${normMac(l.mac)} ${l.ip} ${l.downKbit} ${l.upKbit}',
+  ];
+  // سطر أخير إجباري: من غيره حلقة read على الجهاز بتتخطى آخر حد (لو حد
+  // واحد بس، مفيش أي قاعدة بتتنفذ — ده كان سبب فشل حد موبايل أحمد).
+  return lines.isEmpty ? '' : '${lines.join('\n')}\n';
+}
 
 List<ApSpeed> speedParseConf(String text) {
   final out = <ApSpeed>[];
@@ -32941,6 +32946,8 @@ for d in $devs $updev; do
   tc qdisc del dev "$d" ingress 2>/dev/null
 done
 [ -s "$CONF" ] || exit 0
+# ملف قديم من غير سطر أخير: حلقة read بتتخطى آخر حد، فبنكمّله
+[ -n "$(tail -c 1 "$CONF")" ] && echo >> "$CONF"
 anydown=$(awk '$1!="AP" && $3>0 {print 1; exit}' "$CONF")
 if [ -n "$anydown" ] && [ -z "$devs" ]; then echo "A2RFAIL: no broadcast interface found"; exit 4; fi
 # الرفع بتشكيل HTB على خروج واجهة الاتصال بالرئيسية (src الجهاز) —
