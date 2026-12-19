@@ -32941,6 +32941,8 @@ for d in $devs $updev; do
   tc qdisc del dev "$d" ingress 2>/dev/null
 done
 [ -s "$CONF" ] || exit 0
+anydown=$(awk '$1!="AP" && $3>0 {print 1; exit}' "$CONF")
+if [ -n "$anydown" ] && [ -z "$devs" ]; then echo "A2RFAIL: no broadcast interface found"; exit 4; fi
 # الرفع بتشكيل HTB على خروج واجهة الاتصال بالرئيسية (src الجهاز) —
 # من غير police/ingress خالص، لأن وحدة act_police مش موجودة على صورة
 # tiny دي وكانت هي سبب رفض القواعد. التنزيل HTB على خروج البث (dst).
@@ -32948,37 +32950,39 @@ apdown=$(awk '$1=="AP" {print $3; exit}' "$CONF")
 apup=$(awk '$1=="AP" {print $4; exit}' "$CONF")
 anyup=$(awk '$1!="AP" && $4>0 {print 1; exit}' "$CONF")
 if [ -n "$updev" ] && { [ "${apup:-0}" -gt 0 ] 2>/dev/null || [ -n "$anyup" ]; }; then
-  cap=${apup:-0}; [ "$cap" -gt 0 ] 2>/dev/null || cap=1000000
+  cap=${apup:-0}; [ "$cap" -gt 0 ] 2>/dev/null || cap=100000
   run tc qdisc add dev "$updev" root handle 6: htb default 999
   run tc class add dev "$updev" parent 6: classid 6:1 htb rate "${cap}kbit" ceil "${cap}kbit" burst 15k cburst 15k
   run tc class add dev "$updev" parent 6:1 classid 6:999 htb rate "${cap}kbit" ceil "${cap}kbit" burst 15k cburst 15k
   i=100
   while read mac ip down up; do
     [ -n "$mac" ] && [ "$mac" != "AP" ] || continue
-    rip=$(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1; exit}' /proc/net/arp)
-    [ -n "$rip" ] && ip="$rip"
     case "$ip" in *[!0-9.]*) continue;; esac
     if [ "$up" -gt 0 ] 2>/dev/null; then
       run tc class add dev "$updev" parent 6:1 classid "6:$i" htb rate "${up}kbit" ceil "${up}kbit" burst 15k cburst 15k
-      run tc filter add dev "$updev" parent 6: protocol ip prio 1 u32 match ip src "$ip/32" flowid "6:$i"
+      for aip in $ip $(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1}' /proc/net/arp); do
+        tc filter add dev "$updev" parent 6: protocol ip prio 1 u32 match ip src "$aip/32" flowid "6:$i" 2>/dev/null
+        echo "A2R_UP $mac $aip ${up}kbit"
+      done
     fi
     i=$((i + 1))
   done < "$CONF"
 fi
 for d in $devs; do
-  dcap=${apdown:-0}; [ "$dcap" -gt 0 ] 2>/dev/null || dcap=1000000
+  dcap=${apdown:-0}; [ "$dcap" -gt 0 ] 2>/dev/null || dcap=100000
   run tc qdisc add dev "$d" root handle 5: htb default 999
   run tc class add dev "$d" parent 5: classid 5:1 htb rate "${dcap}kbit" ceil "${dcap}kbit" burst 15k cburst 15k
   run tc class add dev "$d" parent 5:1 classid 5:999 htb rate "${dcap}kbit" ceil "${dcap}kbit" burst 15k cburst 15k
   i=100
   while read mac ip down up; do
     [ -n "$mac" ] && [ "$mac" != "AP" ] || continue
-    rip=$(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1; exit}' /proc/net/arp)
-    [ -n "$rip" ] && ip="$rip"
     case "$ip" in *[!0-9.]*) continue;; esac
     if [ "$down" -gt 0 ] 2>/dev/null; then
       run tc class add dev "$d" parent 5:1 classid "5:$i" htb rate "${down}kbit" ceil "${down}kbit" burst 15k cburst 15k
-      run tc filter add dev "$d" parent 5: protocol ip prio 1 u32 match ip dst "$ip/32" flowid "5:$i"
+      for aip in $ip $(awk -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" 'tolower($4)==m {print $1}' /proc/net/arp); do
+        tc filter add dev "$d" parent 5: protocol ip prio 1 u32 match ip dst "$aip/32" flowid "5:$i" 2>/dev/null
+        echo "A2R_DOWN $mac $aip ${down}kbit"
+      done
     fi
     i=$((i + 1))
   done < "$CONF"
@@ -33715,7 +33719,14 @@ class OwrtAp {
       }
       if (limits.isEmpty) return (ok: true, msg: 'اتشال تحديد السرعة من ${cfg.name} ✓ والقواعد اتنضفت');
       final st = await _exec('/usr/sbin/a2r-speed', ['status']);
-      final good = speedVerify(st.out, limits);
+      // التحقق بالمعدل بس كان بيعدّي من جهة الرفع لو التنزيل ما اتطبقش —
+      // لازم سطر التنفيذ نفسه يأكد كل اتجاه لكل جهاز.
+      var good = speedVerify(st.out, limits);
+      for (final l in limits) {
+        if (l.mac == 'AP') continue;
+        if (l.downKbit > 0 && !run.out.contains('A2R_DOWN ${normMac(l.mac)}')) good = false;
+        if (l.upKbit > 0 && !run.out.contains('A2R_UP ${normMac(l.mac)}')) good = false;
+      }
       AppLog.add('AP', '${cfg.name} speed verify=$good ${st.out.split('\n').firstOrNull ?? ''}');
       return good
           ? (ok: true, msg: 'اتطبق تحديد السرعة على ${cfg.name} ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
