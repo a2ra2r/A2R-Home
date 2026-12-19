@@ -656,8 +656,9 @@ jobs:
                       "convertVideo" -> {
                           val src = call.argument<String>("src") ?: ""
                           val dst = call.argument<String>("dst") ?: ""
+                          val rotate = call.argument<Int>("rotate") ?: 0
                           Thread {
-                              val ok = try { CastTranscoder.convert(src, dst) } catch (e: Throwable) { false }
+                              val ok = try { CastTranscoder.convert(src, dst, rotate) } catch (e: Throwable) { false }
                               Handler(Looper.getMainLooper()).post { result.success(ok) }
                           }.start()
                       }
@@ -1193,7 +1194,7 @@ jobs:
            * الريسيفرات القديمة (Salik H1) بتشغّل صوت HEVC/4K من غير صورة، فالتحويل بيحصل على الموبايل قبل الكاست.
            */
           object CastTranscoder {
-              fun convert(src: String, dst: String): Boolean {
+              fun convert(src: String, dst: String, extraRotation: Int = 0): Boolean {
                   val ex = MediaExtractor()
                   val audioEx = MediaExtractor()
                   var decoder: MediaCodec? = null
@@ -1229,6 +1230,8 @@ jobs:
                           rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                           r.release()
                       } catch (_: Throwable) {}
+                      // تدوير أحمد المختار بيتركب فوق تدوير الملف الأصلي ويتثبت جوه الصورة
+                      rotation = ((rotation + extraRotation) % 360 + 360) % 360
                       // تصغير لحد 1280×720: أسرع تحويل وأخف على واي فاي الريسيفر (1080p بمعدل عالي كان بيقطّع)
                       val scale = minOf(1.0, 1280.0 / maxOf(inW, inH), 720.0 / minOf(inW, inH))
                       var codedW = maxOf(2, (inW * scale).toInt() / 2 * 2)
