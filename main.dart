@@ -32762,6 +32762,40 @@ bool? owrtBlocked(List<({String sec, String ssid, String macfilter, List<String>
   };
 }
 
+
+/// سكربت إعادة تحميل الواي فاي بعد كتابة maclist (pure — عليه اختبارات).
+/// 2026-12-19 (لوج أحمد): «nohup: not found» على صورة OpenWrt tiny فإعادة
+/// التحميل المنفصلة ما اشتغلتش أصلًا والجهاز فضل متصل رغم كتابة maclist.
+/// مفيش nohup هنا خالص: السكربت بيتكتب ملف وبيتشغّل منفصل بـsetsid لو
+/// موجودة، وإلا subshell في الخلفية مع إعادة توجيه (BusyBox sh بيدعمها).
+/// الحظر: فصل فوري (deny_acl + deauthenticate + station del) قبل إعادة
+/// التحميل وبعدها، عشان الجهاز يفصل حتى لو إعادة التحميل اتأخرت.
+/// فك الحظر: شيل من deny_acl الأول وبعدين إعادة تحميل.
+String owrtReloadScript(String mac, bool block) {
+  final m = normMac(mac);
+  final kick = 'for i in /sys/class/net/wlan*; do n=\${i##*/}; '
+      'hostapd_cli -i "\$n" deny_acl ${block ? 'ADD_MAC' : 'DEL_MAC'} $m >/dev/null 2>&1; '
+      '${block ? 'hostapd_cli -i "\$n" deauthenticate $m >/dev/null 2>&1; iw dev "\$n" station del $m 2>/dev/null; ' : ''}'
+      'done';
+  return [
+    '#!/bin/sh',
+    'echo A2R_RELOAD_START >>/tmp/a2r-block.log',
+    kick,
+    '/sbin/wifi reload >>/tmp/a2r-block.log 2>&1',
+    'sleep 3',
+    kick,
+    'echo A2R_BLOCK_DONE >>/tmp/a2r-block.log',
+    '',
+  ].join('\n');
+}
+
+/// أمر تشغيل سكربت منفصل من غير nohup (pure — عليه اختبارات):
+/// setsid لو موجودة على الجهاز، وإلا subshell خلفية بإعادة توجيه كاملة
+/// فالشل الأب يخرج فورًا والسكربت يكمّل بعد فصل الواي فاي.
+String owrtDetachCmd(String scriptPath) =>
+    'if command -v setsid >/dev/null 2>&1; then setsid /bin/sh $scriptPath </dev/null >/dev/null 2>&1 & '
+    'else ( /bin/sh $scriptPath </dev/null >/dev/null 2>&1 & ); fi; echo A2R_STARTED';
+
 /// أنهي أكسس الجهاز وراه؟ من قوايم عملاء كل أكسس (pure). بيرجّع id الأكسس أو ''.
 String apOfClient(String mac, Map<String, Set<String>> clientsByAp) {
   final m = normMac(mac);
@@ -33881,6 +33915,9 @@ class OwrtAp {
     if (block && myMacs.map(normMac).contains(m)) {
       return (ok: false, msg: 'ده الموبايل اللي التطبيق شغال عليه — مش هحظره');
     }
+    if (block && TotoStore.knownApMacs.map(normMac).contains(m)) {
+      return (ok: false, msg: 'ده MAC أكسس مشترك — مش هحظره، الحظر على الـ MAC الحقيقي للجهاز بس');
+    }
     try {
       // 2026-12-19: الحظر مكانش بيأثر — uci set بقايمة عبر LuCI RPC وwifi reload
       // من غير فحص كود الخروج ممكن يعدّوا شكليًا وhostapd ما يطبّقش. دلوقتي
@@ -33930,10 +33967,17 @@ class OwrtAp {
       if (run.code != 0 || !run.out.contains('A2R_UCI_OK')) {
         return (ok: false, msg: '${cfg.name} رفض كتابة الحظر (كود ${run.code}) — ابعتلي السجل');
       }
-      final reload = block
-          ? '/sbin/wifi reload >/dev/null 2>&1; sleep 3; for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i \"\$n\" deny_acl ADD_MAC $m >/dev/null 2>&1; hostapd_cli -i \"\$n\" deauthenticate $m >/dev/null 2>&1; iw dev \"\$n\" station del $m 2>/dev/null; done; echo A2R_BLOCK_DONE >>/tmp/a2r-block.log'
-          : 'for i in /sys/class/net/wlan*; do n=\${i##*/}; hostapd_cli -i \"\$n\" deny_acl DEL_MAC $m >/dev/null 2>&1; done; /sbin/wifi reload >/dev/null 2>&1; echo A2R_BLOCK_DONE >>/tmp/a2r-block.log';
-      await _exec('/bin/sh', ['-c', 'nohup /bin/sh -c ${_shq(reload)} >/dev/null 2>&1 & echo A2R_STARTED']);
+      // 2026-12-19: nohup مش موجودة على صورة tiny («nohup: not found» في
+      // لوج أحمد) فإعادة التحميل ما بدأتش والجهاز فضل متصل. دلوقتي
+      // السكربت ملف وبيتشغّل منفصل بـsetsid/subshell، وبنتأكد إنه بدأ
+      // فعلًا قبل ما نستنى القراية الراجعة — نفس الإصلاح للحظر والفك.
+      await _writeFile('/tmp/a2r-block.log', '');
+      await _writeFile('/tmp/a2r-block-reload.sh', owrtReloadScript(m, block));
+      final started = await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-block-reload.sh')]);
+      AppLog.add('AP', '${cfg.name} ${block ? 'block' : 'unblock'} reload start code=${started.code} ${started.out.trim()} ${started.err.trim()}');
+      if (!started.out.contains('A2R_STARTED')) {
+        return (ok: false, msg: 'اتكتب ${block ? 'الحظر' : 'فك الحظر'} على ${cfg.name} بس إعادة تحميل الواي فاي مبدأتش — ابعتلي السجل');
+      }
       var readOk = false;
       for (var i = 0; i < 5 && !readOk; i++) {
         await Future.delayed(Duration(seconds: i == 0 ? 7 : 4));
@@ -33951,10 +33995,12 @@ class OwrtAp {
       } catch (_) {}
       final now = blocked(m);
       var stillOn = block && clients.any((c) => normMac(c.mac) == m);
-      if (stillOn) {
+      // النجاح ما يظهرش غير والجهاز مش باين متصل فعلًا: إعادة قراية لحد 3 مرات
+      for (var i = 0; stillOn && i < 3; i++) {
         await Future.delayed(const Duration(seconds: 5));
         try { await read(); } catch (_) {}
         stillOn = clients.any((c) => normMac(c.mac) == m);
+        AppLog.add('AP', '${cfg.name} تأكد فصل ${i + 1}: stillOn=$stillOn');
       }
       final good = now == block && !stillOn;
       AppLog.add('AP', '${cfg.name} بعد القراية: blocked=$now stillOn=$stillOn → ${good ? 'تمام' : 'مش متأكد'}');
@@ -39567,7 +39613,7 @@ String linkErrAr(String e) {
 /// يدمج سحبة جديدة مع اللي متخزن: الأيام والتطبيقات بتتبدل باليوم، المواقع بتتجمع من غير تكرار، وبنمسح الأقدم من 62 يوم
 Map<String, dynamic> linkMerge(Map<String, dynamic>? old, Map<String, dynamic> fresh, DateTime now) {
   final out = Map<String, dynamic>.from(old ?? const {});
-  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind', 'rules_h']) {
+  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind', 'rules_h', 'speedLimitOn', 'downMbps', 'upMbps', 'speedVpnOn']) {
     if (fresh.containsKey(k)) out[k] = fresh[k];
   }
   final cut = dayKey(now.subtract(const Duration(days: kLinkKeepDays)));
@@ -39885,6 +39931,7 @@ class LinkStore {
     await Store.p.remove('link_seen_$id');
     await LinkCut.forget(id);
     await BlockStore.forget(id);
+    await LinkSpeedStore.forget(id);
   }
 
   /// v1.2: يوم بداية الباقة لكل الأجهزة (1 = أول الشهر)
@@ -40207,6 +40254,12 @@ class LinkUsage {
         await BlockStore.pushIfNeeded(d, reported: fresh.containsKey('rules_h') ? '${fresh['rules_h']}' : null).timeout(const Duration(seconds: 8));
       } catch (e) {
         AppLog.add('BLOCK', '${d.name}: $e');
+      }
+      // حد سرعة Link (2026-12-19): لو أحمد ظبطه للجهاز ده ولسه ما اتأكدش، يتبعت مع السحبة
+      try {
+        await LinkSpeedStore.pushIfNeeded(d, reported: fresh).timeout(const Duration(seconds: 8));
+      } catch (e) {
+        AppLog.add('LINKSPEED', '${d.name}: $e');
       }
     }
     final m = linkMerge(old, fresh, DateTime.now());
@@ -41058,6 +41111,175 @@ List<NetRow> netRowsSorted(List<NetRow> rows) {
   return out;
 }
 
+
+// ---------------- حد سرعة جهاز Link (2026-12-19) ----------------
+// أحمد وافق: VPN محلي اختياري في Link، مقفول افتراضيًا، بيتفعّل من Home
+// للجهاز اللي يختاره بس. Home ما بيبعتش أي حاجة غير لما أحمد يظبط الحد
+// بنفسه للجهاز ده؛ من غير ظبط = مقفول ومفيش أي طلب بيتبعت.
+// البروتوكول (نفس قناة الاقتران الحالية: HTTP + X-A2R-Token، endpoint جديد
+// منفصل عن /rules عشان قواعد الحظر وبصمتها ما تتلمسش):
+//   POST /speedlimit  {"speedLimitOn": bool, "downMbps": num, "upMbps": num, "t": ms}
+//     → رد Link: {"ok": true, "speedLimitOn": bool, "downMbps": num,
+//                  "upMbps": num, "speedVpnOn": bool}
+//   GET /usage بيضمّن نفس الحقول الأربعة (الحالة الفعلية على الجهاز).
+// downMbps/upMbps بالميجابت/ثانية، 0 = من غير حد في الاتجاه ده.
+// speedVpnOn = الـVPN المحلي شغال فعليًا دلوقتي على الجهاز.
+// Link قديم من غير الـendpoint بيرد no_route → Home يقول حدّث Link،
+// ومش بيكرر المحاولة غير لما أحمد يغيّر الظبط.
+
+/// ظبط حد سرعة Link (pure — عليه اختبارات)
+typedef LinkSpeedCfg = ({bool on, double downMbps, double upMbps});
+
+/// رقم ميجا من خانة (pure): فاضي/غلط = 0، وبيتقص على 0..1000
+double linkMbpsParse(String v) {
+  final x = double.tryParse(v.trim().replaceAll(',', '.')) ?? 0;
+  if (x.isNaN || x.isInfinite || x < 0) return 0;
+  return x > 1000 ? 1000 : x;
+}
+
+/// رفض ظبط غلط قبل ما يتبعت (pure)
+String? linkSpeedRefuse(LinkSpeedCfg c) {
+  if (c.downMbps < 0 || c.upMbps < 0 || c.downMbps > 1000 || c.upMbps > 1000) return 'الرقم برا المسموح (0 لـ1000 ميجا)';
+  if (c.on && c.downMbps <= 0 && c.upMbps <= 0) return 'حط رقم تنزيل أو رفع على الأقل، أو اقفل الحد';
+  return null;
+}
+
+/// بصمة الظبط للمقارنة مع تأكيد الجهاز (pure)
+String linkSpeedSig(LinkSpeedCfg c) {
+  String n(double x) => x == x.roundToDouble() ? '${x.toInt()}' : '$x';
+  return '${c.on ? 1 : 0}|${n(c.downMbps)}|${n(c.upMbps)}';
+}
+
+/// اللي بيتبعت لـ Link على POST /speedlimit (pure)
+Map<String, dynamic> linkSpeedPayload(LinkSpeedCfg c, int nowMs) =>
+    {'speedLimitOn': c.on, 'downMbps': c.downMbps, 'upMbps': c.upMbps, 't': nowMs};
+
+/// الحالة الراجعة من Link (رد /speedlimit أو حقول /usage) — null لو الحقول مش موجودة (pure)
+({LinkSpeedCfg cfg, bool vpnOn})? linkSpeedReported(Map? m) {
+  if (m == null || !m.containsKey('speedLimitOn')) return null;
+  double numOf(Object? v) => v is num ? v.toDouble() : linkMbpsParse('${v ?? ''}');
+  return (
+    cfg: (on: m['speedLimitOn'] == true, downMbps: numOf(m['downMbps']), upMbps: numOf(m['upMbps'])),
+    vpnOn: m['speedVpnOn'] == true,
+  );
+}
+
+/// حالة الحد للعرض: off = مقفول ومش مطلوب • ok = الجهاز أكّد • wait = مستني الجهاز • old = Link قديم (pure)
+String linkSpeedStatus({required LinkSpeedCfg? want, required String ackSig, required String oldSig}) {
+  if (want == null) return 'off';
+  final sig = linkSpeedSig(want);
+  if (ackSig == sig) return want.on ? 'ok' : 'off';
+  if (oldSig == sig) return 'old';
+  return 'wait';
+}
+
+/// وصف الحد بالعربي (pure)
+String linkSpeedAr(LinkSpeedCfg c) {
+  if (!c.on) return 'مقفول';
+  String n(double x) => x == x.roundToDouble() ? '${x.toInt()}' : '$x';
+  final parts = [
+    if (c.downMbps > 0) 'تنزيل ${n(c.downMbps)} ميجا',
+    if (c.upMbps > 0) 'رفع ${n(c.upMbps)} ميجا',
+  ];
+  return parts.isEmpty ? 'شغّال من غير أرقام' : parts.join(' • ');
+}
+
+class LinkSpeedStore {
+  /// الظبط اللي أحمد اختاره للجهاز ده — null = عمره ما ظبطه (مقفول، ومفيش حاجة بتتبعت)
+  static LinkSpeedCfg? want(String id) {
+    final raw = Store.p.getString('link_speed_$id');
+    if (raw == null) return null;
+    try {
+      final m = jsonDecode(raw) as Map;
+      return (on: m['on'] == true, downMbps: (m['d'] as num?)?.toDouble() ?? 0, upMbps: (m['u'] as num?)?.toDouble() ?? 0);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> setWant(String id, LinkSpeedCfg c) =>
+      Store.p.setString('link_speed_$id', jsonEncode({'on': c.on, 'd': c.downMbps, 'u': c.upMbps}));
+
+  /// آخر بصمة الجهاز أكّدها + هل الـVPN شغال فعليًا عنده
+  static String ackSig(String id) => Store.p.getString('link_speed_ack_$id') ?? '';
+  static bool vpnOn(String id) => Store.p.getBool('link_speed_vpn_$id') ?? false;
+  static String oldSig(String id) => Store.p.getString('link_speed_old_$id') ?? '';
+
+  static Future<void> _setAck(String id, LinkSpeedCfg c, bool vpn) async {
+    await Store.p.setString('link_speed_ack_$id', linkSpeedSig(c));
+    await Store.p.setBool('link_speed_vpn_$id', vpn);
+    await Store.p.remove('link_speed_old_$id');
+  }
+
+  static Future<void> forget(String id) async {
+    for (final k in ['link_speed_$id', 'link_speed_ack_$id', 'link_speed_vpn_$id', 'link_speed_old_$id']) {
+      await Store.p.remove(k);
+    }
+  }
+
+  static String statusOf(String id) => linkSpeedStatus(want: want(id), ackSig: ackSig(id), oldSig: oldSig(id));
+
+  /// يبعت الظبط لو الجهاز لسه ما أكّدوش. reported = رد /usage الأخير لو فيه.
+  /// بيرجع: ok / wait / old / off (مفيش ظبط أصلًا)
+  static Future<String> pushIfNeeded(LinkDev d, {Map? reported}) async {
+    if (d.kind != 'link') return 'off';
+    final w = want(d.id);
+    if (w == null) return 'off';
+    final rep = linkSpeedReported(reported);
+    if (rep != null && linkSpeedSig(rep.cfg) == linkSpeedSig(w)) {
+      await _setAck(d.id, rep.cfg, rep.vpnOn);
+      return 'ok';
+    }
+    if (statusOf(d.id) == 'ok') return 'ok';
+    if (oldSig(d.id) == linkSpeedSig(w)) return 'old'; // Link قديم: مش هنزنّ عليه غير لما الظبط يتغير
+    try {
+      return await _send(d, w);
+    } catch (e) {
+      final k = linkConnErrKind(e);
+      if (k == 'old') {
+        await Store.p.setString('link_speed_old_${d.id}', linkSpeedSig(w));
+        AppLog.add('LINKSPEED', '${d.name}: Link قديم — حد السرعة محتاج تحديث Link');
+        return 'old';
+      }
+      if (k == 'unreach') {
+        final d2 = await LinkFind.relocate(d);
+        if (d2 != null) {
+          try {
+            return await _send(d2, w);
+          } catch (e2) {
+            AppLog.add('LINKSPEED', '${d.name}: مقدرتش أبعت حد السرعة على العنوان الجديد — $e2');
+            return 'wait';
+          }
+        }
+      }
+      AppLog.add('LINKSPEED', '${d.name}: مقدرتش أبعت حد السرعة — $e');
+      return 'wait';
+    }
+  }
+
+  static Future<String> _send(LinkDev d, LinkSpeedCfg w) async {
+    final c = LinkClient(d.host, port: d.port, token: d.token);
+    try {
+      final r = await c.speedLimit(linkSpeedPayload(w, DateTime.now().millisecondsSinceEpoch));
+      final rep = linkSpeedReported(r);
+      if (rep != null && linkSpeedSig(rep.cfg) == linkSpeedSig(w)) {
+        await _setAck(d.id, rep.cfg, rep.vpnOn);
+        AppLog.add('LINKSPEED', '${d.name}: حد السرعة اتأكد (${linkSpeedAr(w)}) vpn=${rep.vpnOn}');
+        return 'ok';
+      }
+      AppLog.add('LINKSPEED', '${d.name}: رد حد السرعة مش مطابق للظبط — مستني تأكيد');
+      return 'wait';
+    } finally {
+      c.close();
+    }
+  }
+}
+
+extension LinkClientSpeed on LinkClient {
+  Future<Map<String, dynamic>> speedLimit(Map<String, dynamic> payload) =>
+      _json('POST', '/speedlimit', json: payload, timeout: const Duration(seconds: 8));
+}
+
 class LinkUsagePage extends StatefulWidget {
   const LinkUsagePage({super.key});
   @override
@@ -41598,7 +41820,109 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     }
   }
 
+  /// حد سرعة الجهاز نفسه من Link (VPN محلي اختياري، مقفول افتراضيًا)
+  Future<void> _speedLimit() async {
+    final cur = LinkSpeedStore.want(d.id) ?? (on: false, downMbps: 0.0, upMbps: 0.0);
+    var on = cur.on;
+    final downC = TextEditingController(text: cur.downMbps > 0 ? '${cur.downMbps}' : '');
+    final upC = TextEditingController(text: cur.upMbps > 0 ? '${cur.upMbps}' : '');
+    final r = await showDialog<LinkSpeedCfg>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, ss) => AlertDialog(
+          title: Text('حد سرعة ${d.name}'),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              SwitchListTile(contentPadding: EdgeInsets.zero, value: on, onChanged: (v) => ss(() => on = v), title: const Text('تفعيل حد السرعة على الجهاز ده')),
+              TextField(
+                controller: downC,
+                enabled: on,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(labelText: 'سرعة التنزيل (ميجا)', hintText: 'سيبها فاضية = من غير حد'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: upC,
+                enabled: on,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(labelText: 'سرعة الرفع (ميجا)', hintText: 'سيبها فاضية = من غير حد'),
+              ),
+              const SizedBox(height: 8),
+              const Text('اختصارات: ميجا • كيلوبت (بتكتب الرقم في الخانتين وتقدر تعدّله)', style: TextStyle(color: kMuted, fontSize: 12)),
+              const SizedBox(height: 6),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                for (final p in kBwPresets)
+                  ActionChip(
+                    label: Text('${p.$1} • ${p.$2}'),
+                    onPressed: on
+                        ? () {
+                            downC.text = p.$1;
+                            upC.text = p.$1;
+                          }
+                        : null,
+                  ),
+              ]),
+              const SizedBox(height: 8),
+              const Text(
+                  'الحد بيتنفذ جوه الجهاز نفسه بـ VPN محلي في A2R Link (مقفول افتراضيًا ومبيشتغلش غير للجهاز اللي تفعّله هنا). أول مرة ممكن الجهاز يطلب موافقة على الـ VPN — وافق عليها على الجهاز نفسه. لو Link على الجهاز قديم هيظهر هنا إنه محتاج تحديث.',
+                  style: TextStyle(color: kMuted, fontSize: 12.5, height: 1.5)),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, (on: on, downMbps: linkMbpsParse(downC.text), upMbps: linkMbpsParse(upC.text))),
+                child: const Text('حفظ وإرسال')),
+          ],
+        ),
+      ),
+    );
+    downC.dispose();
+    upC.dispose();
+    if (r == null || !mounted) return;
+    final refuse = linkSpeedRefuse(r);
+    if (refuse != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(refuse)));
+      return;
+    }
+    await LinkSpeedStore.setWant(d.id, r);
+    setState(() => busy = true);
+    final st = await LinkSpeedStore.pushIfNeeded(d).catchError((e) => 'wait');
+    if (!mounted) return;
+    setState(() => busy = false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(switch (st) {
+      'ok' => r.on ? 'اتطبق حد السرعة على ${d.name} ✓ (${linkSpeedAr(r)})' : 'اتقفل حد السرعة على ${d.name} ✓',
+      'old' => 'A2R Link على ${d.name} قديم — حدّثه عشان حد السرعة يشتغل (الظبط محفوظ وهيتبعت بعد التحديث)',
+      _ => 'الظبط اتحفظ وهيتبعت لـ${d.name} أول ما يرد على الشبكة',
+    })));
+  }
+
+  Widget _speedCard() {
+    final w = LinkSpeedStore.want(d.id);
+    final st = LinkSpeedStore.statusOf(d.id);
+    final rep = linkSpeedReported(snap);
+    final line = switch (st) {
+      'ok' => 'شغّال على الجهاز ✓ ${linkSpeedAr(w!)}${LinkSpeedStore.vpnOn(d.id) ? ' • الـ VPN المحلي شغال' : ''}',
+      'old' => 'مستني تحديث A2R Link على الجهاز — الظبط محفوظ (${linkSpeedAr(w!)})',
+      'wait' => 'مستني الجهاز يرد — الظبط محفوظ (${linkSpeedAr(w!)}) وهيتبعت أول ما يبان',
+      _ => rep != null && rep.cfg.on ? 'الجهاز بيقول الحد شغّال عنده (${linkSpeedAr(rep.cfg)})' : 'مقفول — دوس علشان تفعّله للجهاز ده بس',
+    };
+    return Card(
+      child: ListTile(
+        leading: const Icon(Icons.speed_rounded, color: kGold),
+        title: const Text('حد سرعة الجهاز (Link)'),
+        subtitle: Text(line, style: const TextStyle(height: 1.4)),
+        trailing: const Icon(Icons.chevron_left_rounded),
+        onTap: busy ? null : _speedLimit,
+      ),
+    );
+  }
+
   Future<void> _menu(String v) async {
+    if (v == 'speed') return _speedLimit();
     if (v == 'limit') return _limit();
     if (v == 'restore') {
       setState(() => busy = true);
@@ -41671,6 +41995,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
           IconButton(onPressed: busy ? null : _refresh, icon: busy ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.refresh_rounded)),
           PopupMenuButton<String>(onSelected: _menu, itemBuilder: (_) => [
                 const PopupMenuItem(value: 'limit', child: Text('الحد الشهري + تنبيه + قطع')),
+                if (!pc) const PopupMenuItem(value: 'speed', child: Text('حد سرعة الجهاز (Link)')),
                 if (LinkCut.isCut(d.id)) const PopupMenuItem(value: 'restore', child: Text('رجّع النت')),
                 const PopupMenuItem(value: 'rename', child: Text('غيّر الاسم')),
                 PopupMenuItem(value: 'remove', child: Text(pc ? 'امسح البيانات المحفوظة' : 'امسح الجهاز')),
@@ -41685,6 +42010,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                     padding: const EdgeInsets.all(10),
                     child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}\nافتح A2R Link على الجهاز ده وفعّلها تاني — من غيرها ${perm?['usage'] == false ? 'تفاصيل التطبيقات ووقت الشاشة' : 'المواقع'} مش هتتسجل.',
                         style: const TextStyle(height: 1.5)))),
+          if (!pc) _speedCard(),
           if (snap == null && !busy) EmptyState(icon: Icons.insights_rounded, title: 'لسه مفيش بيانات', hint: 'الجهاز لازم يكون على واي فاي البيت وA2R Link شغال عليه', action: OutlinedButton.icon(onPressed: _refresh, icon: const Icon(Icons.refresh_rounded), label: const Text('اسحب البيانات دلوقتي'))),
           if (snap != null) ...[
             Card(
