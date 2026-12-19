@@ -1,5 +1,6 @@
 // A2R Home — تطبيق 3 في 1: الشبكة + الكاست + الريسيفر
 // ملف واحد (build.yml بينقله لـ lib/main.dart). المصادر في README.md.
+// إعادة بناء بعد فشل بيئة البناء (429 من مستودع المكتبات) — الكود نفسه عدّى الفحص.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
