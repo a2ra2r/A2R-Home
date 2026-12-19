@@ -33272,6 +33272,12 @@ class ApStore {
     if (i < 0) {
       save([...l, cfg]);
     } else {
+      // نسخة قديمة من المكان (قراية خلفية مثلًا) عمرها ما ترجّع اسم أحمد
+      // سمّاه بنفسه للاسم التلقائي
+      if (!l[i].nameAuto && cfg.nameAuto) {
+        cfg.name = l[i].name;
+        cfg.nameAuto = false;
+      }
       l[i] = cfg;
       save(l);
     }
@@ -35119,6 +35125,18 @@ class TotoPage extends StatefulWidget {
 class _TotoPageState extends State<TotoPage> {
   late final ipC = TextEditingController(text: widget.cfg.ip);
   late final nameC = TextEditingController(text: widget.cfg.name);
+  final nameFocus = FocusNode();
+
+  /// تغيير اسم المكان بيتحفظ وانت بتكتب، مش بس بزر الإدخال في الكيبورد —
+  /// قبل كده لو كتبت الاسم وطلعت من الخانة من غير إدخال كان بيضيع ويرجع
+  /// للاسم التلقائي.
+  void _saveName(String v) {
+    final n = v.trim();
+    if (n.isEmpty || (n == cfg.name && !cfg.nameAuto)) return;
+    cfg.name = n;
+    cfg.nameAuto = false; // تعديل أحمد يتحفظ ومحدش يكتب فوقه
+    ApStore.update(cfg);
+  }
   ApCfg get cfg => widget.cfg;
   TotoDevice? dev;
   OwrtAp? owrt;
@@ -35329,7 +35347,7 @@ class _TotoPageState extends State<TotoPage> {
     if (owrt != null) {
       await owrt!.read();
       clients = owrt!.clients;
-      nameC.text = ApStore.byId(cfg.id)?.name ?? cfg.name;
+      if (!nameFocus.hasFocus) nameC.text = ApStore.byId(cfg.id)?.name ?? cfg.name;
       info = [
         MapEntry('النوع', 'OpenWrt'),
         MapEntry('عنوان الأكسس', cfg.ip),
@@ -35387,7 +35405,7 @@ class _TotoPageState extends State<TotoPage> {
     row('الموديل', modelVal);
     if (modelVal.isNotEmpty) {
       ApStore.applyDiscoveredName(cfg.id, modelVal);
-      nameC.text = ApStore.byId(cfg.id)?.name ?? cfg.name;
+      if (!nameFocus.hasFocus) nameC.text = ApStore.byId(cfg.id)?.name ?? cfg.name;
     }
     row('الفيرموير', totoFirstMatch([
       for (final e in d.pages.entries)
@@ -36394,13 +36412,12 @@ class _TotoPageState extends State<TotoPage> {
           Expanded(
             child: TextField(
               controller: nameC,
-              decoration: const InputDecoration(labelText: 'اسم المكان', hintText: 'بيتسمى من الجهاز نفسه لو واضح'),
+              focusNode: nameFocus,
+              decoration: const InputDecoration(labelText: 'اسم المكان', hintText: 'اكتب الاسم وهيتحفظ على طول'),
+              onChanged: _saveName,
               onSubmitted: (v) {
-                final n = v.trim();
-                if (n.isEmpty) return;
-                cfg.name = n;
-                cfg.nameAuto = false; // تعديل أحمد يتحفظ ومحدش يكتب فوقه
-                ApStore.update(cfg);
+                _saveName(v);
+                if (v.trim().isEmpty) return;
                 setState(() {});
                 toast(context, 'اتحفظ اسم المكان ✓');
               },
