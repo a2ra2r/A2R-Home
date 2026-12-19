@@ -916,6 +916,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   String filter = 'all';
   int lastUpdate = 0;
   String totoMsg = '';
+  bool _apReadOnce = false; // قراية الأكسس من البداية مرة على الأقل
   bool scanning = false;
   double progress = 0;
   Timer? auto;
@@ -1133,6 +1134,12 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
 
   Future<void> refresh({bool quiet = false}) async {
     final before = hosts.keys.toSet();
+    // متصلين الأكسس يبانوا من البداية من غير ما يدخل مكانه الأول:
+    // أول تحديث في الجلسة بيقرا الأكسس غصبًا (مش بيستنى 4 دقايق ولا الراوتر)
+    if (!_apReadOnce && ApStore.list.any((a) => a.ip.isNotEmpty)) {
+      _apReadOnce = true;
+      totoMsg = (await totoQuickRead(force: true).catchError((e) => '$e')) ?? '';
+    }
     if (router != null) {
       try {
         if (!await router!.isLoggedIn()) {
@@ -33565,54 +33572,40 @@ class OwrtAp {
         AppLog.add('AP', '${cfg.name} iwinfo $dev ✗ $e');
       }
     }
-    // أجهزة الكبل (LAN) في الأكسس: من جدول ARP بتاعه — مش عملاء واي فاي،
-    // فمش بيظهروا في iwinfo. بنستبعد الأكسس نفسه والبوابة الرئيسية.
+    // أجهزة الكبل (LAN) الحقيقية دلوقتي بس: جدول ARP والجسر بيحتفظوا
+    // بأجهزة مشيت من زمان، فدول مش دليل وجود لوحدهم. الجهاز يتحسب
+    // متصل كبل لو على واجهة كبل في جدول الجسر وآخر نشاط له قريب
+    // (ageing صغير)، أو عنوانه REACHABLE في جدول الجيران.
     try {
       var gwIp = '';
       try {
         final r = await _exec('/bin/sh', ['-c', 'ip route show default 2>/dev/null | head -1']);
         gwIp = RegExp(r'via (\d+\.\d+\.\d+\.\d+)').firstMatch(r.out)?.group(1) ?? '';
       } catch (_) {}
-      final f = await _call('file', 'read', {'path': '/proc/net/arp'});
-      for (final line in '${(f as Map?)?['data'] ?? ''}'.split('\n').skip(1)) {
-        final parts = line.trim().split(RegExp(r'\s+'));
-        if (parts.length < 6) continue;
-        final ip = parts[0], flags = parts[2], mac = normMac(parts[3]);
-        if (!isIpv4(ip) || mac.length != 17 || flags == '0x0') continue;
-        if (ip == cfg.ip || ip == gwIp || !seen.add(mac)) continue;
-        out.add(TotoClient(mac)
-          ..ip = ip
-          ..name = nameOf[mac] ?? ''
-          ..page = 'lan'
-          ..extra = 'متوصل بكبل LAN في الأكسس');
-      }
-      // جدول الجسر كمان: جهاز الكبل بيبان فيه حتى لو سطر ARP ناقص/قديم.
-      // الجهاز المطفي مش هيبان في أي جدول — ده طبيعي مش فشل قراية.
+      final gwMac = ipOf.entries.where((e) => e.value == gwIp).map((e) => e.key).toSet();
+      final selfMacs = ipOf.entries.where((e) => e.value == cfg.ip).map((e) => e.key).toSet();
+      // آخر نشاط من brctl: العمود الأخير ageing بالثواني
+      final ageOf = <String, double>{};
       try {
-        final gwMac = ipOf.entries.where((e) => e.value == gwIp).map((e) => e.key).toSet();
-        final selfMacs = ipOf.entries.where((e) => e.value == cfg.ip).map((e) => e.key).toSet();
         final b = await _exec('/bin/sh', ['-c', 'brctl showmacs br-lan 2>/dev/null']);
         for (final line in b.out.split('\n').skip(1)) {
           final parts = line.trim().split(RegExp(r'\s+'));
-          if (parts.length < 3) continue;
+          if (parts.length < 4) continue;
           final mac = normMac(parts[1]);
-          if (mac.length != 17 || parts[2] == 'yes') continue; // yes = الأكسس نفسه
-          if (gwMac.contains(mac) || selfMacs.contains(mac) || !seen.add(mac)) continue;
-          out.add(TotoClient(mac)
-            ..ip = ipOf[mac] ?? ''
-            ..name = nameOf[mac] ?? ''
-            ..page = 'lan'
-            ..extra = 'متوصل بكبل LAN في الأكسس');
+          if (mac.length != 17 || parts[2] == 'yes') continue;
+          ageOf[mac] = double.tryParse(parts[3]) ?? 9999;
         }
-      } catch (e) {
-        AppLog.add('AP', '${cfg.name} جدول جسر كبل ✗ $e');
-      }
-    } catch (e) {
-      AppLog.add('AP', '${cfg.name} ARP كبل ✗ $e');
-    }
-    // المتصلين الحقيقيين من جدول الجسر بواجهاتهم: بث/كبل بس،
-    // وواجهة الاتصال بالرئيسية (sta/client) بره — الريسيفر يبان لو متصل فعلًا.
-    try {
+      } catch (_) {}
+      // عناوين حية دلوقتي من جدول الجيران
+      final liveMacs = <String>{};
+      try {
+        final n = await _exec('/bin/sh', ['-c', 'ip neigh show dev br-lan 2>/dev/null']);
+        for (final line in n.out.split('\n')) {
+          if (!line.contains('REACHABLE') && !line.contains('DELAY') && !line.contains('PROBE')) continue;
+          final m = RegExp(r'lladdr ([0-9a-fA-F:]{17})').firstMatch(line);
+          if (m != null) liveMacs.add(normMac(m.group(1)!));
+        }
+      } catch (_) {}
       final b = await _exec('/bin/sh', ['-c', 'bridge fdb show br br-lan 2>/dev/null']);
       for (final line in b.out.split('\n')) {
         final parts = line.trim().split(RegExp(r'\s+'));
@@ -33622,16 +33615,20 @@ class OwrtAp {
         final dev = devIdx >= 0 && devIdx + 1 < parts.length ? parts[devIdx + 1] : '';
         if (mac.length != 17 || dev.isEmpty || line.contains(' permanent')) continue;
         if (dev.contains('sta') || dev.contains('client') || dev == 'br-lan') continue;
-        if (!seen.add(mac)) continue;
+        if (gwMac.contains(mac) || selfMacs.contains(mac)) continue;
         final wired = dev.startsWith('eth') || dev.startsWith('lan');
+        if (!wired) continue; // الواي فاي وجوده من assoclist بس
+        final fresh = (ageOf[mac] ?? 9999) < 90 || liveMacs.contains(mac);
+        if (!fresh) continue; // جهاز قديم في الجدول ومش موجود دلوقتي
+        if (!seen.add(mac)) continue;
         out.add(TotoClient(mac)
           ..ip = ipOf[mac] ?? ''
           ..name = nameOf[mac] ?? ''
-          ..page = wired ? 'lan' : dev
-          ..extra = wired ? 'متوصل بكبل LAN في الأكسس' : '');
+          ..page = 'lan'
+          ..extra = 'متوصل بكبل LAN في الأكسس');
       }
     } catch (e) {
-      AppLog.add('AP', '${cfg.name} جدول جسر ✗ $e');
+      AppLog.add('AP', '${cfg.name} متصلين كبل ✗ $e');
     }
     // اسم معروف بالعنوان (ريسيفر/جهاز مسمى في التطبيق) يبان بدل «اسم مش معروف»
     for (final c in out) {
