@@ -35864,6 +35864,43 @@ class _TotoPageState extends State<TotoPage> {
 
 
 
+  /// مصدر أسماء متصلين الأكسس الواحد: القايمة البيضاء وبره في المتصلين
+  /// بيقروا من هنا، فالاسم الصح يبان في الحتتين (أحمد 2026-12-19:
+  /// «ظبط الاسامي في القايمه البيضاء بس بره رجع تاني غير معروف»).
+  String? _knownApName(String mac, String ip, String raw, LanHost? host) {
+    mac = normMac(mac);
+    final knownIp = ip.isNotEmpty ? ip : (ApStore.ipsOf(cfg.id)[mac] ?? '');
+    final alias = DevAlias.expand([mac]);
+    String? pick(Iterable<String?> vs) {
+      for (final v in vs) {
+        if (v != null && v.trim().isNotEmpty && !v.contains('اسم مش معروف')) return v.trim();
+      }
+      return null;
+    }
+    final custom = pick([
+      Store.deviceNames[mac],
+      for (final m in alias) Store.deviceNames[m],
+      if (knownIp.isNotEmpty) Store.deviceNames[knownIp],
+      if (knownIp.isNotEmpty) Store.deviceNames['ip:$knownIp'],
+    ]);
+    return pick([
+      custom,
+      if (host != null) widget.labelOf(host),
+      if (raw.isNotEmpty && totoGoodName(raw)) raw,
+      ApStore.allClientNames[mac],
+      for (final m in alias) ApStore.allClientNames[m],
+      TotoStore.clientNames[mac],
+      for (final m in alias) TotoStore.clientNames[m],
+      DeviceHistory.all[mac]?.name,
+      for (final m in alias) DeviceHistory.all[m]?.name,
+      if (knownIp.isNotEmpty) DeviceHistory.all['ip:$knownIp']?.name,
+      NameCache.of(mac)?.name,
+      if (knownIp.isNotEmpty) NameCache.of('ip:$knownIp')?.name,
+      if (knownIp.isNotEmpty)
+        receiverLabelFor(knownIp, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp),
+    ]);
+  }
+
   /// اختيار أجهزة القايمة البيضاء: الموجودين في الشبكة دلوقتي بس
   /// (متصلين الأكسس + اللي الراوتر شايفهم حاليًا) بأسمائهم، وموبايل
   /// أحمد مرة واحدة بالماك اللي واصل بيه فعلًا — من غير ماكات قديمة/
@@ -35888,38 +35925,13 @@ class _TotoPageState extends State<TotoPage> {
     phoneMac ??= hostsNow.where((h) => myIp.isNotEmpty && h.ip == myIp).map((h) => normMac(h.mac)).firstOrNull;
 
     String nameFor(String mac, String ip, String raw, LanHost? host) {
-      // العنوان المعروف من قرايات الأكسس لو العميل جاي من غير عنوان
-      final knownIp = ip.isNotEmpty ? ip : (ApStore.ipsOf(cfg.id)[mac] ?? '');
-      final alias = DevAlias.expand([mac]);
+      final known = _knownApName(mac, ip, raw, host);
       String? pick(Iterable<String?> vs) {
         for (final v in vs) {
           if (v != null && v.trim().isNotEmpty && !v.contains('اسم مش معروف')) return v.trim();
         }
         return null;
       }
-
-      // الاسم اللي سمّاه أحمد: بالماك أو ماك مربوط بيه أو بالعنوان
-      final custom = pick([
-        Store.deviceNames[mac],
-        for (final m in alias) Store.deviceNames[m],
-        if (knownIp.isNotEmpty) Store.deviceNames[knownIp],
-        if (knownIp.isNotEmpty) Store.deviceNames['ip:$knownIp'],
-      ]);
-      final hostLabel = host == null ? null : pick([widget.labelOf(host)]);
-      final known = pick([
-        custom,
-        hostLabel,
-        if (raw.isNotEmpty && totoGoodName(raw)) raw,
-        ApStore.allClientNames[mac],
-        for (final m in alias) ApStore.allClientNames[m],
-        DeviceHistory.all[mac]?.name,
-        for (final m in alias) DeviceHistory.all[m]?.name,
-        if (knownIp.isNotEmpty) DeviceHistory.all['ip:$knownIp']?.name,
-        NameCache.of(mac)?.name,
-        if (knownIp.isNotEmpty) NameCache.of('ip:$knownIp')?.name,
-        if (knownIp.isNotEmpty)
-          receiverLabelFor(knownIp, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp),
-      ]);
       if (mac == phoneMac) {
         // اسم موبايلي من صفّه في الراوتر/أسمائه المعروفة لو ماك الأكسس عشوائي
         final meHost = hostsNow.where((h) => myIp.isNotEmpty && h.ip == myIp).firstOrNull;
@@ -36340,19 +36352,15 @@ class _TotoPageState extends State<TotoPage> {
     // fix19: الشارة حسب الوضع: «مسموح» في وضع Allow، «محظور» في وضع Deny بس
     if (acl != null) blocked = (acl.mode == 'deny' && inList) || (acl.mode == 'allow' && !inList && acl.entries.isNotEmpty);
     final allowed = acl?.mode == 'allow' && inList;
-    final me = _isMe(c);
-    final custom = Store.deviceNames[c.mac] ?? (c.ip.isEmpty ? null : Store.deviceNames[c.ip]);
-    final known = (custom != null && custom.trim().isNotEmpty)
-        ? custom.trim()
-        : (c.name.isNotEmpty && totoGoodName(c.name)
-            ? c.name
-            : (ApStore.allClientNames[c.mac] ?? TotoStore.clientNames[c.mac] ??
-                receiverLabelFor(c.ip, const {}, known: KnownStb.all, announced: const {}, savedIp: Store.receiverIp)));
-    final base = z != null ? widget.labelOf(z) : (known ?? '(اسم مش معروف)');
-    // الموبايل ده عمره ما يبقى «اسم مش معروف»: اسمه المعروف أو «الموبايل ده» بس
-    final meName = (known != null && known.isNotEmpty && known != '(اسم مش معروف)')
-        ? known
-        : (z != null && !isBadHostName(z.name) ? z.name : '');
+    // نفس مصدر أسماء القايمة البيضاء بالظبط، وموبايلي بماك عشوائي
+    // (اللي القايمة بتعرفه) يبان باسمه بره كمان مش «اسم مش معروف»
+    final me = _isMe(c) || _meGuess?.mac == c.mac;
+    final known = _knownApName(c.mac, c.ip, c.name, z);
+    final base = known ?? '(اسم مش معروف)';
+    final meName = known ??
+        (z != null && !isBadHostName(z.name)
+            ? z.name
+            : ([for (final m in _myMacs) Store.deviceNames[normMac(m)]].whereType<String>().firstOrNull ?? ''));
     final name = me ? meLabel(meName) : base;
     return ListTile(
       leading: Icon(blocked ? Icons.block_rounded : (me ? Icons.person_pin : Icons.devices_other_rounded), color: offline ? kMuted : (blocked ? kBad : kGold)),
