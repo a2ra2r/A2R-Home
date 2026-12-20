@@ -32908,6 +32908,94 @@ Map<String, String> owrtWhitelistMerge(
   return out;
 }
 
+/// تنضيف تكرار نفس الجهاز في القايمة البيضاء (pure — 2026-12-20، أحمد:
+/// «قاري تلفوني أكتر من مرة»): الموبايل بماكات عشوائية قديمة كان بيتراكم
+/// لأن الدمج عمره ما بيمسح. نفس الهوية المعروفة (موبايل أحمد أو مجموعة
+/// «نفس الجهاز») تبقى مرة واحدة بالماك اللي واصل بيه فعلًا دلوقتي،
+/// والقديم يتشال وما يتراكمش تاني. جهاز مش معروف الهوية ما يتلمسش.
+Map<String, String> owrtWhitelistDedupe(
+  Map<String, String> list, {
+  Set<String> myMacs = const {},
+  String? currentMac,
+  List<Set<String>> groups = const [],
+  Set<String> connectedMacs = const {},
+}) {
+  final out = <String, String>{};
+  for (final e in list.entries) {
+    final m = normMac(e.key);
+    if (m.length == 17) out[m] = e.value;
+  }
+  final connected = connectedMacs.map(normMac).where((m) => m.length == 17).toSet();
+  final current = currentMac == null ? '' : normMac(currentMac);
+  final identities = <Set<String>>[
+    if (myMacs.isNotEmpty || current.length == 17)
+      {...myMacs.map(normMac).where((m) => m.length == 17), if (current.length == 17) current},
+    for (final g in groups) g.map(normMac).where((m) => m.length == 17).toSet(),
+  ];
+  for (final id in identities) {
+    final present = out.keys.where(id.contains).toList();
+    if (present.isEmpty) continue;
+    // اللي يفضل: الحالي فعلًا، وإلا المتصل دلوقتي، وإلا أول واحد موجود
+    final keep = (current.length == 17 && id.contains(current))
+        ? current
+        : present.where(connected.contains).firstOrNull ?? present.first;
+    var name = out[keep] ?? '';
+    for (final m in present) {
+      if (name.isEmpty && (out[m] ?? '').isNotEmpty) name = out[m]!;
+      if (m != keep) out.remove(m);
+    }
+    out[keep] = name;
+  }
+  return out;
+}
+
+/// المتصلين دلوقتي على الأكسس ومش في القايمة (pure — 2026-12-20، أحمد:
+/// «لما بفعّله في أجهزة بتتحظر وهي كانت موجودة»): دول هيتحظروا لو
+/// القايمة اتفعّلت، فلازم تحذير بأسمائهم وعرض إضافتهم قبل التفعيل.
+/// اللي هويته معروفة وموجود في القايمة بماك تاني مش ناقص.
+Map<String, String> owrtWhitelistMissingConnected({
+  required Map<String, String> connected,
+  required Iterable<String> listMacs,
+  Set<String> myMacs = const {},
+  List<Set<String>> groups = const [],
+}) {
+  final inList = listMacs.map(normMac).where((m) => m.length == 17).toSet();
+  final identities = <Set<String>>[
+    if (myMacs.isNotEmpty) myMacs.map(normMac).where((m) => m.length == 17).toSet(),
+    for (final g in groups) g.map(normMac).where((m) => m.length == 17).toSet(),
+  ];
+  bool covered(String m) =>
+      inList.contains(m) || identities.any((id) => id.contains(m) && id.any(inList.contains));
+  return {
+    for (final e in connected.entries)
+      if (normMac(e.key).length == 17 && !covered(normMac(e.key))) normMac(e.key): e.value,
+  };
+}
+
+/// إضافة كل المتصلين دلوقتي للقايمة (pure): كل متصل واي فاي على الأكسس
+/// يدخل بماكه اللي واصل بيه فعلًا، وبعدين التكرار يتنضف فالجهاز الواحد
+/// يفضل مرة واحدة.
+Map<String, String> owrtWhitelistAddConnected(
+  Map<String, String> list,
+  Map<String, String> connected, {
+  Set<String> myMacs = const {},
+  String? currentMac,
+  List<Set<String>> groups = const [],
+}) {
+  final out = {...list};
+  for (final e in connected.entries) {
+    final m = normMac(e.key);
+    if (m.length != 17) continue;
+    if ((out[m] ?? '').isEmpty && e.value.isNotEmpty) out[m] = e.value;
+    out.putIfAbsent(m, () => e.value);
+  }
+  return owrtWhitelistDedupe(out,
+      myMacs: myMacs,
+      currentMac: currentMac,
+      groups: groups,
+      connectedMacs: connected.keys.toSet());
+}
+
 /// ملف القايمة البيضاء على الأكسس نفسه (/etc/a2r-whitelist.conf):
 /// سطر لكل MAC — نسخة ثابتة على الجهاز حتى لو القايمة مش مفعّلة،
 /// فإلغاء التفعيل ما يضيّعش القايمة (pure).
@@ -33932,17 +34020,28 @@ class OwrtAp {
         confMacs = owrtWhitelistConfParse('${(f as Map?)?['data'] ?? ''}');
       } catch (_) {}
       final allowOn = ifaces.isNotEmpty && ifaces.every((f) => f.macfilter == 'allow');
-      final merged = owrtWhitelistMerge(
-        ApStore.whitelistOf(cfg.id),
-        [...confMacs, if (allowOn) for (final f in ifaces) ...f.maclist],
-        names: {
-          for (final c in out) if (totoGoodName(c.name)) c.mac: c.name,
-          ...ApStore.allClientNames,
-        },
+      final merged = owrtWhitelistDedupe(
+        owrtWhitelistMerge(
+          ApStore.whitelistOf(cfg.id),
+          [...confMacs, if (allowOn) for (final f in ifaces) ...f.maclist],
+          names: {
+            for (final c in out) if (totoGoodName(c.name)) c.mac: c.name,
+            ...ApStore.allClientNames,
+          },
+        ),
+        // موبايل أحمد مرة واحدة بالماك المتصل فعلًا — الماكات العشوائية
+        // القديمة تتشال من القايمة وما ترجعش من ملف/قايمة الأكسس
+        myMacs: DevAlias.me,
+        currentMac: out.where((c) => DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
+        groups: DevAlias.groups,
+        connectedMacs: {for (final c in out) if (c.page != 'lan') c.mac},
       );
       if (merged.length != ApStore.whitelistOf(cfg.id).length ||
           merged.entries.any((e) => ApStore.whitelistOf(cfg.id)[e.key] != e.value)) {
         ApStore.setWhitelistOf(cfg.id, merged);
+        try {
+          await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(merged.keys));
+        } catch (_) {}
       }
     } catch (_) {}
     ApStore.setMacsOf(cfg.id, {for (final c in out) c.mac});
@@ -34247,7 +34346,17 @@ class OwrtAp {
   /// تفعيل/إلغاء القايمة البيضاء (allow) على واجهات البث + قراية راجعة.
   /// بتتحفظ في uci فبترجع بعد الريستارت لوحدها.
   Future<({bool ok, String msg})> applyWhitelist(bool enable, List<String> macs, {Set<String> myMacs = const {}}) async {
-    final plan = owrtWhitelistPlan(ifaces, enable, macs, myMacs: myMacs);
+    // نفس الجهاز مرة واحدة بالماك المتصل فعلًا — القديم ما يرجعش للأكسس
+    final cleanMacs = enable
+        ? owrtWhitelistDedupe({for (final m in macs) m: ''},
+                myMacs: {...myMacs, ...DevAlias.me},
+                currentMac: clients.where((c) => myMacs.contains(c.mac) || DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
+                groups: DevAlias.groups,
+                connectedMacs: {for (final c in clients) if (c.page != 'lan') c.mac})
+            .keys
+            .toList()
+        : macs;
+    final plan = owrtWhitelistPlan(ifaces, enable, cleanMacs, myMacs: myMacs);
     AppLog.add('AP', '${cfg.name} whitelist ${enable ? 'on ${plan.macs.length}' : 'off'} → ${plan.refuse ?? 'تمام'}');
     if (plan.refuse != null) return (ok: false, msg: plan.refuse!);
     try {
@@ -34351,6 +34460,11 @@ class OwrtAp {
   /// حفظ القايمة بس من غير تفعيل (تعديل من جوه القايمة وهي مش
   /// مفعّلة): محفوظة في التطبيق وملفها على الأكسس، والتفعيل لوحده.
   Future<({bool ok, String msg})> saveWhitelistOnly(Map<String, String> list) async {
+    list = owrtWhitelistDedupe(list,
+        myMacs: DevAlias.me,
+        currentMac: clients.where((c) => DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
+        groups: DevAlias.groups,
+        connectedMacs: {for (final c in clients) if (c.page != 'lan') c.mac});
     ApStore.setWhitelistOf(cfg.id, list);
     try {
       await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(list.keys));
@@ -36106,6 +36220,76 @@ class _TotoPageState extends State<TotoPage> {
     ]);
   }
 
+  /// ماك موبايلي اللي واصل بيه فعلًا دلوقتي على الأكسس (ولو عشوائي)
+  String? _phoneMacNow() {
+    final mine = _myMacs.map(normMac).where((m) => m.length == 17).toSet();
+    final myIp = net?.ip ?? '';
+    final apNow = [for (final c in clients) if (c.page != 'lan' && normMac(c.mac).length == 17) c];
+    for (final c in apNow) {
+      if (myIp.isNotEmpty && c.ip == myIp) return normMac(c.mac);
+    }
+    final guess = _meGuess;
+    if (guess != null) return normMac(guess.mac);
+    return apNow.where((c) => mine.contains(normMac(c.mac))).map((c) => normMac(c.mac)).firstOrNull ??
+        widget.hosts
+            .where((h) => h.miss == 0 && myIp.isNotEmpty && h.ip == myIp && normMac(h.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(h.mac)))
+            .map((h) => normMac(h.mac))
+            .firstOrNull;
+  }
+
+  /// المتصلين واي فاي على الأكسس دلوقتي: ماك → اسم (من قراية الأكسس
+  /// نفسها، مش من قايمة قديمة في الشاشة)
+  Map<String, String> _connectedNow() => {
+        for (final c in (owrt?.clients ?? clients))
+          if (c.page != 'lan' && normMac(c.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(c.mac)))
+            normMac(c.mac): (_knownApName(c.mac, c.ip, c.name, null) ?? ''),
+      };
+
+  /// القايمة المحفوظة بعد تنضيف تكرار نفس الجهاز (موبايلي مرة واحدة)
+  Map<String, String> _wlSaved() {
+    final on = owrt != null && owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
+    return owrtWhitelistDedupe(
+      owrtWhitelistMerge(ApStore.whitelistOf(cfg.id),
+          [if (on) for (final f in owrt!.ifaces) ...f.maclist]),
+      myMacs: _myMacsWl,
+      currentMac: _phoneMacNow(),
+      groups: DevAlias.groups,
+      connectedMacs: _connectedNow().keys.toSet(),
+    );
+  }
+
+  /// قبل التفعيل: لو في متصلين دلوقتي مش في القايمة هيتحظروا — حذّر
+  /// بأسمائهم واعرض إضافتهم كلهم قبل التفعيل (أحمد 2026-12-20).
+  /// بترجع القايمة النهائية أو null لو رجع.
+  Future<Set<String>?> _wlWarnMissing(Set<String> sel) async {
+    final missing = owrtWhitelistMissingConnected(
+      connected: _connectedNow(),
+      listMacs: sel,
+      myMacs: _myMacsWl,
+      groups: DevAlias.groups,
+    );
+    if (missing.isEmpty) return sel;
+    final names = [
+      for (final e in missing.entries) '• ${e.value.isNotEmpty ? e.value : '(اسم مش معروف)'}',
+    ].join('\n');
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('في أجهزة متصلة هتتحظر'),
+        content: Text(
+            'الأجهزة دي متصلة بالأكسس دلوقتي ومش في القايمة البيضاء، ولو فعّلت هتتحظر:\n$names\n\nتضيفها كلها للقايمة قبل التفعيل؟',
+            style: const TextStyle(height: 1.6)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('رجوع')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'without'), child: const Text('فعّل من غيرهم')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'add'), child: const Text('ضيفهم وفعّل')),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return null;
+    return choice == 'add' ? {...sel, ...missing.keys} : sel;
+  }
+
   /// اختيار أجهزة القايمة البيضاء: الموجودين في الشبكة دلوقتي بس
   /// (متصلين الأكسس + اللي الراوتر شايفهم حاليًا) بأسمائهم، وموبايل
   /// أحمد مرة واحدة بالماك اللي واصل بيه فعلًا — من غير ماكات قديمة/
@@ -36116,18 +36300,9 @@ class _TotoPageState extends State<TotoPage> {
     final myIp = net?.ip ?? '';
     final apNow = [for (final c in clients) if (c.page != 'lan' && normMac(c.mac).length == 17) c];
     final hostsNow = [for (final h in widget.hosts) if (h.miss == 0 && normMac(h.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(h.mac))) h];
-    // ماك موبايلي اللي واصل بيه فعلًا دلوقتي (على الأكسس أولًا)
-    String? phoneMac;
-    for (final c in apNow) {
-      if (myIp.isNotEmpty && c.ip == myIp) { phoneMac = normMac(c.mac); break; }
-    }
-    phoneMac ??= apNow.where((c) => mine.contains(normMac(c.mac))).map((c) => normMac(c.mac)).firstOrNull;
-    // موبايلي على الأكسس بماك عشوائي مش معروف (جهاز واحد بس كده): هو ده
-    // ماكه اللي واصل بيه فعلًا، فيبان مرة واحدة باسمه بدل «اسم مش معروف»
-    // وصف تاني من الراوتر (أحمد 2026-12-19: «مش ظاهر الأسماء الصح»).
-    final guess = _meGuess;
-    if (guess != null) phoneMac = normMac(guess.mac);
-    phoneMac ??= hostsNow.where((h) => myIp.isNotEmpty && h.ip == myIp).map((h) => normMac(h.mac)).firstOrNull;
+    // ماك موبايلي اللي واصل بيه فعلًا دلوقتي (على الأكسس أولًا، ولو
+    // عشوائي مش معروف ومتخمّن) — بيبان مرة واحدة باسمه
+    final phoneMac = _phoneMacNow();
 
     String nameFor(String mac, String ip, String raw, LanHost? host) {
       final known = _knownApName(mac, ip, raw, host);
@@ -36180,9 +36355,12 @@ class _TotoPageState extends State<TotoPage> {
     // اللي في القايمة المحفوظة يبانوا في الاختيار حتى لو مش متصلين
     // دلوقتي (أحمد 2026-12-20: يفتح القايمة ويشوف اللي فيها ويعدّل
     // من جواها) — شيل العلامة عن واحد = حذفه بفعل صريح.
-    for (final e in ApStore.whitelistOf(cfg.id).entries) {
+    for (final e in _wlSaved().entries) {
       final m = normMac(e.key);
       if (m.length != 17 || cand.containsKey(m)) continue;
+      // ماك قديم لموبايلي أو لنفس جهاز باين أصلًا ما يبانش تاني
+      if (phoneMac != null && m != phoneMac && mine.contains(m)) continue;
+      if (cand.keys.any((k) => DevAlias.expand([k]).contains(m))) continue;
       cand[m] = e.value.isNotEmpty ? e.value : nameFor(m, '', '', null);
       candSub[m] = 'في القايمة — مش متصل دلوقتي';
     }
@@ -36314,16 +36492,23 @@ class _TotoPageState extends State<TotoPage> {
       });
       return;
     }
+    // قراية طازة الأول عشان المتصلين دلوقتي يبانوا كلهم قبل التفعيل
+    await _run('بقرا المتصلين دلوقتي…', () async {
+      await _read();
+    });
+    if (!mounted) return;
     final initial = <String>{
       // القايمة المحفوظة الأول: اللي اتضاف قبل كده يفضل موجود
-      ...ApStore.whitelistOf(cfg.id).keys,
-      for (final c in clients) if (c.page != 'lan') c.mac,
-      if (_myMacsWl.isNotEmpty) _myMacsWl.first,
+      ..._wlSaved().keys,
+      ..._connectedNow().keys,
     };
-    final sel = await _whitelistPick(initial);
+    var sel = await _whitelistPick(initial);
     if (sel == null || !mounted) return;
+    sel = await _wlWarnMissing(sel);
+    if (sel == null || !mounted) return;
+    final fin = sel;
     await _run('بفعّل القايمة البيضاء…', () async {
-      final r = await owrt!.applyWhitelist(true, sel.toList(), myMacs: _myMacsWl);
+      final r = await owrt!.applyWhitelist(true, fin.toList(), myMacs: _myMacsWl);
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36332,15 +36517,21 @@ class _TotoPageState extends State<TotoPage> {
   /// تعديل القايمة وهي مفعّلة: بحث/اختيار أو كتابة يدوية
   Future<void> _whitelistAdd() async {
     if (owrt == null) return;
-    final cur = {for (final f in owrt!.ifaces) ...f.maclist, ...ApStore.whitelistOf(cfg.id).keys};
-    final sel = await _whitelistPick(cur, preserveAbsent: true);
+    final cur = _wlSaved().keys.toSet();
+    var sel = await _whitelistPick(cur, preserveAbsent: true);
     if (sel == null || !mounted) return;
     final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
+    if (on) {
+      sel = await _wlWarnMissing(sel);
+      if (sel == null || !mounted) return;
+    }
+    final fin = sel;
     await _run('بحدّث القايمة البيضاء…', () async {
-      final old = ApStore.whitelistOf(cfg.id);
+      final old = _wlSaved();
+      final conn = _connectedNow();
       final r = on
-          ? await owrt!.applyWhitelist(true, sel.toList(), myMacs: _myMacsWl)
-          : await owrt!.saveWhitelistOnly({for (final m in sel) m: old[m] ?? ''});
+          ? await owrt!.applyWhitelist(true, fin.toList(), myMacs: _myMacsWl)
+          : await owrt!.saveWhitelistOnly({for (final m in fin) m: old[m] ?? conn[m] ?? ''});
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36349,19 +36540,36 @@ class _TotoPageState extends State<TotoPage> {
   /// إضافة المتصلين حاليًا للقايمة البيضاء وهي مفعّلة
   Future<void> _whitelistAddCurrent() async {
     if (owrt == null) return;
-    final cur = {for (final f in owrt!.ifaces) ...f.maclist, ...ApStore.whitelistOf(cfg.id).keys};
-    final add = [for (final c in clients) if (c.page != 'lan' && !cur.contains(c.mac)) c.mac];
+    // قراية طازة من الأكسس نفسه عشان كل المتصلين فعلًا يدخلوا، مش جزء
+    // منهم من قايمة قديمة في الشاشة
+    await _run('بقرا المتصلين دلوقتي…', () async {
+      await _read();
+    });
+    if (!mounted) return;
+    final conn = _connectedNow();
+    final saved = _wlSaved();
+    final missing = owrtWhitelistMissingConnected(
+        connected: conn, listMacs: saved.keys, myMacs: _myMacsWl, groups: DevAlias.groups);
+    // اللي هويته موجودة بماك قديم يدخل بماكه المتصل فعلًا برضو
+    final add = conn.keys.where((m) => !saved.containsKey(m)).toList();
     if (add.isEmpty) {
       toast(context, 'كل المتصلين دلوقتي في القايمة البيضاء أصلًا');
       return;
     }
-    if (!await confirm(context, 'تضيف ${add.length} جهاز متصل دلوقتي للقايمة البيضاء على ${cfg.name}؟')) return;
+    final names = [
+      for (final m in add) '• ${(conn[m] ?? '').isNotEmpty ? conn[m] : '(اسم مش معروف)'}',
+    ].join('\n');
+    if (!await confirm(context,
+        'تضيف ${add.length} جهاز متصل دلوقتي للقايمة البيضاء على ${cfg.name}؟\n$names${missing.length < add.length ? '\n(وفيه جهاز كان في القايمة بماك قديم، هيتحدّث للماك اللي واصل بيه دلوقتي)' : ''}')) {
+      return;
+    }
     final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
     await _run('بضيف للقايمة البيضاء…', () async {
-      final old = ApStore.whitelistOf(cfg.id);
+      final list = owrtWhitelistAddConnected(saved, conn,
+          myMacs: _myMacsWl, currentMac: _phoneMacNow(), groups: DevAlias.groups);
       final r = on
-          ? await owrt!.applyWhitelist(true, [...cur, ...add], myMacs: _myMacsWl)
-          : await owrt!.saveWhitelistOnly({for (final m in {...cur, ...add}) m: old[m] ?? ''});
+          ? await owrt!.applyWhitelist(true, list.keys.toList(), myMacs: _myMacsWl)
+          : await owrt!.saveWhitelistOnly(list);
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36385,13 +36593,20 @@ class _TotoPageState extends State<TotoPage> {
   /// إضافة موبايلي الحالي (ولو بماك عشوائي جديد) للقايمة
   Future<void> _whitelistAddMe() async {
     if (owrt == null || _myMacsWl.isEmpty) return;
-    final cur = {for (final f in owrt!.ifaces) ...f.maclist, ...ApStore.whitelistOf(cfg.id).keys, ..._myMacsWl};
+    // موبايلي بالماك اللي واصل بيه دلوقتي بس — مش كل ماكاته القديمة
+    final me = _phoneMacNow();
+    if (me == null) {
+      toast(context, 'مش عارف ماك موبايلك الحالي على الأكسس ده — وصّل موبايلك بالأكسس واقرا تاني');
+      return;
+    }
+    final list = owrtWhitelistDedupe({..._wlSaved(), me: _wlSaved()[me] ?? ''},
+        myMacs: _myMacsWl, currentMac: me, groups: DevAlias.groups,
+        connectedMacs: _connectedNow().keys.toSet());
     final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
     await _run('بضيف موبايلك للقايمة البيضاء…', () async {
-      final old = ApStore.whitelistOf(cfg.id);
       final r = on
-          ? await owrt!.applyWhitelist(true, cur.toList(), myMacs: _myMacsWl)
-          : await owrt!.saveWhitelistOnly({for (final m in cur) m: old[m] ?? ''});
+          ? await owrt!.applyWhitelist(true, list.keys.toList(), myMacs: _myMacsWl)
+          : await owrt!.saveWhitelistOnly(list);
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36853,8 +37068,8 @@ class _TotoPageState extends State<TotoPage> {
               child: ListTile(
                 leading: const Icon(Icons.verified_user_rounded, color: kGold),
                 title: Text(owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow')
-                    ? 'مفعّلة — بس ${ApStore.whitelistOf(cfg.id).length} جهاز في القايمة مسموح يتصل'
-                    : 'مش مفعّلة — أي جهاز يقدر يتصل، والقايمة محفوظة (${ApStore.whitelistOf(cfg.id).length} جهاز)'),
+                    ? 'مفعّلة — بس ${_wlSaved().length} جهاز في القايمة مسموح يتصل'
+                    : 'مش مفعّلة — أي جهاز يقدر يتصل، والقايمة محفوظة (${_wlSaved().length} جهاز)'),
                 subtitle: const Text('قايمة محفوظة في التطبيق وعلى الأكسس: اللي ينضاف يفضل موجود حتى لو مش متصل أو لغيت التفعيل، والحذف من جواها بس.', style: TextStyle(fontSize: 12)),
                 trailing: TextButton(
                   onPressed: busy ? null : _whitelistEdit,
@@ -36867,8 +37082,7 @@ class _TotoPageState extends State<TotoPage> {
             // والإضافة والحذف من جواها (أحمد 2026-12-20)
             Builder(builder: (context) {
               final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
-              final saved = owrtWhitelistMerge(ApStore.whitelistOf(cfg.id),
-                  [if (on) for (final f in owrt!.ifaces) ...f.maclist]);
+              final saved = _wlSaved();
               final meMissing = on && _myMacsWl.isNotEmpty && !_myMacsWl.any(saved.containsKey);
               return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 if (meMissing)
