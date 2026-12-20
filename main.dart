@@ -33626,6 +33626,29 @@ String owrtDenyClearCmd(Iterable<String> macs) {
   return 'for i in /sys/class/net/wlan*; do n=\${i##*/}; $per done; echo A2R_WL_CLEAR ${clean.length}';
 }
 
+/// تطبيق القايمة البيضاء وقت التشغيل من غير إعادة تحميل واي فاي (pure).
+/// إعادة التحميل بتفصل كل المتصلين، والموبايل اللي عنده شبكة الراوتر
+/// الأساسية محفوظة بيلقطها في الفجوة ويفضل عليها وما يرجعش للأكسس،
+/// فيبان كأنه خرج رغم إنه في القايمة (لوج أحمد 2026-12-20: المتصلين
+/// 3 بقوا 1 وموبايله ظهر على شبكة الراوتر). هنا بنضيف المسموحين
+/// لhostapd وهو شغال وبنقلب وضع الفلتر، فالمتصل ما يفصلش أصلًا.
+/// النجاح لازم يتأكد من hostapd نفسه (get macaddr_acl)، وإلا اللي
+/// بينده يرجع لإعادة التحميل القديمة.
+String owrtWhitelistRuntimeCmd(bool enable, Iterable<String> macs) {
+  final clean = macs.map(normMac).where((m) => m.length == 17).toSet();
+  final per = clean
+      .map((m) => 'hostapd_cli -i "\$n" accept_acl ADD_MAC $m >/dev/null 2>&1; '
+          'hostapd_cli -i "\$n" deny_acl DEL_MAC $m >/dev/null 2>&1;')
+      .join(' ');
+  return 'ok=0; tot=0; for i in /sys/class/net/wlan*; do n=\${i##*/}; '
+      'hostapd_cli -i "\$n" ping >/dev/null 2>&1 || continue; tot=\$((tot+1)); '
+      '${enable ? '$per ' : ''}'
+      'hostapd_cli -i "\$n" set macaddr_acl ${enable ? 1 : 0} >/dev/null 2>&1; '
+      'v=\$(hostapd_cli -i "\$n" get macaddr_acl 2>/dev/null); '
+      '[ "\$v" = "${enable ? 1 : 0}" ] && ok=\$((ok+1)); done; '
+      'echo "A2R_WL_RT ok=\$ok tot=\$tot"';
+}
+
 /// سكربت إعادة تحميل الواي فاي (pure) — بعد تغيير وضع الفلتر كله.
 /// [allowMacs] أجهزة القايمة البيضاء: بتتشال من منع وقت التشغيل بعد
 /// إعادة التحميل، فحظر قديم ما يخرّجهاش وهي في القايمة.
@@ -35227,6 +35250,11 @@ class OwrtAp {
         return (ok: false, msg: 'مش عارف ماك موبايلك الحالي على ${cfg.name} — مش هفعّل القايمة البيضاء عشان ما تتقفلش برا. وصّل موبايلك بالأكسس واقرا تاني.');
       }
       if (sel.any(mineKnown.contains) || sel.contains(phoneCurrent)) sel.add(phoneCurrent);
+      // كل ماكات الجهاز المختار المعروفة تدخل قايمة السماح: الموبايل
+      // بماك عشوائي ممكن يرجع بعد أي فصل بماك تاني من ماكاته، ولو
+      // ده مش في القايمة هيخرج رغم إنه مختار (أحمد 2026-12-20).
+      // تنضيف التكرار بعد كده بيشيل ماكات موبايل أحمد القديمة بس.
+      sel.addAll(DevAlias.expand(sel).map(normMac).where((m) => m.length == 17));
       macs = sel.toList();
     }
     // موبايل أحمد مرة واحدة بالماك الحالي فعلًا — القديم ما يرجعش للأكسس
@@ -35281,12 +35309,25 @@ class OwrtAp {
       if (run.code != 0 || !run.out.contains('A2R_UCI_OK')) {
         return (ok: false, msg: '${cfg.name} رفض كتابة القايمة البيضاء (كود ${run.code}) — ابعتلي السجل');
       }
-      await _writeFile('/tmp/a2r-block.log', '');
-      await _writeFile('/tmp/a2r-wl-reload.sh',
-          owrtWifiReloadScript(enable ? plan.macs : previousList.keys));
-      final started = await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-wl-reload.sh')]);
-      if (!started.out.contains('A2R_STARTED')) {
-        return (ok: false, msg: 'اتكتبت القايمة البيضاء على ${cfg.name} بس إعادة تحميل الواي فاي مبدأتش — ابعتلي السجل');
+      // التطبيق وقت التشغيل الأول من غير فصل المتصلين، وإعادة تحميل
+      // الواي فاي احتياطي بس لو hostapd ما أكدش وضع الفلتر الجديد.
+      var runtimeOk = false;
+      try {
+        final rt = await _exec('/bin/sh', ['-c', owrtWhitelistRuntimeCmd(enable, plan.macs)]);
+        final m = RegExp(r'A2R_WL_RT ok=(\d+) tot=(\d+)').firstMatch(rt.out);
+        runtimeOk = m != null && m.group(2) != '0' && m.group(1) == m.group(2);
+        AppLog.add('AP', '${cfg.name} whitelist تطبيق وقت التشغيل: ${rt.out.trim()} → ${runtimeOk ? 'تمام من غير فصل' : 'ما اتأكدش، إعادة تحميل'}');
+      } catch (e) {
+        AppLog.add('AP', '${cfg.name} whitelist تطبيق وقت التشغيل ✗ ${_clean(e)} — إعادة تحميل');
+      }
+      if (!runtimeOk) {
+        await _writeFile('/tmp/a2r-block.log', '');
+        await _writeFile('/tmp/a2r-wl-reload.sh',
+            owrtWifiReloadScript(enable ? plan.macs : previousList.keys));
+        final started = await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-wl-reload.sh')]);
+        if (!started.out.contains('A2R_STARTED')) {
+          return (ok: false, msg: 'اتكتبت القايمة البيضاء على ${cfg.name} بس إعادة تحميل الواي فاي مبدأتش — ابعتلي السجل');
+        }
       }
       var readOk = false;
       for (var i = 0; i < 5 && !readOk; i++) {
