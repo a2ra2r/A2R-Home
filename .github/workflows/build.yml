@@ -2214,6 +2214,19 @@ jobs:
                         '\nandroid {\n    androidResources {\n'
                         '        ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!hls*.js"\n'
                         '    }\n}\n')
+              # abiFilters لوحده ما شالش نسخ libmpv الجاهزة من المكتبة
+              # (بناء 144 وقف في التحقق ولسه فيه armeabi-v7a)، فبنستبعد
+              # ملفات المعالجات الزيادة من التغليف نفسه صراحة.
+              if 'lib/armeabi-v7a' not in s:
+                  s += ('\nandroid {\n    packaging {\n        jniLibs {\n'
+                        '            excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")\n'
+                        '        }\n    }\n}\n') if f.endswith('.kts') else (
+                        '\nandroid {\n    packagingOptions {\n'
+                        "        exclude 'lib/armeabi-v7a/**'\n"
+                        "        exclude 'lib/x86/**'\n"
+                        "        exclude 'lib/x86_64/**'\n"
+                        '    }\n}\n')
+                  print(f, '— اتضاف استبعاد تغليف للمعالجات الزيادة')
               open(f, 'w', encoding='utf-8').write(s)
               done = True
           if not done:
