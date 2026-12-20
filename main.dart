@@ -33610,11 +33610,31 @@ List<String> owrtWhitelistConfParse(String text) => [
           normMac(line.trim().split(RegExp(r'\s+')).first),
     ];
 
-/// سكربت إعادة تحميل الواي فاي بس (pure) — بعد تغيير وضع الفلتر كله.
-String owrtWifiReloadScript() => [
+/// أمر شيل أجهزة من قايمة منع hostapd وقت التشغيل (pure).
+/// الحظر بيضيف الجهاز بـ deny_acl ADD_MAC وده بيفضل عايش في hostapd
+/// حتى لو uci اتغيرت بعد كده — فجهاز اتحظر قبل كده وبعدين دخل
+/// القايمة البيضاء كان بيخرج عند التفعيل رغم إنه فيها (أحمد
+/// 2026-12-20). الشيل هنا لأجهزة القايمة بس، وبعد إعادة التحميل
+/// بمهلة عشان hostapd يكون قام فعلًا.
+String owrtDenyClearCmd(Iterable<String> macs) {
+  final clean = macs.map(normMac).where((m) => m.length == 17).toSet();
+  if (clean.isEmpty) return 'echo A2R_WL_CLEAR 0';
+  final per = clean
+      .map((m) => 'hostapd_cli -i "\$n" deny_acl DEL_MAC $m >/dev/null 2>&1; '
+          'hostapd_cli -i "\$n" accept_acl ADD_MAC $m >/dev/null 2>&1;')
+      .join(' ');
+  return 'for i in /sys/class/net/wlan*; do n=\${i##*/}; $per done; echo A2R_WL_CLEAR ${clean.length}';
+}
+
+/// سكربت إعادة تحميل الواي فاي (pure) — بعد تغيير وضع الفلتر كله.
+/// [allowMacs] أجهزة القايمة البيضاء: بتتشال من منع وقت التشغيل بعد
+/// إعادة التحميل، فحظر قديم ما يخرّجهاش وهي في القايمة.
+String owrtWifiReloadScript([Iterable<String> allowMacs = const []]) => [
       '#!/bin/sh',
       'echo A2R_RELOAD_START >>/tmp/a2r-block.log',
       '/sbin/wifi reload >>/tmp/a2r-block.log 2>&1',
+      'sleep 3',
+      '${owrtDenyClearCmd(allowMacs)} >>/tmp/a2r-block.log 2>&1',
       'echo A2R_BLOCK_DONE >>/tmp/a2r-block.log',
       '',
     ].join('\n');
@@ -35220,7 +35240,13 @@ class OwrtAp {
             .toList()
         : macs;
     final plan = owrtWhitelistPlan(ifaces, enable, cleanMacs, myMacs: enable ? {phoneCurrent} : myMacs);
-    AppLog.add('AP', '${cfg.name} whitelist ${enable ? 'on ${plan.macs.length}' : 'off'} → ${plan.refuse ?? 'تمام'}');
+    // جهاز في القايمة البيضاء وكان محظور قبل كده: حظره في uci هيتمسح
+    // مع كتابة allow، ومنع hostapd وقت التشغيل هيتشال بعد إعادة
+    // التحميل — العدد بس في اللوج والرسالة، من غير ما يخرج بصمت.
+    final denyBefore = enable
+        ? plan.macs.where((m) => ifaces.any((f) => f.macfilter == 'deny' && f.maclist.contains(m))).length
+        : 0;
+    AppLog.add('AP', '${cfg.name} whitelist ${enable ? 'on ${plan.macs.length}' : 'off'} → ${plan.refuse ?? 'تمام'}${denyBefore > 0 ? ' (فيه $denyBefore من القايمة كان محظور قبل كده وهيتشال حظره)' : ''}');
     if (plan.refuse != null) return (ok: false, msg: plan.refuse!);
     try {
       final cmds = <String>[
@@ -35256,7 +35282,8 @@ class OwrtAp {
         return (ok: false, msg: '${cfg.name} رفض كتابة القايمة البيضاء (كود ${run.code}) — ابعتلي السجل');
       }
       await _writeFile('/tmp/a2r-block.log', '');
-      await _writeFile('/tmp/a2r-wl-reload.sh', owrtWifiReloadScript());
+      await _writeFile('/tmp/a2r-wl-reload.sh',
+          owrtWifiReloadScript(enable ? plan.macs : previousList.keys));
       final started = await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-wl-reload.sh')]);
       if (!started.out.contains('A2R_STARTED')) {
         return (ok: false, msg: 'اتكتبت القايمة البيضاء على ${cfg.name} بس إعادة تحميل الواي فاي مبدأتش — ابعتلي السجل');
@@ -35296,20 +35323,40 @@ class OwrtAp {
                   ? old[m]!
                   : (clients.where((c) => c.mac == m).map((c) => c.name).firstOrNull ?? ApStore.allClientNames[m] ?? ''),
           });
+          // شيل منع وقت التشغيل مرة كمان بعد ما القراية أكدت إن
+          // hostapd قام: سكربت إعادة التحميل ممكن يعدّي قبل ما
+          // الواجهة تجهز فيفشل الشيل بصمت ويفضل حظر قديم شغال.
+          try {
+            final clr = await _exec('/bin/sh', ['-c', owrtDenyClearCmd(plan.macs)]);
+            AppLog.add('AP', '${cfg.name} whitelist شيل منع قديم: ${clr.out.trim()}');
+          } catch (e) {
+            AppLog.add('AP', '${cfg.name} whitelist شيل منع قديم ✗ ${_clean(e)}');
+          }
           // نجاح وهمي ممنوع: جهاز كان متصل ومختار وما رجعش بعد
-          // التفعيل يتقال صراحة، مش «تمام» وخلاص
-          final afterMacs = {for (final c in clients) if (c.page != 'lan') normMac(c.mac)};
-          final gone = connectedBefore.entries
+          // التفعيل يتقال صراحة، مش «تمام» وخلاص. وبندي فرصة رجوع
+          // حقيقية الأول: إعادة قراية لحد 3 مرات، فجهاز بطيء في
+          // الرجوع بعد إعادة التحميل ما يتحسبش خارج على طول.
+          var afterMacs = {for (final c in clients) if (c.page != 'lan') normMac(c.mac)};
+          var gone = connectedBefore.entries
               .where((e) => plan.macs.contains(e.key) && !afterMacs.contains(e.key))
               .toList();
+          for (var i = 0; gone.isNotEmpty && i < 3; i++) {
+            await Future.delayed(const Duration(seconds: 5));
+            try { await read(); } catch (_) {}
+            afterMacs = {for (final c in clients) if (c.page != 'lan') normMac(c.mac)};
+            gone = connectedBefore.entries
+                .where((e) => plan.macs.contains(e.key) && !afterMacs.contains(e.key))
+                .toList();
+            AppLog.add('AP', '${cfg.name} whitelist فرصة رجوع ${i + 1}: مختار ما رجعش=${gone.length}');
+          }
           AppLog.add('AP', '${cfg.name} whitelist متصلين قبل=${connectedBefore.length} بعد=${afterMacs.length} مختار ما رجعش=${gone.length}');
           if (gone.isNotEmpty) {
             final names = gone.map((e) => e.value.isNotEmpty ? e.value : 'جهاز').join('، ');
-            return (ok: false, msg: 'القايمة البيضاء اتفعّلت على ${cfg.name} بس $names كان متصل ومختار وما رجعش بعد التفعيل — ممكن ماكه بيتغيّر كل اتصال (عشوائي)، ثبّت ماكه من إعدادات الواي فاي على شبكة الأكسس وبعدين ضيف المتصلين دلوقتي');
+            return (ok: false, msg: 'القايمة البيضاء اتفعّلت على ${cfg.name} بس $names كان متصل ومختار وما رجعش بعد التفعيل رغم شيل أي حظر قديم عنه — ممكن ماكه بيتغيّر كل اتصال (عشوائي) أو راح لشبكة الراوتر الأساسية، ثبّت ماكه من إعدادات الواي فاي على شبكة الأكسس وبعدين ضيف المتصلين دلوقتي');
           }
         }
         return (ok: true, msg: enable
-            ? 'القايمة البيضاء اتفعّلت على ${cfg.name} ✓ بس ${plan.macs.length} جهاز مسموح يتصل (اتأكدت، والقايمة محفوظة وبتفضل بعد الريستارت)'
+            ? 'القايمة البيضاء اتفعّلت على ${cfg.name} ✓ بس ${plan.macs.length} جهاز مسموح يتصل (اتأكدت، والقايمة محفوظة وبتفضل بعد الريستارت)${denyBefore > 0 ? ' — وشلت حظر قديم عن $denyBefore جهاز من القايمة عشان ما يخرجش' : ''}'
             : 'اتوقف تفعيل القايمة البيضاء على ${cfg.name} ✓ أي جهاز يقدر يتصل (اتأكدت) — والقايمة نفسها محفوظة زي ما هي، التفعيل الجاي مش هيحتاج تضيف من جديد');
       }
       return (ok: false, msg: 'اتبعتت لـ${cfg.name} بس لما قريت تاني مش متأكد إنها اتنفذت — ابعتلي السجل');
