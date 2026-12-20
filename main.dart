@@ -1008,9 +1008,11 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       if (mounted) setState(() {});
       return;
     }
-    final ip = Store.routerIp ?? await findRouter();
+    final ip = Store.routerIp;
     if (ip == null) {
-      routerMsg = 'ملقتش الراوتر — اكتب عنوانه بنفسك';
+      // مفيش عنوان محفوظ: ما نبعتش الباسورد المحفوظ لأي جهاز مكتشف،
+      // أحمد يدخل يدوي مرة واحدة فيتثبت العنوان
+      routerMsg = 'اكتب عنوان الراوتر وسجّل دخول مرة واحدة عشان يثبت';
       if (mounted) setState(() {});
       return;
     }
@@ -2122,7 +2124,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     toast(context, blocked ? 'بفك الحظر…' : 'بحظر…');
     final opened = await ApHeadless.openAll();
     final res = <String>[...opened.errs];
-    var ok = opened.list.isNotEmpty;
+    var ok = opened.list.isNotEmpty && opened.errs.isEmpty; // أكسس ما فتحش = متمش كله، مش «تمام»
     for (final ap in opened.list) {
       try {
         if (ap.blocked(realMac) == !blocked) {
@@ -2132,6 +2134,9 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         final r = await ap.apply(realMac, label(h), !blocked, myMacs: DevAlias.me);
         res.add('${ap.cfg.name}: ${r.msg}');
         if (!r.ok) ok = false;
+      } catch (e) {
+        ok = false;
+        res.add('${ap.cfg.name}: فشل — $e');
       } finally {
         ap.close();
       }
@@ -2810,11 +2815,10 @@ class CastState extends ChangeNotifier {
   Future<void> playIndex(int i) async {
     if (i < 0 || i >= queue.length) return;
     if (way == CastWay.dlna && client == null) {
-      if (gm != null) {
-        way = CastWay.gm; // المرة دي بس، اختيار DLNA المحفوظ ما بيتغيرش
-      } else {
-        throw StateError('اختار الشاشة الأول (أو اتصل بالريسيفر من تبويب الريسيفر)');
-      }
+      // مفيش تبديل تلقائي للطريقة التانية: أحمد يختار الشاشة أو يبدّل بنفسه
+      throw StateError(gm != null
+          ? 'مفيش شاشة DLNA مختارة — اختارها من فوق، أو بدّل لـ G-MScreen (القديمة) بنفسك من «متقدم»'
+          : 'اختار الشاشة الأول (أو اتصل بالريسيفر من تبويب الريسيفر)');
     }
     if (way == CastWay.gm && gm == null && Store.receiverIp != null) {
       // الطريقة القديمة هي الافتراضي: نتصل بالريسيفر في الخلفية من غير ما نطلب خطوة زيادة
@@ -2825,12 +2829,11 @@ class CastState extends ChangeNotifier {
       }
     }
     if (way == CastWay.gm && gm == null) {
-      if (client != null) {
-        way = CastWay.dlna; // الريسيفر مش واصل المرة دي بس، الافتراضي المحفوظ ما بيتغيرش
-        _note('الريسيفر مش متصل — هشغّل DLNA المرة دي…');
-      } else {
-        throw StateError('الريسيفر مش متصل — افتح تبويب الريسيفر واتصل الأول');
-      }
+      // مفيش تبديل تلقائي ورا ضهر أحمد: القديمة هي المختارة،
+      // لو الريسيفر مش واصل يقول كده وهو يبدّل بنفسه من «متقدم» لو حب
+      throw StateError(client != null
+          ? 'الريسيفر مش متصل بطريقة G-MScreen (القديمة) — اتصل بيه من تبويب الريسيفر، أو بدّل لـ DLNA بنفسك من «متقدم»'
+          : 'الريسيفر مش متصل — افتح تبويب الريسيفر واتصل الأول');
     }
     final my = ++_seq;
     playing = i;
@@ -3350,6 +3353,17 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
               const Padding(
                 padding: EdgeInsets.only(top: 4),
                 child: Text('بيتطبق على فيديو الموبايل لما تشغّله للريسيفر، والتدوير بيتثبت جوه الصورة. الافتراضي «من غير».', style: TextStyle(fontSize: 11, color: Colors.white60)),
+              ),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: () async {
+                    final freed = await clearCastVideoCache();
+                    if (mounted) toast(context, freed > 0 ? 'اتمسح كاش الفيديو المحوّل واتحرر ${fmtBytes(freed)}' : 'كاش الفيديو المحوّل فاضي أصلًا');
+                  },
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 16),
+                  label: const Text('امسح كاش الفيديو المحوّل', style: TextStyle(fontSize: 12)),
+                ),
               ),
                   ],
                 ),
@@ -16118,6 +16132,26 @@ class Store {
 
   static Future<void> init() async {
     p = await SharedPreferences.getInstance();
+    await _unifyCycleDayOnce();
+  }
+
+  /// توحيد يوم بداية الباقة مرة واحدة (خطة التطوير بند 9): الباقة
+  /// وحدود الأجهزة كانوا مفتاحين منفصلين فممكن يختلفوا. لو واحدة
+  /// متظبطة والتانية لأ/1، المتظبطة تكسب. لو الاتنين متظبطين
+  /// ومختلفين ما نختارش بصمت — نعلّم تعارض وأحمد يختار من أي حوار.
+  static Future<void> _unifyCycleDayOnce() async {
+    try {
+      if (p.getBool('cycle_unified_v1') == true) return;
+      final q = p.getInt('quota_day'), l = p.getInt('link_cycle_day');
+      if (q != null && l != null && q > 1 && l > 1 && q != l) {
+        await p.setBool('cycle_conflict', true);
+        return;
+      }
+      final day = (q != null && q > 1) ? q : (l ?? q ?? 1);
+      await LinkStore.setCycleDay(day);
+      await p.setBool('cycle_unified_v1', true);
+      await p.remove('cycle_conflict');
+    } catch (_) {}
   }
 
   // ---- الراوتر ----
@@ -17221,9 +17255,9 @@ class Native {
   }
 
   /// تحويل فيديو لـ H.264 على الموبايل، مع تدوير إضافي اختياري (0/90/180/270)
-  static Future<bool> convertVideo(String src, String dst, {int rotate = 0}) async {
+  static Future<bool> convertVideo(String src, String dst, {int rotate = 0, bool downscale = false}) async {
     try {
-      return await _ch.invokeMethod('convertVideo', {'src': src, 'dst': dst, 'rotate': rotate}) == true;
+      return await _ch.invokeMethod('convertVideo', {'src': src, 'dst': dst, 'rotate': rotate, 'downscale': downscale}) == true;
     } catch (_) {
       return false;
     }
@@ -18569,8 +18603,17 @@ class ZteRouter {
     return null;
   }
 
+  // فرملة محاولات الدخول: باسورد غلط اتجرب مرة، ما يتحاولش تاني
+  // كل دقيقة فيقفل دخول الروتر — باسورد جديد يتحاول فورًا
+  static final Map<String, int> _loginBrake = {};
+
   /// محاولة دخول واحدة بس (علشان الراوتر بيقفل بعد كام غلطة)
   Future<ZteLoginResult> login(String password, {ZteScheme? force}) async {
+    final brakeKey = '$host|${password.hashCode}';
+    final until = _loginBrake[brakeKey] ?? 0;
+    if (DateTime.now().millisecondsSinceEpoch < until) {
+      return ZteLoginResult(false, 'brake', 'الباسورد ده اتجرب وطلع غلط — مش هحاول بيه تاني دلوقتي عشان الراوتر ما يقفلش الدخول. اكتب الباسورد الصح من دخول الراوتر.');
+    }
     final info = await get(['wa_inner_version', 'cr_version', 'RD', 'LD', 'psw_fail_num_str', 'login_lock_time'])
         .catchError((_) => <String, dynamic>{});
     innerVersion = '${info['wa_inner_version'] ?? ''}';
@@ -18594,6 +18637,9 @@ class ZteRouter {
     final code = '${r['result'] ?? ''}';
     loggedIn = code == '0' || code == '4';
     if (loggedIn) return ZteLoginResult(true, code, 'تم الدخول');
+    if (code == '3' || code == '1') {
+      _loginBrake[brakeKey] = DateTime.now().millisecondsSinceEpoch + 30 * 60000;
+    }
     final after = await getOne('psw_fail_num_str');
     final tries = after.isEmpty ? '' : ' (فاضل $after محاولات قبل القفل)';
     if (code == '3') {
@@ -20020,7 +20066,13 @@ class MediaServer {
   String _id(String key, _Shared Function() make) {
     final old = _byKey[key];
     if (old != null) return old;
-    final id = '${_items.length + 1}';
+    // رمز عشوائي قصير بدل 1،2،3: أي جهاز على الشبكة ما يخمّنش
+    // رابط الملف اللي بعده ويفتحه من غير ما يتبعتله
+    final r = Random.secure();
+    var id = '';
+    do {
+      id = List.generate(12, (_) => '0123456789abcdef'[r.nextInt(16)]).join();
+    } while (_items.containsKey(id));
     _items[id] = make();
     _byKey[key] = id;
     return id;
@@ -20083,7 +20135,7 @@ class MediaServer {
       }
       if (q.method == 'GET') fetched.add(seg[1]);
       if (q.method == 'HEAD') headed.add(seg[1]);
-      AppLog.add('CAST', 'serve ${q.method} /${seg[0]}/${seg[1]} from ${q.connectionInfo?.remoteAddress.address} range=${q.headers.value('range')}');
+      AppLog.add('CAST', 'serve ${q.method} /${seg[0]}/… from ${q.connectionInfo?.remoteAddress.address} range=${q.headers.value('range')}'); // الرمز ما يتكتبش في اللوج
       if (it.file != null) {
         await _serveFile(q, it);
       } else {
@@ -20905,7 +20957,15 @@ class GmClient extends ChangeNotifier {
     info = i;
     json = i.useJson;
     AppLog.add('STB', 'login ok model=${i.model} sn=${i.serial} platform=${i.platform} sw=${i.swVersion}.${i.swSub} flags=0x${i.flags.toRadixString(16)} flags2=0x${i.flags2.toRadixString(16)} satfinder=${i.satFinder} ${json ? 'JSON' : 'XML'}');
-    _keep = Timer.periodic(const Duration(seconds: 10), (_) => send(26, {}, reply: false).catchError((_) => null));
+    _keep = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (!connected) return;
+      send(26, {}, reply: false).catchError((e) {
+        // نبض وقع = الاتصال ميت فعليًا، نقفله عشان اللي جاي يتصل من جديد
+        AppLog.add('STB', 'نبض الاتصال وقع ($e) — بقفله والطلب الجاي هيتصل من نفسه');
+        _lost();
+        return null;
+      });
+    });
     GmClient.active = this;
     notifyListeners();
     return i;
@@ -20938,8 +20998,11 @@ class GmClient extends ChangeNotifier {
 
   void _lost() {
     if (_s != null) _ownLostMs = DateTime.now().millisecondsSinceEpoch;
+    if (GmClient.active == this) GmClient.active = null;
     _keep?.cancel();
     _keep = null;
+    _sub?.cancel();
+    _sub = null;
     _s?.destroy();
     _s = null;
     for (final c in _wait.values) {
@@ -20994,7 +21057,17 @@ class GmClient extends ChangeNotifier {
     _reqLock[request] = gate.future;
     try {
       if (prev != null) await prev;
-      return await _send0(request, fields, reply: true, timeout: timeout, viaNotifyTag: viaNotifyTag);
+      try {
+        return await _send0(request, fields, reply: true, timeout: timeout, viaNotifyTag: viaNotifyTag);
+      } on TimeoutException {
+        // طلبات القراية بس تتعاد مرة بعد إعادة الاتصال — اللي بيغيّر
+        // حاجة (زرار/قناة) ما يتعادش عشان ما يتنفذش مرتين
+        const readOnly = {0, 12, 14, 15, 16, 20, 22, 23, 24};
+        if (!readOnly.contains(request)) rethrow;
+        AppLog.add('STB', 'طلب قراية $request علّق — بتصل من جديد وبعيده مرة واحدة');
+        await connect();
+        return await _send0(request, fields, reply: true, timeout: timeout, viaNotifyTag: viaNotifyTag);
+      }
     } finally {
       gate.complete();
       if (identical(_reqLock[request], gate.future)) _reqLock.remove(request);
@@ -21015,7 +21088,10 @@ class GmClient extends ChangeNotifier {
     if (c == null) return null;
     final p = await c.future.timeout(timeout, onTimeout: () {
       _wait.remove(request);
-      throw TimeoutException('الريسيفر مردش على طلب $request');
+      // الريسيفر مردش خالص: الاتصال غالبًا ميت (ريستارت/قطع) —
+      // نقفله بدل ما يفضل شكله «متصل» وكل طلب يعلّق، واللي جاي يتصل من نفسه
+      _lost();
+      throw TimeoutException('الريسيفر مردش على طلب $request — الاتصال اتقفل وهيتعمل من جديد في المحاولة الجاية');
     });
     if (p.viaNotify) return viaNotifyTag ? kGmViaNotify : null;
     if (p.status != 0) throw StateError(kStbStatus[p.status] ?? 'خطأ ${p.status}');
@@ -21417,7 +21493,8 @@ class GmClient extends ChangeNotifier {
       return await c.future.timeout(timeout);
     } on TimeoutException {
       _wait.remove(request);
-      AppLog.add('STB', 'no reply to $request');
+      AppLog.add('STB', 'no reply to $request — الاتصال غالبًا ميت، بقفله');
+      _lost();
       return null;
     }
   }
@@ -22177,6 +22254,50 @@ bool castVideoNeedsConvert(String codec, int w, int h, double fps,
   return longSide > 1280 || shortSide > 720 || rotation % 360 != 0 || bitrate > 4000000;
 }
 
+/// حد كاش الفيديو المحوّل: 2 جيجا، الأقدم يتمسح الأول (الحالي ما يتمسحش)
+Future<void> pruneCastVideoCache({String? keep, int capBytes = 2 * 1024 * 1024 * 1024}) async {
+  try {
+    final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/cast_vid');
+    if (!await dir.exists()) return;
+    final files = <(File, int, DateTime)>[];
+    var total = 0;
+    await for (final e in dir.list()) {
+      if (e is File) {
+        final st = await e.stat();
+        files.add((e, st.size, st.modified));
+        total += st.size;
+      }
+    }
+    if (total <= capBytes) return;
+    files.sort((a, b) => a.$3.compareTo(b.$3));
+    for (final (f, size, _) in files) {
+      if (total <= capBytes) break;
+      if (f.path == keep) continue;
+      await f.delete().catchError((_) => f);
+      total -= size;
+      AppLog.add('CAST', 'كاش الفيديو: اتمسح الأقدم ${fmtBytes(size)} عشان الحد');
+    }
+  } catch (e) {
+    AppLog.add('CAST', 'تنضيف كاش الفيديو ✗ $e');
+  }
+}
+
+/// مسح كاش الفيديو المحوّل كله يدويًا — بيرجع اللي اتحرر بالبايت
+Future<int> clearCastVideoCache() async {
+  var freed = 0;
+  try {
+    final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/cast_vid');
+    if (!await dir.exists()) return 0;
+    await for (final e in dir.list()) {
+      if (e is File) {
+        freed += await e.length().catchError((_) => 0);
+        await e.delete().catchError((_) => e);
+      }
+    }
+  } catch (_) {}
+  return freed;
+}
+
 /// يجهّز فيديو الموبايل للريسيفر: لو صيغته مش هتتعرض صورة يحوّله H.264،
 /// ولو اختيار تقليل الدقة شغال يحوّله لحد 720p مع تثبيت التدوير (كاش لنفس الملف)
 Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscale = false, int rotate = 0}) async {
@@ -22194,9 +22315,12 @@ Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscal
     final st = await f.stat();
     final dir = Directory('${(await getApplicationDocumentsDirectory()).path}/cast_vid'); // كاش ثابت: المؤقت كان بيتمسح فالتحويل بيتعاد كل مرة
     await dir.create(recursive: true);
-    final out = File('${dir.path}/vid2_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}${rotate == 0 ? '' : '|r$rotate'}').substring(0, 16)}.mp4');
+    // مفتاح الكاش فيه الجودة والتدوير: نفس الفيديو بجودة تانية أو
+    // تدوير تاني ما يرجعش نسخة قديمة مش هي المطلوبة
+    final out = File('${dir.path}/vid3_${md5Hex('${f.path}|${st.size}|${st.modified.millisecondsSinceEpoch}|d${downscale ? 1 : 0}|r${rotate % 360}').substring(0, 16)}.mp4');
     if (await out.exists() && await out.length() > 0) {
       AppLog.add('CAST', 'الفيديو المحوّل جاهز من الكاش — من غير تحويل');
+      unawaited(pruneCastVideoCache(keep: out.path));
       return out;
     }
     note(rotate % 360 != 0
@@ -22204,9 +22328,22 @@ Future<File> prepareCastVideo(File f, void Function(String) note, {bool downscal
         : downscale
             ? 'بقلل جودة الفيديو لحد 720p وبثبت تدويره قبل الإرسال للريسيفر، استنى شوية…'
             : 'الفيديو ده بصيغة الريسيفر مش بيعرض صورتها — بحوّله على الموبايل الأول، استنى شوية…');
-    final ok = await Native.convertVideo(f.path, out.path, rotate: rotate);
+    // تحويل لاسم مؤقت وبعدين تسمية: قفل التطبيق وسط التحويل ما يسيبش
+    // ملف ناقص يتعامل ككاش سليم للأبد
+    final tmpOut = File('${out.path}.tmp.mp4');
+    final ok0 = await Native.convertVideo(f.path, tmpOut.path, rotate: rotate, downscale: downscale);
+    var ok = false;
+    if (ok0 && await tmpOut.exists() && await tmpOut.length() > 0) {
+      await tmpOut.rename(out.path);
+      ok = true;
+    } else {
+      await tmpOut.delete().catchError((_) => tmpOut);
+    }
     AppLog.add('CAST', 'تحويل الفيديو ${ok ? 'تمام ${fmtBytes(await out.length())}' : 'فشل'}');
-    if (ok) return out;
+    if (ok) {
+      unawaited(pruneCastVideoCache(keep: out.path));
+      return out;
+    }
     note('مقدرتش أحوّل الفيديو — هجرّب الأصلي، ممكن يطلع صوت من غير صورة');
   } catch (e) {
     AppLog.add('CAST', 'تجهيز الفيديو ✗ $e');
@@ -22511,8 +22648,10 @@ class Schedule {
       // 2026-12-18: نفس المواعيد/حد الوقت على كل أكسس لوحده (الجهاز ورا أكسس
       // حظر الراوتر مش بيأثر عليه، ولو اتنقل لأكسس تاني يفضل محظور).
       // بنفك بس اللي المواعيد حظرته قبل كده على المكان ده — الحظر اليدوي مبيتلمسش.
+      var apPartial = '';
       if (ApStore.list.any((a) => a.ip.isNotEmpty)) {
         final opened = await ApHeadless.openAll();
+        if (opened.errs.isNotEmpty) apPartial = ' — بس أكسس ما اتطبقش عليه: ${opened.errs.join(' • ')}';
         for (final e in opened.errs) {
           AppLog.add('ROUTER', 'schedule أكسس: $e');
         }
@@ -22546,8 +22685,8 @@ class Schedule {
           }
         }
       }
-      if (d.add.isEmpty && d.remove.isEmpty) return 'مفيش تغيير على الراوتر (الأكسسات اتراجعت)';
-      final msg = '${ok ? 'تم' : 'الراوتر مأكدش'}: حظر ${d.add.length} / فك ${d.remove.length}';
+      if (d.add.isEmpty && d.remove.isEmpty) return 'مفيش تغيير على الراوتر (الأكسسات اتراجعت)$apPartial';
+      final msg = '${ok ? 'تم' : 'الراوتر مأكدش'}: حظر ${d.add.length} / فك ${d.remove.length}$apPartial';
       AppLog.add('ROUTER', 'schedule $msg add=${d.add} remove=${d.remove}');
       if (background && ok) {
         for (final m in d.add) {
@@ -23456,7 +23595,7 @@ class _QuotaPageState extends State<QuotaPage> {
     );
     if (ok != true) return;
     await Store.p.setDouble('quota_gb', double.tryParse(gC.text.trim()) ?? 0);
-    await Store.p.setInt('quota_day', (int.tryParse(dC.text.trim()) ?? 1).clamp(1, 31));
+    await LinkStore.setCycleDay((int.tryParse(dC.text.trim()) ?? 1).clamp(1, 31)); // يوم موحّد للباقة والأجهزة
     final u = double.tryParse(uC.text.trim());
     if (u != null) await Quota.setOffset((u * 1e9).round());
     await Quota.rearm();
@@ -32461,7 +32600,7 @@ Future<({TotoDevice? dev, String? err, String kind})> totoLogin(String ip, Strin
       AppLog.add(tag, 'login ✗ محاولة $attempt • خطوة=${d.step} • نوع=$lastKind • $e');
     }
     d.close();
-    if (lastKind == 'captcha' || lastKind == 'refused') break;
+    if (lastKind == 'captcha' || lastKind == 'refused' || lastKind == 'wrong') break; // باسورد غلط ما يتحاولش مرتين
     if (attempt == 1) await Future.delayed(const Duration(milliseconds: 1500));
   }
   return (dev: null, err: lastKind == 'wrong' ? totoErrAr('wrong', ip) : lastErr, kind: lastKind);
@@ -32927,10 +33066,13 @@ Map<String, String> owrtWhitelistDedupe(
   }
   final connected = connectedMacs.map(normMac).where((m) => m.length == 17).toSet();
   final current = currentMac == null ? '' : normMac(currentMac);
+  // 2026-12-20 (جهاز في القايمة خرج عند التفعيل): حذف ماكات نفس الجهاز
+  // التانية خطر — الجهاز ممكن يرجع بعد إعادة تحميل الواي فاي بماك منهم
+  // فيلاقي نفسه برا القايمة. التنضيف لموبايل أحمد بس (طلبه صريح)،
+  // وباقي الأجهزة كل ماكاتها المعروفة تفضل في قايمة المسموح.
   final identities = <Set<String>>[
     if (myMacs.isNotEmpty || current.length == 17)
       {...myMacs.map(normMac).where((m) => m.length == 17), if (current.length == 17) current},
-    for (final g in groups) g.map(normMac).where((m) => m.length == 17).toSet(),
   ];
   for (final id in identities) {
     final present = out.keys.where(id.contains).toList();
@@ -32960,12 +33102,10 @@ Map<String, String> owrtWhitelistMissingConnected({
   List<Set<String>> groups = const [],
 }) {
   final inList = listMacs.map(normMac).where((m) => m.length == 17).toSet();
-  final identities = <Set<String>>[
-    if (myMacs.isNotEmpty) myMacs.map(normMac).where((m) => m.length == 17).toSet(),
-    for (final g in groups) g.map(normMac).where((m) => m.length == 17).toSet(),
-  ];
-  bool covered(String m) =>
-      inList.contains(m) || identities.any((id) => id.contains(m) && id.any(inList.contains));
+  // 2026-12-20: «نفس الجهاز» بماك تاني في القايمة مش تغطية — الأكسس
+  // بيحكم بالماك اللي الجهاز واصل بيه فعلًا، فلو ده مش في القايمة
+  // هيخرج عند التفعيل ولازم يبان في التحذير ويتضاف بماكه الحالي.
+  bool covered(String m) => inList.contains(m);
   return {
     for (final e in connected.entries)
       if (normMac(e.key).length == 17 && !covered(normMac(e.key))) normMac(e.key): e.value,
@@ -33796,7 +33936,13 @@ class OwrtAp {
   /// دخول مرة واحدة. بيرجع سبب الفشل بالعربي أو null لو تمام.
   /// الدخول بـubus لوحده مش كفاية: بنجرّب قراية uci بعديه، ولو اترفضت
   /// (صلاحيات rpcd ناقصة على صورة tiny) بنبدّل لمسار LuCI RPC بنفس الباسورد.
+  static final Map<String, int> _loginBrake = {};
+
   Future<String?> login(String pass) async {
+    final brakeKey = '${cfg.ip}|${pass.hashCode}';
+    if (DateTime.now().millisecondsSinceEpoch < (_loginBrake[brakeKey] ?? 0)) {
+      return 'الباسورد ده اتجرب على ${cfg.name} وطلع غلط — مش هحاول بيه تاني دلوقتي. اكتب الباسورد الصح وهيتحاول فورًا.';
+    }
     final user = cfg.user.isEmpty ? 'root' : cfg.user;
     Object? ubusErr;
     try {
@@ -33810,6 +33956,12 @@ class OwrtAp {
       return null;
     } catch (e) {
       ubusErr = e;
+      // رفض الدخول نفسه (باسورد غلط) ما يروحش LuCI بنفس الباسورد تاني؛
+      // مسار LuCI لما الدخول ينجح وقراية uci تترفض صلاحيات بس
+      if (_sid.isEmpty && ('$e'.contains('كود 6') || '$e'.contains('Access denied'))) {
+        _loginBrake[brakeKey] = DateTime.now().millisecondsSinceEpoch + 10 * 60000;
+        return 'اسم المستخدم أو باسورد إدارة الأكسس غلط';
+      }
       AppLog.add('AP', '${cfg.name} ubus ✗ $e — بجرب مسار LuCI');
     }
     try {
@@ -33827,6 +33979,7 @@ class OwrtAp {
       AppLog.add('AP', '${cfg.name} LuCI RPC ✗ $e');
       final s = '$ubusErr $e';
       if (s.contains('كود 6') || s.contains('Access denied') || s.contains('رفض')) {
+        _loginBrake[brakeKey] = DateTime.now().millisecondsSinceEpoch + 10 * 60000;
         return 'اسم المستخدم أو باسورد إدارة الأكسس غلط — أو إضافة luci-mod-rpc مش مثبّتة على الأكسس (System ثم Software)';
       }
       return 'مقدرتش أكلم الأكسس على ${cfg.ip}: $ubusErr';
@@ -34144,6 +34297,16 @@ class OwrtAp {
     if (saved.isEmpty) return;
     final merged = speedMergeIps(saved.values.toList(), {for (final c in clients) c.mac: c.ip});
     ApStore.setSpeedOf(cfg.id, {for (final l in merged) l.mac: l});
+    // ما نكتبش على الأكسس مع كل قراية: لو ملف القواعد على الجهاز
+    // هو المطلوب بالظبط والسكربت موجود، القواعد شغالة وخلاص.
+    // إعادة التطبيق بس لو الملف اختلف (ريستارت/عنوان اتغيّر/حذف).
+    try {
+      final cur = await _exec('/bin/sh', ['-c', 'cat /etc/a2r-speed.conf 2>/dev/null; test -x /usr/sbin/a2r-speed && echo A2R_SPEED_OK']);
+      if (cur.out.contains('A2R_SPEED_OK') &&
+          cur.out.replaceAll('A2R_SPEED_OK', '').trim() == speedConfText(merged).trim()) {
+        return;
+      }
+    } catch (_) {}
     final r = await applySpeed(merged);
     if (!r.ok) AppLog.add('AP', '${cfg.name} speed reapply ✗ ${r.msg}');
   }
@@ -34346,7 +34509,27 @@ class OwrtAp {
   /// تفعيل/إلغاء القايمة البيضاء (allow) على واجهات البث + قراية راجعة.
   /// بتتحفظ في uci فبترجع بعد الريستارت لوحدها.
   Future<({bool ok, String msg})> applyWhitelist(bool enable, List<String> macs, {Set<String> myMacs = const {}}) async {
-    // نفس الجهاز مرة واحدة بالماك المتصل فعلًا — القديم ما يرجعش للأكسس
+    // قراية طازة قبل التفعيل: الماك اللي الجهاز واصل بيه فعلًا دلوقتي
+    // هو اللي الأكسس هيحكم بيه، وقايمة شاشة قديمة ممكن تخرّج جهاز
+    // مختار لو ماكه اتغيّر (عشوائي) من ساعة القراية اللي فاتت.
+    var connectedBefore = <String, String>{};
+    if (enable) {
+      try {
+        await read();
+      } catch (e) {
+        return (ok: false, msg: 'مقدرتش أقرا المتصلين دلوقتي من ${cfg.name} قبل التفعيل — مش هفعّل على قايمة قديمة عشان جهاز مختار ما يخرجش');
+      }
+      final sel = macs.map(normMac).where((m) => m.length == 17).toSet();
+      for (final c in clients) {
+        if (c.page == 'lan' || normMac(c.mac).length != 17) continue;
+        connectedBefore[normMac(c.mac)] = c.name;
+        // جهاز مختار بهوية معروفة وواصل بماك تاني: ماكه الحالي يدخل
+        // القايمة برضو، وإلا هيخرج رغم إنه مختار
+        if (DevAlias.expand([c.mac]).any(sel.contains)) sel.add(normMac(c.mac));
+      }
+      macs = sel.toList();
+    }
+    // موبايل أحمد مرة واحدة بالماك المتصل فعلًا — القديم ما يرجعش للأكسس
     final cleanMacs = enable
         ? owrtWhitelistDedupe({for (final m in macs) m: ''},
                 myMacs: {...myMacs, ...DevAlias.me},
@@ -34427,6 +34610,17 @@ class OwrtAp {
                   ? old[m]!
                   : (clients.where((c) => c.mac == m).map((c) => c.name).firstOrNull ?? ApStore.allClientNames[m] ?? ''),
           });
+          // نجاح وهمي ممنوع: جهاز كان متصل ومختار وما رجعش بعد
+          // التفعيل يتقال صراحة، مش «تمام» وخلاص
+          final afterMacs = {for (final c in clients) if (c.page != 'lan') normMac(c.mac)};
+          final gone = connectedBefore.entries
+              .where((e) => plan.macs.contains(e.key) && !afterMacs.contains(e.key))
+              .toList();
+          AppLog.add('AP', '${cfg.name} whitelist متصلين قبل=${connectedBefore.length} بعد=${afterMacs.length} مختار ما رجعش=${gone.length}');
+          if (gone.isNotEmpty) {
+            final names = gone.map((e) => e.value.isNotEmpty ? e.value : 'جهاز').join('، ');
+            return (ok: false, msg: 'القايمة البيضاء اتفعّلت على ${cfg.name} بس $names كان متصل ومختار وما رجعش بعد التفعيل — ممكن ماكه بيتغيّر كل اتصال (عشوائي)، ثبّت ماكه من إعدادات الواي فاي على شبكة الأكسس وبعدين ضيف المتصلين دلوقتي');
+          }
         }
         return (ok: true, msg: enable
             ? 'القايمة البيضاء اتفعّلت على ${cfg.name} ✓ بس ${plan.macs.length} جهاز مسموح يتصل (اتأكدت، والقايمة محفوظة وبتفضل بعد الريستارت)'
@@ -34453,7 +34647,9 @@ class OwrtAp {
     ApStore.setWhitelistOf(cfg.id, saved);
     try {
       await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(saved.keys));
-    } catch (_) {}
+    } catch (e) {
+      return (ok: false, msg: 'اتشال من قايمة التطبيق بس كتابة ملف القايمة على ${cfg.name} فشلت — دوس اقرا وحاول تاني عشان ما يرجعش من نسخة الأكسس');
+    }
     return (ok: true, msg: 'اتشال من القايمة البيضاء ✓');
   }
 
@@ -34468,7 +34664,9 @@ class OwrtAp {
     ApStore.setWhitelistOf(cfg.id, list);
     try {
       await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(list.keys));
-    } catch (_) {}
+    } catch (e) {
+      return (ok: false, msg: 'القايمة اتحفظت في التطبيق بس كتابتها على ${cfg.name} فشلت — لسه مش مفعّلة، ودوس اقرا وحاول تاني قبل التفعيل');
+    }
     return (ok: true, msg: 'القايمة البيضاء اتحفظت ✓ (${list.length} جهاز) — لسه مش مفعّلة');
   }
 
@@ -35504,10 +35702,17 @@ class _TotoPageState extends State<TotoPage> {
           // fix18: يمكن اتنقل لعنوان من شبكة البيت (زي 192.168.7.2) — نجرّب العناوين المتوقعة الأول، وبعدين ندوّر في الشبكة مرة واحدة
           final found = await _findElsewhere(ip);
           if (found != null) {
+            if (ip.isNotEmpty && found != ip) {
+              // عنوان محفوظ ما ردش ولقينا أكسس تاني: ما نبدّلش بصمت،
+              // ممكن يكون أكسس تاني وباسورد المكان يروح لجهاز غلط
+              status = 'الأكسس مش بيرد على $ip، ولقيت أكسس على $found — ما بدّلتش العنوان لوحدي. لو ده هو نفس الجهاز اكتب $found في الخانة ودوس دخول.';
+              return;
+            }
             ipC.text = found;
-            TotoStore.ip = found;
+            cfg.ip = found;
+            ApStore.update(cfg);
             reachable = true;
-            status = ip.isEmpty ? 'لقيت الأكسس على $found ✓ (اتحفظ)' : 'الأكسس مكانش على $ip — لقيته على $found ✓';
+            status = 'لقيت الأكسس على $found ✓ (اتحفظ)';
             return;
           }
           if (ip.isEmpty) {
@@ -35519,7 +35724,11 @@ class _TotoPageState extends State<TotoPage> {
       });
 
   Future<String?> _findElsewhere(String saved) async {
-    final cands = totoFallbackIps(saved, phonePrefix: net?.prefix ?? '', homePrefix: TotoStore.homePrefix);
+    // عناوين أماكن أكسس تانية ما تتاخدش لمكان ده أبدًا
+    final otherIps = {for (final a in ApStore.list) if (a.id != cfg.id && a.ip.isNotEmpty) a.ip, if (Store.routerIp != null) Store.routerIp!};
+    final cands = totoFallbackIps(saved, phonePrefix: net?.prefix ?? '', homePrefix: TotoStore.homePrefix)
+        .where((c) => !otherIps.contains(c))
+        .toList();
     for (final c in cands) {
       if (!await port80Open(c)) continue;
       final d = TotoDevice(c);
@@ -35537,7 +35746,7 @@ class _TotoPageState extends State<TotoPage> {
     if (_autoScanned || prefix.isEmpty) return null;
     _autoScanned = true;
     if (mounted) setState(() => status = '${saved.isEmpty ? 'العنوان فاضي' : 'الأكسس مش بيرد على $saved'} — بدوّر عليه في $prefix.x…');
-    final f = await scanForToto(prefix);
+    final f = (await scanForToto(prefix)).where((c) => !otherIps.contains(c)).toList();
     return f.isEmpty ? null : f.first;
   }
 
@@ -35570,12 +35779,14 @@ class _TotoPageState extends State<TotoPage> {
   Future<void> _scan() => _run('بدوّر على الأكسس في الشبكة…', () async {
         net ??= await readPhoneNet();
         final extra = [for (final h in widget.hosts) if (RegExp(r'toto|zioncom', caseSensitive: false).hasMatch(h.vendor + h.name)) h.ip];
-        final f = await scanForToto(net!.prefix, extra: extra);
+        final otherIps = {for (final a in ApStore.list) if (a.id != cfg.id && a.ip.isNotEmpty) a.ip, if (Store.routerIp != null) Store.routerIp!};
+        final f = (await scanForToto(net!.prefix, extra: extra)).where((c) => !otherIps.contains(c)).toList();
         if (f.isEmpty) {
           status = 'ملقتش صفحة أكسس على ${net!.prefix}.x';
         } else {
           ipC.text = f.first;
-          TotoStore.ip = f.first;
+          cfg.ip = f.first;
+          ApStore.update(cfg);
           reachable = true;
           status = 'لقيته على ${f.join('، ')}';
         }
@@ -35878,10 +36089,11 @@ class _TotoPageState extends State<TotoPage> {
 
   /// ماكات موبايلي لحماية القايمة البيضاء: الحالي فعلًا (ولو عشوائي
   /// ومتخمّن) من غير ماك الأكسس المشترك — التفعيل من غيره ممنوع.
+  // التخمين (_meGuess) ما يدخلش حماية القايمة: لو غلط ممكن تتقفل برا.
+  // يفضل اقتراح في الشاشة وأحمد يأكده بنفسه «أيوه ده» الأول.
   Set<String> get _myMacsWl => {
         for (final m in _myMacs)
           if (!TotoStore.knownApMacs.contains(normMac(m))) normMac(m),
-        if (_meGuess != null) normMac(_meGuess!.mac),
       };
 
   bool _isMe(TotoClient c) => DevAlias.me.contains(c.mac) || ((net?.ip ?? '').isNotEmpty && c.ip == net!.ip);
@@ -36228,8 +36440,6 @@ class _TotoPageState extends State<TotoPage> {
     for (final c in apNow) {
       if (myIp.isNotEmpty && c.ip == myIp) return normMac(c.mac);
     }
-    final guess = _meGuess;
-    if (guess != null) return normMac(guess.mac);
     return apNow.where((c) => mine.contains(normMac(c.mac))).map((c) => normMac(c.mac)).firstOrNull ??
         widget.hosts
             .where((h) => h.miss == 0 && myIp.isNotEmpty && h.ip == myIp && normMac(h.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(h.mac)))
@@ -36726,7 +36936,7 @@ class _TotoPageState extends State<TotoPage> {
           const SizedBox(height: 6),
           _speedPresets(downC, upC),
           const SizedBox(height: 8),
-          const Text('الحد ده على الأكسس كله (واي فاي وكبل) ومنفصل عن حد كل جهاز، وبيفضل بعد الريستارت.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+          const Text('الحد ده تنزيل واي فاي الأكسس بس — جهاز الكبل تنزيله برا الحد ورفعه داخل سقف الرفع ومنفصل عن حد كل جهاز، وبيفضل بعد الريستارت.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
         ]),
         actions: [
           if (cur != null) TextButton(onPressed: () => Navigator.pop(ctx, 'clear'), child: const Text('إلغاء التحديد', style: TextStyle(color: kBad))),
@@ -37008,7 +37218,7 @@ class _TotoPageState extends State<TotoPage> {
               child: ListTile(
                 leading: const Icon(Icons.router_rounded, color: kGold),
                 title: const Text('سرعة الأكسس كله'),
-                subtitle: Text(ApStore.speedOf(cfg.id)['AP'] == null ? 'من غير حد — يشمل الواي فاي والكبل' : '${speedAr(ApStore.speedOf(cfg.id)['AP']!)} • يشمل الواي فاي والكبل', style: const TextStyle(fontSize: 12)),
+                subtitle: Text(ApStore.speedOf(cfg.id)['AP'] == null ? 'من غير حد — تنزيل واي فاي الأكسس بس' : '${speedAr(ApStore.speedOf(cfg.id)['AP']!)} • تنزيل واي فاي الأكسس بس', style: const TextStyle(fontSize: 12)),
                 trailing: TextButton(onPressed: busy ? null : _apSpeedEdit, child: const Text('حدد')),
               ),
             ),
@@ -40935,7 +41145,10 @@ class LinkStore {
   static Future<void> setCycleDay(int day) async {
     final now = DateTime.now();
     final oldK = linkCycleKey(now, cycleDay), newK = linkCycleKey(now, day.clamp(1, 31));
+    // يوم واحد للباقة وحدود الأجهزة: المفتاحين مراية لبعض دايمًا
     await Store.p.setInt('link_cycle_day', day.clamp(1, 31));
+    await Store.p.setInt('quota_day', day.clamp(1, 31));
+    await Store.p.remove('cycle_conflict');
     if (oldK == newK) return;
     for (final d in LinkUsage.allDevs()) {
       for (final k in ['link_alert_${d.id}', 'link_cut_hold_${d.id}', 'link_cut_ntf_${d.id}']) {
@@ -41265,6 +41478,11 @@ class LinkUsage {
   static Future<void> checkLimit(LinkDev d, Map<String, dynamic> snap) async {
     final gb = LinkStore.limitGb(d.id);
     if (gb <= 0) return;
+    // تنبيه الحد ما يطلعش على لقطة قديمة أو صلاحية مقفولة، وما
+    // نكتبش «اتنبه» عشان التنبيه يطلع بعد السحبة الجديدة
+    final seenMs = LinkStore.seen(d.id);
+    if (seenMs == 0 || DateTime.now().millisecondsSinceEpoch - seenMs > 2 * 3600000) return;
+    if (d.kind != 'pc' && (snap['perm'] as Map?)?['usage'] == false) return;
     final now = DateTime.now();
     final used = linkLimitUsed(snap, now, startDay: LinkStore.cycleDay, mobileOnly: LinkStore.countMobileOnly(d.id), pc: d.kind == 'pc').used; // v1.0.80: من غير «جوه البيت»
     final period = linkCycleKey(now, LinkStore.cycleDay);
@@ -41314,19 +41532,27 @@ class LinkUsage {
 // الحظر اللي القطع عمله بيتسجل لوحده (link_cut_<id>) — الحظر اليدوي عمره ما بيتفك من هنا.
 
 /// القرار (pure — عليه اختبارات). rec = الحظر اللي اتعمل (لو فيه)، hold = الشهر اللي رجّعت فيه النت بإيدك
-String linkCutDecide({required bool enabled, required int limitBytes, required int used, required String period, Map? rec, String hold = '', bool online = false, int nowMs = 0}) {
+String linkCutDecide({required bool enabled, required int limitBytes, required int used, required String period, Map? rec, String hold = '', bool online = false, int nowMs = 0, bool fresh = true}) {
   final over = enabled && limitBytes > 0 && used >= limitBytes;
   if (rec != null) {
     if ('${rec['p']}' != period) return 'restore'; // شهر جديد
     // حظر اتبعت ومتأكدناش منه (التطبيق اتقفل في النص)؟ نراجعه الأول
-    if ((rec['b'] as List? ?? const []).any((b) => b is Map && b['pend'] == true)) return over ? 'extend' : 'restore';
-    if (!over) return 'restore'; // الحد اتشال/زاد أو القطع اتقفل
+    if ((rec['b'] as List? ?? const []).any((b) => b is Map && b['pend'] == true)) {
+      if (!fresh) return 'none'; // بيانات قديمة: لا نمد ولا نفك على لقطة ناقصة
+      return over ? 'extend' : 'restore';
+    }
+    if (!over) {
+      // الحد اتشال أو القطع اتقفل = رجوع حتى لو البيانات قديمة،
+      // إنما «تحت الحد» من لقطة قديمة ما يفكش قطع قائم
+      if (!enabled || limitBytes <= 0) return 'restore';
+      return fresh ? 'restore' : 'none';
+    }
     // الجهاز اتسحب منه دلوقتي = لسه على شبكة البيت (لف من طريق تاني) → نحظره من الطريق ده كمان
     final at = (rec['at'] as num?)?.toInt() ?? 0;
-    if (online && nowMs - at > 3 * 60000) return 'extend';
+    if (fresh && online && nowMs - at > 3 * 60000) return 'extend';
     return 'none';
   }
-  if (over && hold != period) return 'cut';
+  if (over && fresh && hold != period) return 'cut'; // مفيش قطع على لقطة قديمة
   return 'none';
 }
 
@@ -41652,8 +41878,17 @@ class LinkCut {
     final now = DateTime.now();
     final u = _usage(d, snap, now);
     final r = rec(d.id);
+    // بيانات جديدة = سحبة ناجحة قريبة (ساعتين) وصلاحية الاستخدام مش
+    // مقفولة (المقفولة بتضخّم الرقم بـ«جوه البيت»). الكمبيوتر مفيهوش
+    // الصلاحية دي فغيابها ما يمنعش.
+    final seenMs = LinkStore.seen(d.id);
+    final permOff = d.kind != 'pc' && (snap?['perm'] as Map?)?['usage'] == false;
+    final fresh = snap != null && seenMs > 0 && now.millisecondsSinceEpoch - seenMs <= 2 * 3600000 && !permOff;
     final a = linkCutDecide(
-        enabled: enabled(d.id), limitBytes: u.limit, used: u.used, period: _period(now), rec: r, hold: hold(d.id), online: online, nowMs: now.millisecondsSinceEpoch);
+        enabled: enabled(d.id), limitBytes: u.limit, used: u.used, period: _period(now), rec: r, hold: hold(d.id), online: online, nowMs: now.millisecondsSinceEpoch, fresh: fresh);
+    if (a == 'none' && !fresh && enabled(d.id) && u.limit > 0 && u.used >= u.limit && r == null) {
+      await _setNote(d.id, 'عدّى الحد في آخر سحبة — مستني سحبة جديدة قبل القطع');
+    }
     final cur = need(d.id);
     if (a == 'none' && r == null && cur.isEmpty && hold(d.id) != _period(now) && note(d.id).isNotEmpty) await _setNote(d.id, ''); // شهر جديد
     if (a == 'none') {
@@ -41666,6 +41901,10 @@ class LinkCut {
     }
     if (a == 'extend' && cur == 'restore') return cur;
     await _setNeed(d.id, a);
+    if (a == 'cut' || a == 'extend') {
+      await Store.p.setString('link_cut_need_p_${d.id}', _period(now));
+      await Store.p.setInt('link_cut_need_at_${d.id}', seenMs);
+    }
     return a;
   }
 
@@ -41714,6 +41953,17 @@ class LinkCut {
           totoErr = o.errs.isEmpty ? null : o.errs.join(' • ');
         }
         final n = need(d.id);
+        if (n == 'cut' || n == 'extend') {
+          final np = Store.p.getString('link_cut_need_p_${d.id}') ?? '';
+          final na = Store.p.getInt('link_cut_need_at_${d.id}') ?? 0;
+          final stale = np != _period(DateTime.now()) || na == 0 || DateTime.now().millisecondsSinceEpoch - na > 2 * 3600000;
+          if (stale) {
+            await _setNeed(d.id, '');
+            await _setNote(d.id, 'طلب قطع قديم اتلغى — مستني سحبة جديدة قبل القطع');
+            out.add('${d.name}: طلب قطع قديم اتلغى، مستني سحبة جديدة');
+            continue;
+          }
+        }
         try {
           out.add(n == 'restore'
               ? await _restore(d, r, aps, totoErr, background: background)
@@ -42555,7 +42805,8 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
           cycle: s.totalBytes));
     }
     final sorted = netRowsSorted(rows);
-    final rest = netRest(routerCycle: Quota.routerTotal, knownCycle: knownCycle);
+    final routerFresh = Quota.routerAt > 0 && DateTime.now().millisecondsSinceEpoch - Quota.routerAt < 3 * 3600000;
+    final rest = routerFresh ? netRest(routerCycle: Quota.routerTotal, knownCycle: knownCycle) : null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -42601,13 +42852,15 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
           Row(children: [
             Expanded(
                 child: Text('باقي الأجهزة (${unknown} جهاز: تلفزيون/ريسيفر/ضيوف…)', style: const TextStyle(fontWeight: FontWeight.w600))),
-            Text(rest.rest == null ? '—' : '≈ ${fmtBytes(rest.rest!)}', style: const TextStyle(fontWeight: FontWeight.bold, color: kGold)),
+            Text(rest?.rest == null ? '—' : '≈ ${fmtBytes(rest!.rest!)}', style: const TextStyle(fontWeight: FontWeight.bold, color: kGold)),
           ]),
           const SizedBox(height: 4),
           Text(
               Quota.routerTotal == null
                   ? 'إجمالي الراوتر لسه ما اتقراش، فالباقي مش هيتحسب. افتح «باقة النت» مرة.'
-                  : 'الباقي تقريبي: إجمالي الراوتر في الفترة (${fmtBytes(Quota.routerTotal!)}) ناقص مجموع المعروفين${rest.over ? ' — والمعروفين أكبر من إجمالي الراوتر لاختلاف توقيت القرايات' : ''}. علشان تعرف كل جهاز لوحده، نزّل A2R Link عليه واربطه من «ضيف جهاز».',
+                  : !routerFresh
+                      ? 'قراية إجمالي الراوتر قديمة (أكتر من 3 ساعات)، فالباقي مش هيتحسب برقم ممكن يكون من فترة تانية. افتح «باقة النت» وحدّث.'
+                      : 'الباقي تقريبي: إجمالي الراوتر في الفترة (${fmtBytes(Quota.routerTotal!)}) ناقص مجموع المعروفين${rest?.over == true ? ' — والمعروفين أكبر من إجمالي الراوتر لاختلاف توقيت القرايات' : ''}. علشان تعرف كل جهاز لوحده، نزّل A2R Link عليه واربطه من «ضيف جهاز».',
               style: const TextStyle(color: kMuted, fontSize: 11.5, height: 1.5)),
         ]),
       ),
