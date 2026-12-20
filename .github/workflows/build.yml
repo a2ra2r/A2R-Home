@@ -2167,7 +2167,7 @@ jobs:
       - name: Player ABIs — arm64 only (نسخ المشغل الزايدة وملف الويب يتشالوا)
         run: |
           python3 - <<'PYABI'
-          import glob, sys
+          import glob, re, sys
           # ملف hls بتاع نسخة الويب من المشغل (~0.4 ميجا) مش مستخدم على أندرويد
           BLOCK_KTS = '''
           android {
@@ -2196,13 +2196,25 @@ jobs:
           done = False
           for f in glob.glob('android/app/build.gradle*'):
               s = open(f, encoding='utf-8').read()
-              if 'abiFilters' in s:
-                  print(f, '— فيها abiFilters أصلًا، مش هتتلمس')
-                  done = True
-                  continue
-              s += BLOCK_KTS if f.endswith('.kts') else BLOCK_GROOVY
+              # قالب Flutter نفسه فيه abiFilters بكل المعالجات، فبنستبدل قيمتها
+              # مش بنعدّي عليها: وجود الكلمة مش معناه إن الفلتر مطبّق.
+              s, n1 = re.subn(r'abiFilters\s*\+?=\s*listOf\([^)]*\)',
+                              'abiFilters = listOf("arm64-v8a")', s)
+              s, n2 = re.subn(r'abiFilters\s+(?:"[^"]*"\s*,?\s*)+',
+                              'abiFilters "arm64-v8a"\n', s)
+              if n1 or n2:
+                  print(f, '— abiFilters الموجودة اتستبدلت بـ arm64-v8a بس')
+              else:
+                  s += BLOCK_KTS if f.endswith('.kts') else BLOCK_GROOVY
+                  print(f, '— اتضاف فلتر arm64-v8a')
+              if 'ignoreAssetsPattern' not in s:
+                  s += ('\nandroid {\n    androidResources {\n'
+                        '        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!hls*.js"\n'
+                        '    }\n}\n') if f.endswith('.kts') else (
+                        '\nandroid {\n    androidResources {\n'
+                        '        ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!hls*.js"\n'
+                        '    }\n}\n')
               open(f, 'w', encoding='utf-8').write(s)
-              print(f, '— اتضاف فلتر arm64-v8a')
               done = True
           if not done:
               print('::error title=ABI::ملقتش android/app/build.gradle* — مش هقدر أضيف الفلتر')
@@ -2395,7 +2407,8 @@ jobs:
           echo "- ABIs: $ABIS — حجم الـ APK: **${SZ} ميجا**" >> "$GITHUB_STEP_SUMMARY"
           for A in $ABIS; do
             if [ "$A" != "arm64-v8a" ]; then
-              echo "::warning title=ABI::لسه فيه نسخ مشغّل لـ $A جوه الـ APK — فلتر abiFilters ما اتطبّقش"
+              echo "::error title=ABI::لسه فيه نسخ مشغّل لـ $A جوه الـ APK — فلتر abiFilters ما اتطبّقش"
+              exit 1
             fi
           done
           if unzip -l A2R-Home.apk | grep -q 'assets/web/hls'; then
