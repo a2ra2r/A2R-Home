@@ -309,31 +309,13 @@ class _FoldCardState extends State<FoldCard> {
 
 /// حالة الاتصال الحالية (بتتحدث من كل تبويب) — بيعرضها الشريط اللي فوق
 class Live {
-  static bool router = false;
-  static bool pc = false;
+  static final router = ValueNotifier<bool>(false);
+  static final pc = ValueNotifier<bool>(false);
+  static final receiver = ValueNotifier<bool>(false);
 }
 
-class StatusStrip extends StatefulWidget {
+class StatusStrip extends StatelessWidget {
   const StatusStrip({super.key});
-  @override
-  State<StatusStrip> createState() => _StatusStripState();
-}
-
-class _StatusStripState extends State<StatusStrip> {
-  Timer? _t;
-  @override
-  void initState() {
-    super.initState();
-    _t = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _t?.cancel();
-    super.dispose();
-  }
 
   /// شكل 3 (2026-12-09): chip تدوس عليه يوديك تبويبه، ولو مش متصل بيحاول يتصل
   Widget _dot(String name, bool on, VoidCallback tap) => Material(
@@ -364,7 +346,7 @@ class _StatusStripState extends State<StatusStrip> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([kAppTab, kChChromeHidden]),
+      listenable: Listenable.merge([kAppTab, kChChromeHidden, Live.router, Live.pc, Live.receiver]),
       builder: (c, _) {
         // sortfix P3: شريط الحالة بيختفي مع هيدر القنوات لما تسكرول لتحت (تبويب الريسيفر بس)
         final hide = kChChromeHidden.value && kAppTab.value == 2;
@@ -379,15 +361,15 @@ class _StatusStripState extends State<StatusStrip> {
                     Flexible(
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
-                        child: _dot('الراوتر', Live.router, () {
+                        child: _dot('الراوتر', Live.router.value, () {
                           _go(0);
-                          if (!Live.router) kRouterRetry.value++;
+                          if (!Live.router.value) kRouterRetry.value++;
                         }),
                       ),
                     ),
                     // في تبويب الريسيفر كارت الريسيفر فيه حالته — منكررهاش
-                    if (kAppTab.value != 2) Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الريسيفر', GmClient.active?.connected ?? false, () => _go(2)))),
-                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الكمبيوتر', Live.pc, () => _go(3)))),
+                    if (kAppTab.value != 2) Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الريسيفر', Live.receiver.value, () => _go(2)))),
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: _dot('الكمبيوتر', Live.pc.value, () => _go(3)))),
                   ]),
                 ),
         );
@@ -702,7 +684,11 @@ class _LogPageState extends State<LogPage> {
         IconButton(
             icon: const Icon(Icons.delete_outline),
             tooltip: 'امسح',
-            onPressed: () => AppLog.I.clear()),
+            onPressed: () async {
+              if (!await confirm(context, 'امسح السجل كله؟ سجل المرة اللي فاتت هيروح نهائي ومش هيرجع في المشاركة.')) return;
+              await AppLog.I.clear();
+              if (context.mounted) toast(context, 'السجل اتمسح ✓');
+            }),
       ]),
       body: Column(children: [
         Padding(
@@ -1319,22 +1305,13 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
   }
 
   void _checkNew(Set<String> before) {
-    final known = Store.knownDevices;
-    final fold = _fold;
-    final keys = hosts.values.map((h) => h.mac.isNotEmpty ? h.mac : h.ip).toList();
-    if (known.isEmpty) {
-      Store.addKnown(keys);
-      return;
+    // نظام واحد لتنبيه الجهاز الجديد: المحرك NewDevAlert ومفتاحه هو البوابة الوحيدة.
+    // هنا عرض بس: شارة «جديد» للي المحرك قال عليهم جدد في آخر فحص، والمفتاح
+    // المقفول يعني لا إشعار ولا شارة. ذاكرة known_devs القديمة مهملة وتتمسح.
+    if (Store.p.containsKey('known_devs')) unawaited(Store.p.remove('known_devs'));
+    for (final h in hosts.values) {
+      h.isNew = NewDevAlert.enabled && h.mac.isNotEmpty && NewDevAlert.lastFreshMacs.contains(normMac(h.mac));
     }
-    // 2026-12-01: نفس جهاز تاني (اتنقل بين الشبكتين) أو MAC تاني لجهاز معروف = مش جديد
-    bool knownAlias(LanHost h) => h.mac.isNotEmpty && DevAlias.expand([h.mac]).any((m) => known.contains(m) || known.contains(m.toLowerCase()));
-    final fresh = hosts.values.where((h) => !known.contains(h.mac.isNotEmpty ? h.mac : h.ip) && h.ip != net?.ip && !fold.containsKey(h.ip) && !knownAlias(h)).toList();
-    for (final h in fresh) {
-      h.isNew = true;
-      final n = label(h);
-      Native.notify('جهاز جديد على الشبكة', '$n — ${h.ip}${h.mac.isEmpty ? '' : ' — ${h.mac}'}');
-    }
-    if (fresh.isNotEmpty) Store.addKnown(keys);
   }
 
   String label(LanHost h) => _nameInfo(h).name;
@@ -1471,7 +1448,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       'new': all.where((h) => h.isNew).length,
       'blocked': all.where(_blocked).length,
     };
-    Live.router = router != null;
+    Live.router.value = router != null;
     return PopScope(
       canPop: !devView,
       onPopInvokedWithResult: (did, _) {
@@ -1754,8 +1731,8 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
             child: Row(children: [
               const Icon(Icons.apps_rounded, color: kGold),
               const SizedBox(width: 10),
-              const Text('كل الأدوات ', style: TextStyle(color: kGold, fontWeight: FontWeight.w700)),
-              Expanded(child: Text('(${tools.length}: الواي فاي، SMS، DNS، الأكسس، ريستارت…)', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: kMuted))),
+              Text('كل الأدوات (${tools.length})', style: const TextStyle(color: kGold, fontWeight: FontWeight.w700)),
+              const Expanded(child: Text('الواي فاي، SMS، DNS، الأكسس، ريستارت…', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: kMuted))),
               const Icon(Icons.chevron_left_rounded, color: kMuted),
             ]),
           ),
@@ -1815,7 +1792,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
 
   Widget _routerCard() {
     final r = router;
-    Live.router = r != null;
+    Live.router.value = r != null;
     if (r == null) {
       return Card(
         child: ListTile(
@@ -4182,7 +4159,8 @@ class _IptvPageState extends State<IptvPage> {
   @override
   Widget build(BuildContext context) {
     final groups = items.map((e) => e.group).where((g) => g.isNotEmpty).toSet().toList()..sort();
-    final shown = items.where((e) => (group.isEmpty || e.group == group) && (q.isEmpty || e.name.toLowerCase().contains(q.toLowerCase()))).take(500).toList();
+    final qk = chSearchKey(q);
+    final shown = items.where((e) => (group.isEmpty || e.group == group) && chSearchHitKey(e.name, 0, qk)).take(500).toList();
     return Scaffold(
       appBar: AppBar(title: const Text('قنوات IPTV'), actions: [
         IconButton(icon: const Icon(Icons.link), tooltip: 'من رابط', onPressed: fromUrl),
@@ -5851,6 +5829,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
 
   List<StbChannel> _shown() {
     final f = favs;
+    final qk = chSearchKey(q);
     return channels
         .where((c) =>
             c.radio == radio &&
@@ -5859,7 +5838,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
             (!hdOnly || c.hd) &&
             (!ftaOnly || !c.scrambled) &&
             (satF == null || gmSatOf(c.id) == satF!.index) &&
-            (q.isEmpty || c.name.toLowerCase().contains(q.toLowerCase()) || '${c.index + 1}' == q.trim()))
+            chSearchHitKey(c.name, c.index + 1, qk))
         .toList();
   }
 
@@ -8551,8 +8530,8 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       case 'word':
         final w = await askText(context, 'اختار القنوات اللي في اسمها', hint: 'مثلاً: MBC');
         if (w == null || w.trim().isEmpty || !mounted) return;
-        final q = w.trim().toLowerCase();
-        ids = {for (final c in vw) if (c.name.toLowerCase().contains(q)) c.id};
+        final qk = chSearchKey(w);
+        ids = {for (final c in vw) if (chSearchHitKey(c.name, c.index + 1, qk)) c.id};
       case 'sat':
         return _sat();
       case 'inv':
@@ -14295,7 +14274,8 @@ class DishTp {
 /// ترتيب قايمة اختيار القناة: الشغالة دلوقتي ← آخر قنوات اتظبطت ← المفضلة ← الباقي (تلفزيون بس)
 List<(String, List<StbChannel>)> dishChannelSections(List<StbChannel> all, {String? playingId, required List<String> recent, required Set<String> favs, String q = ''}) {
   final tv = all.where((c) => !c.radio).toList();
-  bool hit(StbChannel c) => q.trim().isEmpty || c.name.toLowerCase().contains(q.trim().toLowerCase()) || '${c.index + 1}' == q.trim();
+  final qk = chSearchKey(q);
+  bool hit(StbChannel c) => chSearchHitKey(c.name, c.index + 1, qk);
   final used = <String>{};
   List<StbChannel> take(Iterable<StbChannel> it) => [
         for (final c in it)
@@ -16115,8 +16095,19 @@ class AppLog extends ChangeNotifier {
     return b.toString();
   }
 
-  void clear() {
+  /// مسح حقيقي: الجلسة دي واللي فاتت والملف على القرص وملف المشاركة المؤقت
+  Future<void> clear() async {
     lines.clear();
+    prevSession = '';
+    _flushT?.cancel();
+    _flushT = null;
+    try {
+      _file?.writeAsStringSync('', flush: true);
+    } catch (_) {}
+    try {
+      final f = File('${(await getTemporaryDirectory()).path}/a2r-home-log.txt');
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
     notifyListeners();
   }
 }
@@ -20967,6 +20958,7 @@ class GmClient extends ChangeNotifier {
       });
     });
     GmClient.active = this;
+    Live.receiver.value = true;
     notifyListeners();
     return i;
   }
@@ -20999,6 +20991,7 @@ class GmClient extends ChangeNotifier {
   void _lost() {
     if (_s != null) _ownLostMs = DateTime.now().millisecondsSinceEpoch;
     if (GmClient.active == this) GmClient.active = null;
+    Live.receiver.value = GmClient.active?.connected ?? false;
     _keep?.cancel();
     _keep = null;
     _sub?.cancel();
@@ -21018,6 +21011,7 @@ class GmClient extends ChangeNotifier {
   Future<void> disconnect() async {
     if (_s != null) _ownLostMs = DateTime.now().millisecondsSinceEpoch;
     if (GmClient.active == this) GmClient.active = null;
+    Live.receiver.value = GmClient.active?.connected ?? false;
     _keep?.cancel();
     _keep = null;
     await _sub?.cancel();
@@ -21958,8 +21952,8 @@ class _TimerEditPageState extends State<TimerEditPage> {
       context: context,
       isScrollControlled: true,
       builder: (c) => StatefulBuilder(builder: (c, ss) {
-        final f = q.text.trim().toLowerCase();
-        final shown = widget.channels.where((x) => !x.radio && (f.isEmpty || x.name.toLowerCase().contains(f))).take(300).toList();
+        final qk = chSearchKey(q.text);
+        final shown = widget.channels.where((x) => !x.radio && chSearchHitKey(x.name, x.index + 1, qk)).take(300).toList();
         return SafeArea(
           child: SizedBox(
             height: MediaQuery.of(c).size.height * .8,
@@ -22435,9 +22429,11 @@ class Bg {
   static Future<String> run(Map<String, dynamic> t) async {
     switch (t['type']) {
       case 'sched':
-        final r = await Schedule.syncRouter(background: true);
-        await Schedule.rearm();
-        return r;
+        try {
+          return await Schedule.syncRouter(background: true);
+        } finally {
+          await Schedule.rearm(); // سلسلة المنبهات ما تتقطعش بأي استثناء
+        }
       case 'quota':
         final r = await Quota.backgroundCheck();
         await Quota.rearm();
@@ -22606,101 +22602,131 @@ class Schedule {
     return '$n $kind';
   }
 
-  /// يطبّق الحظر على الراوتر (من التطبيق أو من الخلفية)
+  /// يطبّق مواعيد الحظر وحد الوقت على الراوتر وكل أكسس — كل قسم مستقل:
+  /// الروتر مش متاح أو فشل ما يوقفش الأكسسات، وفشل أكسس ما يوقفش الباقي.
   static Future<String> syncRouter({ZteRouter? router, bool background = false}) async {
     final l = rules;
     final tl = TimeLimit.rules.where((e) => e.enabled).toList();
-    // حد وقت اتقفل أو اتمسح لازم يتفك الحظر اللي عمله، فبنكمّل لو في أجهزة كان عليها حد وقت
-    if (l.isEmpty && tl.isEmpty && TimeLimit.everMacs.isEmpty) return 'مفيش قواعد';
+    final anyApApplied = ApStore.list.any((a) => (Store.p.getStringList('sched_ap_applied_${a.id}') ?? []).isNotEmpty);
+    // حذف كل القواعد: نكمّل مرة أخيرة عشان نفك اللي المواعيد حظرته، وبعدين نقف
+    if (l.isEmpty && tl.isEmpty && TimeLimit.everMacs.isEmpty && applied.isEmpty && !anyApApplied) return 'مفيش قواعد';
     final r = router ?? await Bg.router();
-    if (r == null) return 'مقدرتش أدخل الراوتر (الموبايل لازم يكون على واي فاي البيت)';
-    try {
-      // 2026-12-01: حد الوقت — نعدّ دقايق الاتصال من قايمة الراوتر الأول، وبعدين نضيف المحظورين بسببه
-      if (tl.any((e) => e.dailyMin > 0)) {
-        try {
+    final now = DateTime.now();
+    final groups = DevAlias.groupsWithMe;
+    final apM = TotoStore.knownApMacs;
+    final names = <String, String>{
+      for (final x in TimeLimit.rules)
+        for (final m in aliasGroupOf(groups, x.mac)) m: x.name,
+      for (final x in l)
+        for (final m in aliasGroupOf(groups, x.mac)) m: x.name,
+    };
+    // عدّ حد الوقت: من قايمة الراوتر لو متاح، وإلا من عملاء الأكسسات المعروفين
+    if (tl.any((e) => e.dailyMin > 0)) {
+      try {
+        if (r != null) {
           await TimeLimit.tick(await r.stations(), background: background);
-        } catch (e) {
-          AppLog.add('TIME', 'مقدرتش أقرا قايمة الأجهزة للعدّ: $e');
+        } else {
+          await TimeLimit.tick(const [], background: background);
         }
+      } catch (e) {
+        AppLog.add('TIME', 'مقدرتش أعدّ دقايق الاتصال: $e');
       }
-      final cur = await r.blockList();
-      final now = DateTime.now();
-      final tlWanted = TimeLimit.blockedNow(now);
-      // 2026-12-01: كل الـ MACs بتاعة نفس الجهاز (اتربطوا) — من غير MAC الأكسس أبدًا
-      final groups = DevAlias.groupsWithMe;
-      final apM = TotoStore.knownApMacs;
-      final wanted = schedWantedSafe(groups, macsBlockedAt(l, now).union(tlWanted), apM);
-      final apHit = macsBlockedAt(l, now).union(tlWanted).map(normMac).where(apM.contains).toSet();
-      if (apHit.isNotEmpty) AppLog.add('ROUTER', 'schedule: قاعدة على MAC الأكسس $apHit — اتجاهلت (مش هنحظر الأكسس كله)');
-      final managed = aliasExpandSafe(groups, {...l.map((e) => e.mac), ...TimeLimit.everMacs}, apM);
-      final d = scheduleDiff(current: cur.macs.toSet(), wanted: wanted, managed: managed, appliedBySchedule: applied);
-      final names = <String, String>{
-        for (final x in TimeLimit.rules)
-          for (final m in aliasGroupOf(groups, x.mac)) m: x.name,
-        for (final x in l)
-          for (final m in aliasGroupOf(groups, x.mac)) m: x.name,
-      };
-      var ok = true;
-      if (d.add.isNotEmpty || d.remove.isNotEmpty) {
-        ok = await r.setBlockedMany(add: {for (final m in d.add) m: names[m] ?? ''}, remove: d.remove);
-        if (ok) await setApplied(applied.union(d.add).difference(d.remove));
-      }
-      // 2026-12-18: نفس المواعيد/حد الوقت على كل أكسس لوحده (الجهاز ورا أكسس
-      // حظر الراوتر مش بيأثر عليه، ولو اتنقل لأكسس تاني يفضل محظور).
-      // بنفك بس اللي المواعيد حظرته قبل كده على المكان ده — الحظر اليدوي مبيتلمسش.
-      var apPartial = '';
-      if (ApStore.list.any((a) => a.ip.isNotEmpty)) {
-        final opened = await ApHeadless.openAll();
-        if (opened.errs.isNotEmpty) apPartial = ' — بس أكسس ما اتطبقش عليه: ${opened.errs.join(' • ')}';
-        for (final e in opened.errs) {
-          AppLog.add('ROUTER', 'schedule أكسس: $e');
-        }
-        for (final ap in opened.list) {
-          try {
-            final key = 'sched_ap_applied_${ap.cfg.id}';
-            final mineApplied = (Store.p.getStringList(key) ?? []).map(normMac).toSet();
-            final next = {...mineApplied};
-            for (final m in wanted) {
-              if (DevAlias.me.contains(m) || apM.contains(m)) continue;
-              if (ap.blocked(m) == true) {
-                if (!mineApplied.contains(m)) AppLog.add('ROUTER', 'schedule: $m محظور أصلًا على ${ap.cfg.name} — مش بتاع المواعيد، مش هفكّه');
-                continue;
-              }
-              final res = await ap.apply(m, names[m] ?? '', true, myMacs: DevAlias.me, background: true);
-              AppLog.add('ROUTER', 'schedule ${ap.cfg.name} حظر $m: ${res.ok} ${res.msg}');
-              if (res.ok) next.add(m);
-            }
-            for (final m in mineApplied.difference(wanted)) {
-              if (ap.blocked(m) == false) {
-                next.remove(m);
-                continue;
-              }
-              final res = await ap.apply(m, names[m] ?? '', false, myMacs: DevAlias.me, background: true);
-              AppLog.add('ROUTER', 'schedule ${ap.cfg.name} فك $m: ${res.ok} ${res.msg}');
-              if (res.ok) next.remove(m);
-            }
-            await Store.p.setStringList(key, next.toList());
-          } finally {
-            ap.close();
-          }
-        }
-      }
-      if (d.add.isEmpty && d.remove.isEmpty) return 'مفيش تغيير على الراوتر (الأكسسات اتراجعت)$apPartial';
-      final msg = '${ok ? 'تم' : 'الراوتر مأكدش'}: حظر ${d.add.length} / فك ${d.remove.length}$apPartial';
-      AppLog.add('ROUTER', 'schedule $msg add=${d.add} remove=${d.remove}');
-      if (background && ok) {
-        for (final m in d.add) {
-          final why = tlWanted.contains(m) ? TimeLimit.whyAr(m, now) : '';
-          Native.notify(why.isNotEmpty ? 'حد الوقت' : 'مواعيد الحظر', 'اتحظر ${names[m]?.isNotEmpty == true ? names[m] : m}${why.isNotEmpty ? ' — $why' : ''}');
-        }
-        for (final m in d.remove) {
-          Native.notify(TimeLimit.has(m) ? 'حد الوقت' : 'مواعيد الحظر', 'اتفك الحظر عن ${names[m]?.isNotEmpty == true ? names[m] : m}');
-        }
-      }
-      return msg;
-    } finally {
-      if (router == null) r.close();
     }
+    final tlWanted = TimeLimit.blockedNow(now);
+    final wanted = schedWantedSafe(groups, macsBlockedAt(l, now).union(tlWanted), apM);
+    final apHit = macsBlockedAt(l, now).union(tlWanted).map(normMac).where(apM.contains).toSet();
+    if (apHit.isNotEmpty) AppLog.add('ROUTER', 'schedule: قاعدة على MAC الأكسس $apHit — اتجاهلت (مش هنحظر الأكسس كله)');
+    var routerMsg = 'الروتر مش متاح — اتطبق على الأكسسات بس';
+    var dAdd = <String>{}, dRemove = <String>{};
+    var routerOk = false;
+    if (r != null) {
+      try {
+        final cur = await r.blockList();
+        final managed = aliasExpandSafe(groups, {...l.map((e) => e.mac), ...TimeLimit.everMacs}, apM);
+        final d = scheduleDiff(current: cur.macs.toSet(), wanted: wanted, managed: managed, appliedBySchedule: applied);
+        dAdd = d.add;
+        dRemove = d.remove;
+        routerOk = true;
+        if (d.add.isNotEmpty || d.remove.isNotEmpty) {
+          routerOk = await r.setBlockedMany(add: {for (final m in d.add) m: names[m] ?? ''}, remove: d.remove);
+          if (routerOk) await setApplied(applied.union(d.add).difference(d.remove));
+        }
+        routerMsg = d.add.isEmpty && d.remove.isEmpty
+            ? 'مفيش تغيير على الراوتر'
+            : '${routerOk ? 'تم' : 'الراوتر مأكدش'}: حظر ${d.add.length} / فك ${d.remove.length}';
+      } catch (e) {
+        routerMsg = 'الروتر ما ردش ($e) — اتطبق على الأكسسات بس';
+        AppLog.add('ROUTER', 'schedule router: $e');
+      } finally {
+        if (router == null) r.close();
+      }
+    }
+    // نفس المواعيد على كل أكسس لوحده — بنفك بس اللي المواعيد حظرته على المكان ده
+    var apPartial = '';
+    var apChanged = 0;
+    if (ApStore.list.any((a) => a.ip.isNotEmpty)) {
+      final opened = await ApHeadless.openAll();
+      if (opened.errs.isNotEmpty) apPartial = ' — بس أكسس ما اتطبقش عليه: ${opened.errs.join(' • ')}';
+      for (final e in opened.errs) {
+        AppLog.add('ROUTER', 'schedule أكسس: $e');
+      }
+      for (final ap in opened.list) {
+        try {
+          final key = 'sched_ap_applied_${ap.cfg.id}';
+          final mineApplied = (Store.p.getStringList(key) ?? []).map(normMac).toSet();
+          final next = {...mineApplied};
+          for (final m in wanted) {
+            if (DevAlias.me.contains(m) || apM.contains(m)) continue;
+            if (ap.blocked(m) == true) {
+              if (!mineApplied.contains(m)) AppLog.add('ROUTER', 'schedule: $m محظور أصلًا على ${ap.cfg.name} — مش بتاع المواعيد، مش هفكّه');
+              continue;
+            }
+            final res = await ap.apply(m, names[m] ?? '', true, myMacs: DevAlias.me, background: true);
+            AppLog.add('ROUTER', 'schedule ${ap.cfg.name} حظر $m: ${res.ok} ${res.msg}');
+            if (res.ok) {
+              next.add(m);
+              apChanged++;
+              if (background && !dAdd.contains(m)) {
+                Native.notify('مواعيد الحظر', 'اتحظر ${names[m]?.isNotEmpty == true ? names[m] : m} على ${ap.cfg.name}');
+              }
+            }
+          }
+          for (final m in mineApplied.difference(wanted)) {
+            if (ap.blocked(m) == false) {
+              next.remove(m);
+              continue;
+            }
+            final res = await ap.apply(m, names[m] ?? '', false, myMacs: DevAlias.me, background: true);
+            AppLog.add('ROUTER', 'schedule ${ap.cfg.name} فك $m: ${res.ok} ${res.msg}');
+            if (res.ok) {
+              next.remove(m);
+              apChanged++;
+              if (background && !dRemove.contains(m)) {
+                Native.notify('مواعيد الحظر', 'اتفك الحظر عن ${names[m]?.isNotEmpty == true ? names[m] : m} على ${ap.cfg.name}');
+              }
+            }
+          }
+          await Store.p.setStringList(key, next.toList());
+        } catch (e) {
+          apPartial += ' — ${ap.cfg.name}: $e';
+          AppLog.add('ROUTER', 'schedule ${ap.cfg.name}: $e');
+        } finally {
+          ap.close();
+        }
+      }
+    }
+    final msg = '$routerMsg (الأكسسات اتراجعت${apChanged > 0 ? '، اتغير $apChanged' : ''})$apPartial';
+    AppLog.add('ROUTER', 'schedule $msg add=$dAdd remove=$dRemove');
+    if (background && routerOk) {
+      for (final m in dAdd) {
+        final why = tlWanted.contains(m) ? TimeLimit.whyAr(m, now) : '';
+        Native.notify(why.isNotEmpty ? 'حد الوقت' : 'مواعيد الحظر', 'اتحظر ${names[m]?.isNotEmpty == true ? names[m] : m}${why.isNotEmpty ? ' — $why' : ''}');
+      }
+      for (final m in dRemove) {
+        Native.notify(TimeLimit.has(m) ? 'حد الوقت' : 'مواعيد الحظر', 'اتفك الحظر عن ${names[m]?.isNotEmpty == true ? names[m] : m}');
+      }
+    }
+    return msg;
   }
 }
 
@@ -23296,7 +23322,7 @@ class _SchedulePageState extends State<SchedulePage> {
 
   Future<void> _saveTl() async {
     await TimeLimit.save(tl);
-    if (widget.router != null) status = await Schedule.syncRouter(router: widget.router);
+    status = await Schedule.syncRouter(router: widget.router);
     if (mounted) setState(() {});
   }
 
@@ -23427,7 +23453,7 @@ class _SchedulePageState extends State<SchedulePage> {
 
   Future<void> _save() async {
     await Schedule.save(rules);
-    if (widget.router != null) status = await Schedule.syncRouter(router: widget.router);
+    status = await Schedule.syncRouter(router: widget.router);
     if (mounted) setState(() {});
   }
 
@@ -24620,6 +24646,16 @@ class _PcOffsetError implements Exception {
   const _PcOffsetError(this.have);
 }
 
+/// مستقبِل بصمة تزايدية (sha256 على حتت الإرسال من غير ما نجمع الملف في الذاكرة)
+class _DigestSink implements Sink<Digest> {
+  Digest? _v;
+  Digest get value => _v!;
+  @override
+  void add(Digest d) => _v = d;
+  @override
+  void close() {}
+}
+
 /// قراية ملف content:// حتة حتة من الأندرويد مباشرة، من غير نسخ للكاش.
 /// كل حتة بطلب صريح (pull) فمفيش حاجة بتتكدس في الذاكرة مهما كان حجم الملف.
 Stream<List<int>> pcUriByteStream(String uri, {int offset = 0}) async* {
@@ -24739,16 +24775,25 @@ class PcClient {
     final inf = await info();
     final len = await length();
     final canResume = inf['upload_resume'] == true;
-    // بصمة الملف من أول حتة + الاسم + الحجم: بيها الكمبيوتر يعرف إن الجزء اللي عنده بتاع نفس الملف
+    // بصمة الاستكمال من عينات من أول الملف وربعه ونصه وثلاثة أرباعه وآخره + الاسم + الحجم:
+    // ملفين نفس الاسم والحجم والبداية ما يستكملوش على بعض ويفسدوا بصمت.
+    // نفس باراميتر fp القديم، فالكمبيوتر القديم يتعامل عادي (جزء قديم ببصمة قديمة يبدأ من الأول بأمان).
     var fp = '';
     if (canResume && len > 0) {
-      final head = BytesBuilder(copy: false);
-      await for (final c in open(0)) {
-        head.add(c);
-        if (head.length >= 256 * 1024) break;
+      final acc = BytesBuilder(copy: false)..add(utf8.encode('$name|$len|v2|'));
+      const sample = 256 * 1024;
+      final starts = <int>{0, len ~/ 4, len ~/ 2, (len * 3) ~/ 4, len > sample ? len - sample : 0};
+      for (final st in starts) {
+        var got = 0;
+        await for (final c in open(st)) {
+          final take = c.length > sample - got ? sample - got : c.length;
+          acc.add(c.sublist(0, take));
+          got += take;
+          if (got >= sample) break;
+        }
+        acc.add(utf8.encode('|$st|'));
       }
-      final hb = head.takeBytes();
-      fp = sha256.convert([...utf8.encode('$name|$len|'), ...hb.take(256 * 1024)]).toString();
+      fp = sha256.convert(acc.takeBytes()).toString();
     }
     var offset = 0;
     if (canResume && len > 0) {
@@ -24801,6 +24846,18 @@ class PcClient {
       void Function(double) progress, PcSendCancel? cancel) async {
     HttpClientResponse res;
     var sent = offset;
+    // بصمة كاملة تزايدية للي بيتبعت، ولو بنستكمل نحسب الجزء اللي قبل مكان الاستكمال محليًا
+    final shaSink = _DigestSink();
+    final shaIn = sha256.startChunkedConversion(shaSink);
+    if (offset > 0) {
+      var left = offset;
+      await for (final c in open(0)) {
+        final take = c.length > left ? left : c.length;
+        shaIn.add(c.sublist(0, take));
+        left -= take;
+        if (left <= 0) break;
+      }
+    }
     try {
       final r = await _h
           .openUrl('POST', _u('/upload', {'name': name, if (fp.isNotEmpty) 'size': '$len', if (fp.isNotEmpty) 'offset': '$offset', if (fp.isNotEmpty) 'fp': fp}))
@@ -24815,6 +24872,7 @@ class PcClient {
           throw const PcSendCancelled();
         }
         r.add(c);
+        shaIn.add(c);
         // flush = نستنى الشبكة تاخد الحتة دي قبل ما نقرا غيرها (ضغط عكسي حقيقي).
         // سكوت 90 ثانية = الشبكة واقفة، نقول كده صراحة بدل تعليق للأبد.
         await r.flush().timeout(const Duration(seconds: 90), onTimeout: () {
@@ -24856,6 +24914,21 @@ class PcClient {
       if (have != null) throw _PcOffsetError(have);
     }
     if (res.statusCode != 200) throw StateError('الرفع فشل: ${_errWhy(t)}');
+    // تحقق نهائي: لو الكمبيوتر رجّع بصمة الملف المتجمّع لازم تطابق بصمتنا،
+    // ولو ما رجّعش (نسخة أقدم) نسجل صراحة إن الوصول من غير تحقق نهائي
+    shaIn.close();
+    String? pcSha;
+    try {
+      pcSha = (jsonDecode(t) as Map)['sha256']?.toString();
+    } catch (_) {}
+    if (pcSha != null && pcSha.isNotEmpty) {
+      if (pcSha.toLowerCase() != shaSink.value.toString()) {
+        throw StateError('الملف وصل الكمبيوتر بس بصمته مش مطابقة للأصل — ما تعتمدش عليه، ابعته تاني');
+      }
+      AppLog.add('PC', 'upload verified sha256 $name');
+    } else {
+      AppLog.add('PC', 'upload $name وصل من غير تحقق نهائي (الكمبيوتر ما رجّعش بصمة)');
+    }
   }
 
   /// تجميع حتت قراءة الملف في حتت نص ميجا قبل الإرسال (الافتراضي صغير وبيعمل كتابات
@@ -24913,6 +24986,12 @@ class PcClient {
       if (total > 0) progress(got / total);
     }
     await sink.close();
+    if (total > 0 && got != total) {
+      try {
+        await out.delete();
+      } catch (_) {}
+      throw StateError('التنزيل اتقطع عند ${fmtBytes(got)} من ${fmtBytes(total)} — جرّب تاني');
+    }
     return out;
   }
 
@@ -24964,6 +25043,16 @@ class PcClient {
       await sink.close();
     }
     if (got != it.size) throw StateError('التنزيل اتقطع عند ${fmtBytes(got)} — هيكمل لوحده');
+    // تحقق نهائي لو الكمبيوتر بعت بصمة: عدم التطابق = الجزء بايظ، يتمسح ويتنزّل من الأول
+    if (it.sha256.isNotEmpty) {
+      final d = await sha256.bind(part.openRead()).first;
+      if (d.toString() != it.sha256) {
+        try {
+          await part.delete();
+        } catch (_) {}
+        throw StateError('الملف اللي نزل بصمته مش مطابقة — مسحت الجزء وهيتنزّل من الأول');
+      }
+    }
   }
 
   Future<void> outboxDone(String id, bool ok, {String err = ''}) => _json('POST', '/outbox/done', json: {'id': id, 'ok': ok, if (err.isNotEmpty) 'err': err});
@@ -25083,7 +25172,8 @@ const int kPcInAlarm = 1012;
 class PcOutItem {
   final String id, name;
   final int size, mtime;
-  const PcOutItem(this.id, this.name, this.size, this.mtime);
+  final String sha256; // بصمة الملف من الكمبيوتر لو بعتها، فاضية مع كمبيوتر أقدم
+  const PcOutItem(this.id, this.name, this.size, this.mtime, [this.sha256 = '']);
 }
 
 /// رد /outbox → قايمة (بيتجاهل أي عنصر ناقص أو غريب)
@@ -25098,7 +25188,7 @@ List<PcOutItem> parsePcOutbox(String body) {
       if (!RegExp(r'^[A-Za-z0-9_-]{4,64}$').hasMatch(id)) continue;
       final size = (e['size'] as num?)?.toInt() ?? -1;
       if (size < 0) continue;
-      out.add(PcOutItem(id, pcSafeName('${e['name'] ?? 'file'}'), size, (e['mtime'] as num?)?.toInt() ?? 0));
+      out.add(PcOutItem(id, pcSafeName('${e['name'] ?? 'file'}'), size, (e['mtime'] as num?)?.toInt() ?? 0, '${e['sha256'] ?? ''}'.toLowerCase()));
     }
     return out;
   } catch (_) {
@@ -25326,7 +25416,7 @@ class PcInbox with WidgetsBindingObserver {
     }
     final dir = Directory('${(await getTemporaryDirectory()).path}/pcin');
     await dir.create(recursive: true);
-    final part = File('${dir.path}/${it.id}.part');
+    final part = File('${dir.path}/${it.id}_${it.size}${it.sha256.length >= 8 ? '_${it.sha256.substring(0, 8)}' : ''}.part');
     if (!background) {
       status.value = 'بينزل ${it.name}';
       progress.value = 0;
@@ -25706,7 +25796,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    Live.pc = pc != null;
+    Live.pc.value = pc != null;
     if (pc == null) return _pairView();
     return Column(children: [
       Card(
@@ -28206,7 +28296,7 @@ String fallbackDeviceName(String type, String vendor) {
   return '(اسم مش معروف)';
 }
 
-/// 192.168.7.5 → 5.7.168.192.in-addr.arpa
+/// عنوان IPv4 → صيغة البحث العكسي in-addr.arpa
 String reverseArpa(String ip) => '${ip.split('.').reversed.join('.')}.in-addr.arpa';
 
 /// سؤال mDNS (PTR) — qu=true يطلب الرد مباشر للموبايل
@@ -30238,19 +30328,36 @@ List<(String, bool)> watchChanges(Map<String, dynamic> watched, Set<String> pres
 /// تنبيه لما جهاز جديد (عمره ما ظهر قبل كده) يدخل الشبكة
 class NewDevAlert {
   static bool get enabled => Store.p.getBool('newdev_on') ?? false;
+  static Set<String> lastFreshMacs = {};
+  static Future<void> _chain = Future.value();
   static Set<String> get known => (Store.p.getStringList('newdev_known') ?? []).toSet();
 
   static Future<void> setEnabled(bool v) async {
     await Store.p.setBool('newdev_on', v);
-    if (!v) await Store.p.remove('newdev_known');
+    if (!v) {
+      for (final k in ['newdev_known', 'newdev_names', 'newdev_shared', 'known_devs']) {
+        await Store.p.remove(k);
+      }
+      lastFreshMacs = {};
+    }
     await NetWatch.rearm();
   }
 
   /// أول مرة بيحفظ اللي موجود من غير إشعار. بعد كده أي MAC جديد = إشعار. بيرجّع الجدد (للاختبار)
   /// 2026-12-01: الأجهزة اللي ورا الأكسس الراوتر بيشوفها بـ MAC الأكسس نفسه، فالجهاز الجديد وراه كان بيبان «معروف»
   /// ومفيش إشعار. دلوقتي لو الـ MAC مشترك (MAC الأكسس) أو اسمه اتغيّر لاسم حقيقي تاني → ده جهاز تاني وراه = إشعار.
-  static Future<List<RouterStation>> check(List<RouterStation> list) async {
-    if (!enabled) return const [];
+  static Future<List<RouterStation>> check(List<RouterStation> list) {
+    // قفل تسلسلي: الواجهة والخلفية ممكن يندهوا في نفس الوقت على نفس الذاكرة
+    final run = _chain.then((_) => _check(list));
+    _chain = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  static Future<List<RouterStation>> _check(List<RouterStation> list) async {
+    if (!enabled) {
+      lastFreshMacs = {};
+      return const [];
+    }
     final seen = known;
     final first = !(Store.p.containsKey('newdev_known'));
     final namesInit = Store.p.containsKey('newdev_names');
@@ -30265,12 +30372,13 @@ class NewDevAlert {
     final inList = {for (final s in list) normMac(s.mac)};
     final apNames = ApStore.allClientNames;
     final apIps = ApStore.allClientIps;
-    final knownNames = {for (final v in names.values) ...v};
-    for (final m in ApStore.allClientMacs) {
+    // الاسم لوحده ما يسكّتش: ماك حقيقي جديد ينبّه حتى لو اسمه معروف،
+    // والاقتراح تحت يعرض الربط على أحمد. ودمج عملاء الأكسس بقراية حديثة بس
+    // عشان كاش قديم ما يتعاملش كحضور فعلي.
+    final apFresh = DateTime.now().millisecondsSinceEpoch - TotoStore.lastRead < 6 * 60000;
+    for (final m in apFresh ? ApStore.allClientMacs : const <String>{}) {
       if (m.length != 17 || inList.contains(m)) continue;
       final host = apNames[m] ?? '';
-      // جهاز معروف باسمه من الراوتر ولسه شايفين MACه الحقيقي أول مرة = مش جديد
-      if (host.isNotEmpty && knownNames.contains(host.trim().toLowerCase())) seen.add(m);
       merged.add(RouterStation(mac: m, ip: apIps[m] ?? 'عن طريق الأكسس', hostname: host, connectTime: '', wifi: true));
     }
     list = merged;
@@ -30289,6 +30397,7 @@ class NewDevAlert {
     await Store.p.setStringList('newdev_known', seen.toList());
     await Store.p.setString('newdev_names', jsonEncode({for (final e in names.entries) e.key: e.value.toList()}));
     await Store.p.setStringList('newdev_shared', everShared.toList());
+    lastFreshMacs = {for (final s in fresh) normMac(s.mac)};
     for (final s in fresh) {
       final n = s.hostname.isNotEmpty && !isBadHostName(s.hostname) ? s.hostname : (Oui.vendorOf(s.mac).isNotEmpty ? Oui.vendorOf(s.mac) : 'جهاز مجهول');
       final via = everShared.contains(normMac(s.mac)) ? ' • عن طريق الأكسس' : '';
@@ -30339,8 +30448,12 @@ List<RouterStation> newDevFresh(List<RouterStation> list,
       final prev = names[m] ?? <String>{};
       final isShared = shared.contains(m) || apMacs.contains(m);
       if (!prev.contains(host) && (isShared || prev.isNotEmpty)) isNew = true;
-      // جهاز معروف اتنقل للأكسس (نفس اسمه على MAC بتاعه) أو MAC تاني لنفس الجهاز = مش جديد
-      if (isNew && isShared && ownNames.contains(host)) isNew = false;
+      // صف مشترك يتسكّت بس لو الجهاز المعروف ظاهر فعلًا في نفس الفحص بماكه
+      // لوحده وبنفس الاسم (ده صفه المكرر) — مجرد اسم في التاريخ ما يكفيش
+      if (isNew && isShared && ownNames.contains(host) &&
+          list.any((o) => normMac(o.mac) != m && !shared.contains(normMac(o.mac)) && !apMacs.contains(normMac(o.mac)) && seen.contains(normMac(o.mac)) && o.hostname.trim().toLowerCase() == host)) {
+        isNew = false;
+      }
       if (isNew && !isShared && aliasGroupOf(groups, m).any((x) => x != m && (names[x] ?? const {}).contains(host))) isNew = false;
     }
     if (m.isNotEmpty && host.isNotEmpty) (names[m] ??= <String>{}).add(host);
@@ -31928,6 +32041,18 @@ String backupFileName(DateTime d, {bool auto = false}) =>
 class AutoBackup {
   static const kLast = 'bak_auto_last';
   static const kKeep = 4;
+  /// مكان النسخة التلقائية: false = Download/A2R/backup (الافتراضي، بتعدي إعادة التثبيت)
+  /// true = مجلد التطبيق (بره التنزيلات العامة، وبيتمسح مع إلغاء التثبيت)
+  static bool get inAppFolder => Store.p.getBool('bak_auto_appfolder') ?? false;
+  static Future<void> setInAppFolder(bool v) => Store.p.setBool('bak_auto_appfolder', v);
+
+  static Future<Directory?> appBackupDir() async {
+    final base = await getExternalStorageDirectory();
+    if (base == null) return null;
+    final d = Directory('${base.path}/backup');
+    await d.create(recursive: true);
+    return d;
+  }
   static bool _running = false;
 
   /// pure: لازم نعمل نسخة؟ (أول مرة، أو عدّى 7 أيام)
@@ -31950,6 +32075,22 @@ class AutoBackup {
     try {
       final now = DateTime.now();
       final m = {for (final k in Store.p.getKeys()) k: Store.p.get(k)};
+      if (inAppFolder) {
+        final dir = await appBackupDir();
+        if (dir == null) return false;
+        await File('${dir.path}/${backupFileName(now, auto: true)}')
+            .writeAsString(const JsonEncoder.withIndent(' ').convert(buildBackup(m, now)));
+        final olds = dir.listSync().whereType<File>().where((x) => x.path.endsWith('.json')).toList()
+          ..sort((a, b) => b.path.compareTo(a.path));
+        for (final x in olds.skip(kKeep)) {
+          try {
+            await x.delete();
+          } catch (_) {}
+        }
+        AppLog.add('BAK', 'نسخة أوتوماتيك اتحفظت في مجلد التطبيق');
+        await Store.p.setInt(kLast, now.millisecondsSinceEpoch);
+        return true;
+      }
       final f = File('${(await getTemporaryDirectory()).path}/${backupFileName(now, auto: true)}');
       await f.writeAsString(const JsonEncoder.withIndent(' ').convert(buildBackup(m, now)));
       final r = await const MethodChannel('a2r/native').invokeMethod<Map<dynamic, dynamic>>('backupWrite', {'src': f.path, 'name': backupFileName(now, auto: true), 'keep': kKeep});
@@ -32000,6 +32141,9 @@ class _BackupPageState extends State<BackupPage> {
     final f = File('${(await getTemporaryDirectory()).path}/$_fname');
     await f.writeAsBytes(await _bytes());
     await SharePlus.instance.share(ShareParams(files: [XFile(f.path)], text: 'نسخة إعدادات A2R Home'));
+    try {
+      await f.delete();
+    } catch (_) {}
   }
 
   Future<void> _restore() async {
@@ -32100,6 +32244,61 @@ class _BackupPageState extends State<BackupPage> {
               child: const Text('اعمل دلوقتي'),
             ),
           ),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: AutoBackup.inAppFolder,
+          title: const Text('النسخة التلقائية في مجلد التطبيق'),
+          subtitle: const Text('بره التنزيلات العامة، بس بتتمسح لو شلت التطبيق. مقفولة = Download/A2R/backup وبتفضل بعد إعادة التثبيت. النسخ القديمة في التنزيلات مش هتتمسح.',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) async {
+            await AutoBackup.setInAppFolder(v);
+            if (mounted) setState(() {});
+          },
+        ),
+        OutlinedButton.icon(
+          onPressed: () async {
+            final dir = await AutoBackup.appBackupDir();
+            final files = dir == null
+                ? <File>[]
+                : (dir.listSync().whereType<File>().where((x) => x.path.endsWith('.json')).toList()
+                  ..sort((a, b) => b.path.compareTo(a.path)));
+            if (!mounted) return;
+            if (files.isEmpty) {
+              toast(context, 'مفيش نسخ في مجلد التطبيق لسه');
+              return;
+            }
+            final pick = await showModalBottomSheet<File>(
+              context: context,
+              builder: (c) => SafeArea(
+                child: ListView(shrinkWrap: true, children: [
+                  for (final f in files)
+                    ListTile(
+                      leading: const Icon(Icons.restore_rounded, color: kGold),
+                      title: Text(f.uri.pathSegments.last),
+                      onTap: () => Navigator.pop(c, f),
+                    ),
+                ]),
+              ),
+            );
+            if (pick == null || !mounted) return;
+            final text = await pick.readAsString();
+            try {
+              parseBackup(text);
+            } catch (e) {
+              if (mounted) toast(context, '$e'.replaceFirst('FormatException: ', ''));
+              return;
+            }
+            if (!mounted) return;
+            if (!await confirm(context, 'رجّع النسخة دي؟ الإعدادات الحالية اللي بنفس الاسم هتتغير.')) return;
+            final n = await restoreBackup(Store.p, text);
+            await Schedule.rearm();
+            await Quota.rearm();
+            await NetWatch.rearm();
+            if (mounted) toast(context, 'رجعت $n إعداد ✓ — اقفل التطبيق وافتحه تاني');
+          },
+          icon: const Icon(Icons.folder_open_rounded),
+          label: const Text('رجّع من نسخة مجلد التطبيق'),
         ),
         const Divider(height: 32),
         SwitchListTile(
@@ -33429,6 +33628,27 @@ exit 0
 
 /// سكربت DNS الأكسس (pure): يوجّه طلبات DNS متصلين الأكسس للعنوان
 /// المختار بس، من غير لمس DNS الراوتر الأساسي. ملف الإعداد فاضي = إلغاء.
+/// عدّاد باكتات قاعدة DNAT الـ UDP من خرج iptables -L -v -n -x (pure)
+int? apDnsUdpPkts(String out) {
+  for (final line in out.split('\n')) {
+    if (!line.contains('DNAT') || !line.contains('udp')) continue;
+    final m = RegExp(r'^\s*(\d+)\s').firstMatch(line);
+    if (m != null) return int.tryParse(m.group(1)!);
+  }
+  return null;
+}
+
+/// استعلام DNS نوع A باسم معين (pure) — لفحص توجيه DNS الأكسس بطلب فعلي
+List<int> dnsAQuery(String name, int id) {
+  final b = <int>[(id >> 8) & 0xff, id & 0xff, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+  for (final part in name.split('.')) {
+    b.add(part.length);
+    b.addAll(part.codeUnits);
+  }
+  b.addAll([0, 0, 1, 0, 1]);
+  return b;
+}
+
 String apDnsScriptText() => r"""#!/bin/sh
 CONF=/etc/a2r-dns.conf
 DNS1=""
@@ -33802,6 +34022,9 @@ class OwrtAp {
   List<TotoClient> clients = [];
   List<({String sec, String ssid, String macfilter, List<String> maclist})> ifaces = [];
   String ssid = '';
+  // آخر كتابة مؤكدة لنسخة القايمة البيضاء على الأكسس نفسه؛ الشاشة ما
+  // تقولش «محفوظة على الأكسس» لو الكتابة فشلت (ملاحظة مراجعة 2026-12-20)
+  bool whitelistConfOk = true;
   OwrtAp(this.cfg);
 
   String _clean(Object e) => AppLog.redact('$e');
@@ -34168,10 +34391,15 @@ class OwrtAp {
     // ما تمسح جهاز من القايمة، حتى لو مش متصل دلوقتي.
     try {
       var confMacs = <String>[];
+      var confReadOk = true;
       try {
-        final f = await _call('file', 'read', {'path': '/etc/a2r-whitelist.conf'});
-        confMacs = owrtWhitelistConfParse('${(f as Map?)?['data'] ?? ''}');
-      } catch (_) {}
+        confMacs = await _readWhitelistConf();
+      } catch (e) {
+        confReadOk = false;
+        if (ApStore.whitelistOf(cfg.id).isNotEmpty || ifaces.any((f) => f.maclist.isNotEmpty)) {
+          AppLog.add('AP', '${cfg.name} قراية ملف القايمة البيضاء ✗ ${_clean(e)}');
+        }
+      }
       final allowOn = ifaces.isNotEmpty && ifaces.every((f) => f.macfilter == 'allow');
       final merged = owrtWhitelistDedupe(
         owrtWhitelistMerge(
@@ -34192,11 +34420,21 @@ class OwrtAp {
       if (merged.length != ApStore.whitelistOf(cfg.id).length ||
           merged.entries.any((e) => ApStore.whitelistOf(cfg.id)[e.key] != e.value)) {
         ApStore.setWhitelistOf(cfg.id, merged);
-        try {
-          await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(merged.keys));
-        } catch (_) {}
       }
-    } catch (_) {}
+      final confSet = confMacs.toSet();
+      if (!confReadOk || confSet.length != merged.length || !confSet.containsAll(merged.keys)) {
+        try {
+          await _writeWhitelistConfVerified(merged.keys);
+        } catch (e) {
+          whitelistConfOk = false;
+          AppLog.add('AP', '${cfg.name} كتابة ملف القايمة البيضاء ✗ ${_clean(e)} — القايمة في التطبيق بس لحد ما الكتابة تنجح');
+        }
+      } else {
+        whitelistConfOk = true;
+      }
+    } catch (e) {
+      AppLog.add('AP', '${cfg.name} دمج القايمة البيضاء ✗ ${_clean(e)}');
+    }
     ApStore.setMacsOf(cfg.id, {for (final c in out) c.mac});
     ApStore.setNamesOf(cfg.id, {...ApStore.namesOf(cfg.id), for (final c in out) if (totoGoodName(c.name)) c.mac: c.name});
     ApStore.setIpsOf(cfg.id, {for (final c in out) if (c.ip.isNotEmpty) c.mac: c.ip});
@@ -34216,6 +34454,25 @@ class OwrtAp {
       out: '${r?['stdout'] ?? ''}',
       err: '${r?['stderr'] ?? ''}',
     );
+  }
+
+  Future<List<String>> _readWhitelistConf() async {
+    final r = await _exec('/bin/cat', ['/etc/a2r-whitelist.conf']);
+    if (r.code != 0) throw StateError('قراية ملف القايمة البيضاء على الأكسس فشلت (كود ${r.code})');
+    return owrtWhitelistConfParse(r.out);
+  }
+
+  /// كتابة نسخة القايمة على الأكسس + قراية راجعة: النجاح ما يتقالش غير
+  /// لما اللي على الأكسس يطابق المطلوب فعلًا، وsync عشان يفضل بعد الريستارت.
+  Future<void> _writeWhitelistConfVerified(Iterable<String> macs) async {
+    final want = macs.map(normMac).where((m) => m.length == 17).toSet();
+    await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(want));
+    await _exec('/bin/sh', ['-c', 'sync']);
+    final got = (await _readWhitelistConf()).toSet();
+    if (got.length != want.length || !got.containsAll(want)) {
+      throw StateError('نسخة القايمة البيضاء على الأكسس مش مطابقة بعد الكتابة');
+    }
+    whitelistConfOk = true;
   }
 
   Future<void> _writeFile(String path, String data) async {
@@ -34365,6 +34622,59 @@ class OwrtAp {
     }
   }
 
+  /// تأكد من الطرف للطرف: طلب DNS فعلي من الموبايل لوجهة وهمية محجوزة
+  /// للتوثيق + فرق عدّاد قاعدة التوجيه على الأكسس. استعلام من الأكسس نفسه
+  /// مش دليل (ترافيكه المحلي بيعدي بره PREROUTING) فمش بنعمله.
+  Future<String> verifyDnsLive({required Set<String> myMacs}) async {
+    final cur = await currentDns();
+    if (cur.isEmpty) return 'توجيه DNS مش مفعّل على ${cfg.name} أصلًا';
+    final mine = clients.any((c) => myMacs.map(normMac).contains(normMac(c.mac)));
+    if (!mine) return 'مش متأكد: وصّل موبايلك بالأكسس ده نفسه (${cfg.name}) وجرّب تاني';
+    Future<int?> pkts() async {
+      try {
+        final r = await _exec('/bin/sh', ['-c', 'iptables -t nat -L A2R_DNS -v -n -x 2>/dev/null']);
+        return apDnsUdpPkts(r.out);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    Future<bool> ask(String dest) async {
+      RawDatagramSocket? sock;
+      try {
+        sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        final id = Random().nextInt(65536);
+        final name = 'a2r${DateTime.now().millisecondsSinceEpoch % 100000000}.example.com';
+        sock.send(dnsAQuery(name, id), InternetAddress(dest), 53);
+        final sw = Stopwatch()..start();
+        while (sw.elapsedMilliseconds < 3000) {
+          final dg = sock.receive();
+          if (dg != null && dg.data.length >= 2 && dg.data[0] == ((id >> 8) & 0xff) && dg.data[1] == (id & 0xff)) return true;
+          await Future.delayed(const Duration(milliseconds: 50));
+        }
+        return false;
+      } catch (_) {
+        return false;
+      } finally {
+        sock?.close();
+      }
+    }
+
+    final before = await pkts();
+    var replied = false;
+    for (var i = 0; i < 3 && !replied; i++) {
+      replied = await ask('192.0.2.53'); // وجهة توثيق وهمية: أي رد = الطلب اتحوّل لسيرفر حقيقي
+    }
+    await Future.delayed(const Duration(milliseconds: 400));
+    final after = await pkts();
+    final counted = before != null && after != null && after > before;
+    AppLog.add('AP', '${cfg.name} dns live verify replied=$replied pkts $before→$after');
+    if (replied && counted) return 'شغال فعلًا على متصلين ${cfg.name} ✓ (طلب فعلي اتحوّل وعدّاد القاعدة زاد)';
+    if (counted && !replied) return 'القاعدة بتمسك الطلبات بس الرد مش راجع — الـ DNS المختار ($cur) أو الطريق ليه فيه مشكلة';
+    if (replied && !counted) return 'الرد رجع بس عدّاد ${cfg.name} ما زادش — الطلب ما عداش على قواعد الأكسس ده (الموبايل مش وراه فعلًا أو الجسر بيعدّي الترافيك بره القواعد)';
+    return 'التوجيه مش شغال رغم وجود القواعد على ${cfg.name} — ابعتلي السجل';
+  }
+
   /// إعادة تطبيق DNS الأكسس لو ملف الإعداد موجود والقواعد وقعت
   /// (ريستارت/إعادة تحميل فايروول) — زي إعادة تطبيق حدود السرعة.
   Future<void> reapplyDns() async {
@@ -34481,6 +34791,7 @@ class OwrtAp {
         AppLog.add('AP', '${cfg.name} تأكد فصل ${i + 1}: stillOn=$stillOn');
       }
       final good = now == block && !stillOn;
+      var confErr = '';
       if (good && allowMode) {
         final saved = ApStore.whitelistOf(cfg.id);
         if (block) {
@@ -34490,10 +34801,17 @@ class OwrtAp {
         }
         ApStore.setWhitelistOf(cfg.id, saved);
         try {
-          await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(saved.keys));
-        } catch (_) {}
+          await _writeWhitelistConfVerified(saved.keys);
+        } catch (e) {
+          whitelistConfOk = false;
+          confErr = _clean(e);
+          AppLog.add('AP', '${cfg.name} كتابة ملف القايمة البيضاء بعد الحظر ✗ $confErr');
+        }
       }
       AppLog.add('AP', '${cfg.name} بعد القراية: blocked=$now stillOn=$stillOn → ${good ? 'تمام' : 'مش متأكد'}');
+      if (good && confErr.isNotEmpty) {
+        return (ok: false, msg: '${block ? 'اتحظر' : 'اتفك الحظر'} من ${cfg.name} واتأكدت، بس كتابة نسخة القايمة البيضاء على الأكسس فشلت — دوس اقرا عشان تتزامن، وابعتلي السجل لو فضلت كده');
+      }
       if (good) {
         return (ok: true, msg: block ? 'اتحظر من ${cfg.name} ✓ وفصل من الواي فاي (اتأكدت)' : 'اتفك الحظر من ${cfg.name} ✓ (اتأكدت)');
       }
@@ -34508,11 +34826,26 @@ class OwrtAp {
 
   /// تفعيل/إلغاء القايمة البيضاء (allow) على واجهات البث + قراية راجعة.
   /// بتتحفظ في uci فبترجع بعد الريستارت لوحدها.
-  Future<({bool ok, String msg})> applyWhitelist(bool enable, List<String> macs, {Set<String> myMacs = const {}}) async {
+  Future<({bool ok, String msg})> applyWhitelist(bool enable, List<String> macs, {Set<String> myMacs = const {}, String? currentMac, String currentIp = ''}) async {
     // قراية طازة قبل التفعيل: الماك اللي الجهاز واصل بيه فعلًا دلوقتي
     // هو اللي الأكسس هيحكم بيه، وقايمة شاشة قديمة ممكن تخرّج جهاز
     // مختار لو ماكه اتغيّر (عشوائي) من ساعة القراية اللي فاتت.
     var connectedBefore = <String, String>{};
+    var phoneCurrent = normMac(currentMac ?? '');
+    // القايمة قبل التغيير (محفوظة + ملف الأكسس + المفعّلة فعلًا) عشان
+    // إيقاف التفعيل ما يضيّعش جهاز اتضاف من صفحة الأكسس نفسها
+    final previousList = owrtWhitelistMerge(
+      ApStore.whitelistOf(cfg.id),
+      [for (final f in ifaces) ...f.maclist],
+    );
+    try {
+      final confBefore = await _readWhitelistConf();
+      for (final m in confBefore) {
+        previousList.putIfAbsent(m, () => '');
+      }
+    } catch (e) {
+      AppLog.add('AP', '${cfg.name} قراية ملف القايمة قبل التغيير ✗ ${_clean(e)}');
+    }
     if (enable) {
       try {
         await read();
@@ -34527,19 +34860,36 @@ class OwrtAp {
         // القايمة برضو، وإلا هيخرج رغم إنه مختار
         if (DevAlias.expand([c.mac]).any(sel.contains)) sel.add(normMac(c.mac));
       }
+      // ماك موبايل أحمد الحالي فعلًا: من عنوانه في قراية الأكسس الطازة
+      // الأول، وبعدين اللي الشاشة عارفاه — ماك قديم في القايمة مش حماية
+      if (currentIp.isNotEmpty) {
+        final byIp = clients
+            .where((c) => c.page != 'lan' && c.ip == currentIp && normMac(c.mac).length == 17)
+            .map((c) => normMac(c.mac))
+            .firstOrNull;
+        if (byIp != null) phoneCurrent = byIp;
+      }
+      final mineKnown = {...myMacs, ...DevAlias.me}.map(normMac).where((m) => m.length == 17).toSet();
+      if (phoneCurrent.length != 17) {
+        phoneCurrent = connectedBefore.keys.where(mineKnown.contains).firstOrNull ?? '';
+      }
+      if (phoneCurrent.length != 17) {
+        return (ok: false, msg: 'مش عارف ماك موبايلك الحالي على ${cfg.name} — مش هفعّل القايمة البيضاء عشان ما تتقفلش برا. وصّل موبايلك بالأكسس واقرا تاني.');
+      }
+      if (sel.any(mineKnown.contains) || sel.contains(phoneCurrent)) sel.add(phoneCurrent);
       macs = sel.toList();
     }
-    // موبايل أحمد مرة واحدة بالماك المتصل فعلًا — القديم ما يرجعش للأكسس
+    // موبايل أحمد مرة واحدة بالماك الحالي فعلًا — القديم ما يرجعش للأكسس
     final cleanMacs = enable
         ? owrtWhitelistDedupe({for (final m in macs) m: ''},
-                myMacs: {...myMacs, ...DevAlias.me},
-                currentMac: clients.where((c) => myMacs.contains(c.mac) || DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
+                myMacs: {...myMacs, ...DevAlias.me, phoneCurrent},
+                currentMac: phoneCurrent,
                 groups: DevAlias.groups,
                 connectedMacs: {for (final c in clients) if (c.page != 'lan') c.mac})
             .keys
             .toList()
         : macs;
-    final plan = owrtWhitelistPlan(ifaces, enable, cleanMacs, myMacs: myMacs);
+    final plan = owrtWhitelistPlan(ifaces, enable, cleanMacs, myMacs: enable ? {phoneCurrent} : myMacs);
     AppLog.add('AP', '${cfg.name} whitelist ${enable ? 'on ${plan.macs.length}' : 'off'} → ${plan.refuse ?? 'تمام'}');
     if (plan.refuse != null) return (ok: false, msg: plan.refuse!);
     try {
@@ -34564,10 +34914,6 @@ class OwrtAp {
       cmds.addAll([
         '  echo "after \$sec filter=\$(uci -q get "wireless.\$sec.macfilter") maclist=\$(uci -q get "wireless.\$sec.maclist")"',
         'done',
-        // نسخة القايمة على الأكسس نفسه: إلغاء التفعيل ما يضيّعش القايمة
-        "cat > /etc/a2r-whitelist.conf <<'A2R_WL_EOF'",
-        ...owrtWhitelistConf(enable ? plan.macs : ApStore.whitelistOf(cfg.id).keys).trim().split('\n').where((l) => l.isNotEmpty),
-        'A2R_WL_EOF',
         'echo "found=\$found"',
         '[ "\$found" = "1" ] || exit 5',
         'uci commit wireless || exit 6',
@@ -34602,6 +34948,16 @@ class OwrtAp {
           : modes.length == 1 && modes.first == 'none';
       AppLog.add('AP', '${cfg.name} whitelist بعد القراية modes=$modes → ${good ? 'تمام' : 'مش متأكد'}');
       if (good) {
+        try {
+          await _writeWhitelistConfVerified(enable ? plan.macs : previousList.keys);
+        } catch (e) {
+          whitelistConfOk = false;
+          AppLog.add('AP', '${cfg.name} كتابة نسخة القايمة بعد التأكيد ✗ ${_clean(e)}');
+          return (ok: false, msg: enable
+              ? 'القايمة البيضاء اتفعّلت على ${cfg.name} واتأكدت من القراية، بس كتابة نسختها المحفوظة على الأكسس فشلت — دوس اقرا عشان تتزامن، وابعتلي السجل لو فضلت كده'
+              : 'اتوقف تفعيل القايمة البيضاء على ${cfg.name} واتأكدت، بس كتابة نسختها المحفوظة على الأكسس فشلت — القايمة لسه في التطبيق، ودوس اقرا عشان تتزامن');
+        }
+        if (!enable) ApStore.setWhitelistOf(cfg.id, previousList);
         if (enable) {
           final old = ApStore.whitelistOf(cfg.id);
           ApStore.setWhitelistOf(cfg.id, {
@@ -34624,7 +34980,7 @@ class OwrtAp {
         }
         return (ok: true, msg: enable
             ? 'القايمة البيضاء اتفعّلت على ${cfg.name} ✓ بس ${plan.macs.length} جهاز مسموح يتصل (اتأكدت، والقايمة محفوظة وبتفضل بعد الريستارت)'
-            : 'القايمة البيضاء اتلغت على ${cfg.name} ✓ أي جهاز يقدر يتصل (اتأكدت) — والقايمة نفسها محفوظة زي ما هي، التفعيل الجاي مش هيحتاج تضيف من جديد');
+            : 'اتوقف تفعيل القايمة البيضاء على ${cfg.name} ✓ أي جهاز يقدر يتصل (اتأكدت) — والقايمة نفسها محفوظة زي ما هي، التفعيل الجاي مش هيحتاج تضيف من جديد');
       }
       return (ok: false, msg: 'اتبعتت لـ${cfg.name} بس لما قريت تاني مش متأكد إنها اتنفذت — ابعتلي السجل');
     } catch (e) {
@@ -34635,39 +34991,57 @@ class OwrtAp {
   /// شيل جهاز واحد من القايمة المحفوظة بفعل صريح من أحمد (من جوه
   /// القايمة نفسها). لو مفعّلة بيعدّي على applyWhitelist، ولو مش
   /// مفعّلة بيتمسح من المحفوظة وملف الأكسس بس من غير إعادة تحميل.
-  Future<({bool ok, String msg})> removeFromWhitelist(String mac, {Set<String> myMacs = const {}}) async {
+  Future<({bool ok, String msg})> removeFromWhitelist(String mac, {Set<String> myMacs = const {}, String? currentMac, String currentIp = ''}) async {
     final m = normMac(mac);
-    final saved = ApStore.whitelistOf(cfg.id);
-    if (!saved.containsKey(m)) return (ok: false, msg: 'الجهاز ده مش في القايمة أصلًا');
     final on = ifaces.isNotEmpty && ifaces.every((f) => f.macfilter == 'allow');
+    // الدمج مع اللي على الأكسس فعلًا الأول: الحذف يشيل الجهاز المطلوب
+    // بس، ومايمسحش جهاز اتضاف من صفحة الأكسس ومش في نسخة التطبيق
+    final saved = owrtWhitelistMerge(
+      ApStore.whitelistOf(cfg.id),
+      [for (final f in ifaces) ...f.maclist],
+    );
+    try {
+      for (final x in await _readWhitelistConf()) {
+        saved.putIfAbsent(x, () => '');
+      }
+    } catch (e) {
+      AppLog.add('AP', '${cfg.name} قراية ملف القايمة قبل الحذف ✗ ${_clean(e)}');
+      if (!on) {
+        return (ok: false, msg: 'مقدرتش أقرا نسخة القايمة اللي على ${cfg.name} قبل الحذف — مش هشيل حاجة عشان جهاز مضاف من صفحة الأكسس ما يضيعش. دوس اقرا وحاول تاني.');
+      }
+    }
+    if (!saved.containsKey(m)) return (ok: false, msg: 'الجهاز ده مش في القايمة أصلًا');
     if (on) {
-      return applyWhitelist(true, saved.keys.where((x) => x != m).toList(), myMacs: myMacs);
+      return applyWhitelist(true, saved.keys.where((x) => x != m).toList(),
+          myMacs: myMacs, currentMac: currentMac, currentIp: currentIp);
     }
     saved.remove(m);
-    ApStore.setWhitelistOf(cfg.id, saved);
     try {
-      await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(saved.keys));
+      await _writeWhitelistConfVerified(saved.keys);
     } catch (e) {
-      return (ok: false, msg: 'اتشال من قايمة التطبيق بس كتابة ملف القايمة على ${cfg.name} فشلت — دوس اقرا وحاول تاني عشان ما يرجعش من نسخة الأكسس');
+      whitelistConfOk = false;
+      return (ok: false, msg: 'ما اتشالش: كتابة القايمة على ${cfg.name} فشلت، فالقايمة زي ما هي في التطبيق وعلى الأكسس — دوس اقرا وحاول تاني');
     }
-    return (ok: true, msg: 'اتشال من القايمة البيضاء ✓');
+    ApStore.setWhitelistOf(cfg.id, saved);
+    return (ok: true, msg: 'اتشال من القايمة البيضاء ✓ (اتأكدت من نسخة الأكسس)');
   }
 
   /// حفظ القايمة بس من غير تفعيل (تعديل من جوه القايمة وهي مش
   /// مفعّلة): محفوظة في التطبيق وملفها على الأكسس، والتفعيل لوحده.
-  Future<({bool ok, String msg})> saveWhitelistOnly(Map<String, String> list) async {
+  Future<({bool ok, String msg})> saveWhitelistOnly(Map<String, String> list, {String? currentMac}) async {
     list = owrtWhitelistDedupe(list,
         myMacs: DevAlias.me,
-        currentMac: clients.where((c) => DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
+        currentMac: currentMac ?? clients.where((c) => DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
         groups: DevAlias.groups,
         connectedMacs: {for (final c in clients) if (c.page != 'lan') c.mac});
-    ApStore.setWhitelistOf(cfg.id, list);
     try {
-      await _writeFile('/etc/a2r-whitelist.conf', owrtWhitelistConf(list.keys));
+      await _writeWhitelistConfVerified(list.keys);
     } catch (e) {
-      return (ok: false, msg: 'القايمة اتحفظت في التطبيق بس كتابتها على ${cfg.name} فشلت — لسه مش مفعّلة، ودوس اقرا وحاول تاني قبل التفعيل');
+      whitelistConfOk = false;
+      return (ok: false, msg: 'القايمة ما اتحفظتش على ${cfg.name} — الكتابة أو التأكيد فشل، فما غيّرتش نسخة التطبيق. لسه مش مفعّلة، ودوس اقرا وحاول تاني.');
     }
-    return (ok: true, msg: 'القايمة البيضاء اتحفظت ✓ (${list.length} جهاز) — لسه مش مفعّلة');
+    ApStore.setWhitelistOf(cfg.id, list);
+    return (ok: true, msg: 'القايمة البيضاء اتحفظت على الأكسس واتأكدت ✓ (${list.length} جهاز) — لسه مش مفعّلة');
   }
 
   void close() {}
@@ -34951,8 +35325,6 @@ List<String> totoFallbackIps(String saved, {String phonePrefix = '', String home
   }
   if (homePrefix.isNotEmpty) add('$homePrefix.2');
   if (phonePrefix.isNotEmpty) add('$phonePrefix.2');
-  add('192.168.7.2');
-  add('192.168.2.2');
   return out;
 }
 
@@ -35699,7 +36071,7 @@ class _TotoPageState extends State<TotoPage> {
         reachable = ip.isEmpty ? false : await port80Open(ip);
         status = ip.isEmpty ? 'العنوان فاضي — بدوّر على الأكسس…' : (reachable! ? 'الأكسس رد على $ip' : 'الأكسس مش بيرد على $ip');
         if (!reachable!) {
-          // fix18: يمكن اتنقل لعنوان من شبكة البيت (زي 192.168.7.2) — نجرّب العناوين المتوقعة الأول، وبعدين ندوّر في الشبكة مرة واحدة
+          // fix18: يمكن اتنقل لعنوان من شبكة البيت — نجرّب العناوين المتوقعة من الإعدادات/الاكتشاف الأول، وبعدين ندوّر في الشبكة مرة واحدة
           final found = await _findElsewhere(ip);
           if (found != null) {
             if (ip.isNotEmpty && found != ip) {
@@ -36239,8 +36611,15 @@ class _TotoPageState extends State<TotoPage> {
               Text(cur.isEmpty ? 'DNS الأكسس دلوقتي: زي الراوتر الأساسي' : 'DNS الأكسس دلوقتي: $cur',
                   textDirection: TextDirection.ltr, textAlign: TextAlign.right, style: const TextStyle(fontWeight: FontWeight.bold)),
               const SizedBox(height: 6),
-              const Text('ده بيأثر على اللي متصلين بالأكسس ده بس، والراوتر الأساسي وباقي البيت زي ما هم.',
+              const Text('ده بيأثر على اللي متصلين بالأكسس ده بس، والراوتر الأساسي وباقي البيت زي ما هم. '
+                  'التوجيه IPv4 على بورت 53 بس وعنوان واحد: DNS على IPv6 وPrivate DNS في أندرويد وDNS المتصفح الآمن (DoH) بيعدّوا برّه، فجهاز مظبط كده مش هياخد المختار.',
                   style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+              if (cur.isNotEmpty)
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.fact_check_outlined),
+                  label: const Text('اتأكد بطلب فعلي'),
+                  onPressed: () => Navigator.pop(c, '__verify__'),
+                ),
               for (final x in kDnsPresets)
                 ListTile(
                   dense: true,
@@ -36265,8 +36644,14 @@ class _TotoPageState extends State<TotoPage> {
       },
     );
     if (pick == null) return;
+    if (pick == '__verify__') {
+      await _run('بتأكد من DNS الأكسس بطلب فعلي…', () async {
+        status = await owrt!.verifyDnsLive(myMacs: _myMacs);
+      });
+      return;
+    }
     if (pick.isNotEmpty && !isIpv4(pick)) {
-      if (mounted) toast(context, 'اكتب عنوان صحيح زي 8.8.8.8');
+      if (mounted) toast(context, 'اكتب عنوان DNS صحيح');
       return;
     }
     await _run('بغيّر DNS الأكسس…', () async {
@@ -36617,7 +37002,7 @@ class _TotoPageState extends State<TotoPage> {
                     child: TextField(
                       controller: manualC,
                       textDirection: TextDirection.ltr,
-                      decoration: InputDecoration(labelText: 'كتابة MAC أو آي بي يدويًا', hintText: 'AA:BB:CC:DD:EE:FF أو 192.168.7.50', errorText: manualErr.isEmpty ? null : manualErr),
+                      decoration: InputDecoration(labelText: 'كتابة MAC أو آي بي يدويًا', hintText: 'AA:BB:CC:DD:EE:FF أو عنوان الجهاز', errorText: manualErr.isEmpty ? null : manualErr),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -36694,8 +37079,8 @@ class _TotoPageState extends State<TotoPage> {
     if (owrt == null) return;
     final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
     if (on) {
-      if (!await confirm(context, 'تلغي القايمة البيضاء من ${cfg.name}؟\nأي جهاز هيقدر يتصل بالأكسس بعدها.\nالقايمة نفسها هتفضل محفوظة زي ما هي، والتفعيل الجاي مش هيحتاج تضيف من جديد.')) return;
-      await _run('بلغي القايمة البيضاء…', () async {
+      if (!await confirm(context, 'توقف تفعيل القايمة البيضاء على ${cfg.name}؟\nأي جهاز هيقدر يتصل بالأكسس بعدها.\nالقايمة نفسها هتفضل محفوظة زي ما هي، والتفعيل الجاي مش هيحتاج تضيف من جديد.')) return;
+      await _run('بوقف تفعيل القايمة البيضاء…', () async {
         final r = await owrt!.applyWhitelist(false, const [], myMacs: _myMacsWl);
         status = r.msg;
         clients = owrt!.clients;
@@ -36718,7 +37103,7 @@ class _TotoPageState extends State<TotoPage> {
     if (sel == null || !mounted) return;
     final fin = sel;
     await _run('بفعّل القايمة البيضاء…', () async {
-      final r = await owrt!.applyWhitelist(true, fin.toList(), myMacs: _myMacsWl);
+      final r = await owrt!.applyWhitelist(true, fin.toList(), myMacs: _myMacsWl, currentMac: _phoneMacNow(), currentIp: net?.ip ?? '');
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36727,6 +37112,10 @@ class _TotoPageState extends State<TotoPage> {
   /// تعديل القايمة وهي مفعّلة: بحث/اختيار أو كتابة يدوية
   Future<void> _whitelistAdd() async {
     if (owrt == null) return;
+    await _run('بقرا القايمة من الأكسس…', () async {
+      await _read();
+    });
+    if (!mounted) return;
     final cur = _wlSaved().keys.toSet();
     var sel = await _whitelistPick(cur, preserveAbsent: true);
     if (sel == null || !mounted) return;
@@ -36740,8 +37129,8 @@ class _TotoPageState extends State<TotoPage> {
       final old = _wlSaved();
       final conn = _connectedNow();
       final r = on
-          ? await owrt!.applyWhitelist(true, fin.toList(), myMacs: _myMacsWl)
-          : await owrt!.saveWhitelistOnly({for (final m in fin) m: old[m] ?? conn[m] ?? ''});
+          ? await owrt!.applyWhitelist(true, fin.toList(), myMacs: _myMacsWl, currentMac: _phoneMacNow(), currentIp: net?.ip ?? '')
+          : await owrt!.saveWhitelistOnly({for (final m in fin) m: old[m] ?? conn[m] ?? ''}, currentMac: _phoneMacNow());
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36778,8 +37167,8 @@ class _TotoPageState extends State<TotoPage> {
       final list = owrtWhitelistAddConnected(saved, conn,
           myMacs: _myMacsWl, currentMac: _phoneMacNow(), groups: DevAlias.groups);
       final r = on
-          ? await owrt!.applyWhitelist(true, list.keys.toList(), myMacs: _myMacsWl)
-          : await owrt!.saveWhitelistOnly(list);
+          ? await owrt!.applyWhitelist(true, list.keys.toList(), myMacs: _myMacsWl, currentMac: _phoneMacNow(), currentIp: net?.ip ?? '')
+          : await owrt!.saveWhitelistOnly(list, currentMac: _phoneMacNow());
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36788,13 +37177,14 @@ class _TotoPageState extends State<TotoPage> {
   /// حذف جهاز من جوه القايمة نفسها (فعل صريح + تأكيد)
   Future<void> _whitelistRemove(String mac, String name) async {
     if (owrt == null) return;
-    if (_myMacsWl.contains(normMac(mac))) {
+    final meNow = _phoneMacNow();
+    if (meNow != null && normMac(mac) == meNow) {
       toast(context, 'ده موبايلك الحالي — لو شيلته من القايمة هتتقفل برا الأكسس. مش هعملها.');
       return;
     }
     if (!await confirm(context, 'تشيل «$name» من القايمة البيضاء؟\nمش هيقدر يتصل بالأكسس وهي مفعّلة، وتقدر تضيفه تاني من جوه القايمة.')) return;
     await _run('بشيل من القايمة البيضاء…', () async {
-      final r = await owrt!.removeFromWhitelist(mac, myMacs: _myMacsWl);
+      final r = await owrt!.removeFromWhitelist(mac, myMacs: _myMacsWl, currentMac: _phoneMacNow(), currentIp: net?.ip ?? '');
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -36815,8 +37205,8 @@ class _TotoPageState extends State<TotoPage> {
     final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
     await _run('بضيف موبايلك للقايمة البيضاء…', () async {
       final r = on
-          ? await owrt!.applyWhitelist(true, list.keys.toList(), myMacs: _myMacsWl)
-          : await owrt!.saveWhitelistOnly(list);
+          ? await owrt!.applyWhitelist(true, list.keys.toList(), myMacs: _myMacsWl, currentMac: _phoneMacNow(), currentIp: net?.ip ?? '')
+          : await owrt!.saveWhitelistOnly(list, currentMac: _phoneMacNow());
       status = r.msg;
       clients = owrt!.clients;
     });
@@ -37280,10 +37670,10 @@ class _TotoPageState extends State<TotoPage> {
                 title: Text(owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow')
                     ? 'مفعّلة — بس ${_wlSaved().length} جهاز في القايمة مسموح يتصل'
                     : 'مش مفعّلة — أي جهاز يقدر يتصل، والقايمة محفوظة (${_wlSaved().length} جهاز)'),
-                subtitle: const Text('قايمة محفوظة في التطبيق وعلى الأكسس: اللي ينضاف يفضل موجود حتى لو مش متصل أو لغيت التفعيل، والحذف من جواها بس.', style: TextStyle(fontSize: 12)),
+                subtitle: Text(owrt!.whitelistConfOk ? 'قايمة محفوظة في التطبيق وعلى الأكسس: اللي ينضاف يفضل موجود حتى لو مش متصل أو وقفت التفعيل، والحذف من جواها بس.' : 'خد بالك: آخر كتابة لنسخة القايمة على الأكسس فشلت — اللي شايفه محفوظ في التطبيق بس لحد ما تدوس اقرا والكتابة تنجح.', style: TextStyle(fontSize: 12, color: owrt!.whitelistConfOk ? null : kBad)),
                 trailing: TextButton(
                   onPressed: busy ? null : _whitelistEdit,
-                  child: Text(owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow') ? 'إلغاء' : 'تفعيل',
+                  child: Text(owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow') ? 'إيقاف التفعيل' : 'تفعيل',
                       style: TextStyle(color: owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow') ? kBad : null)),
                 ),
               ),
@@ -37293,7 +37683,8 @@ class _TotoPageState extends State<TotoPage> {
             Builder(builder: (context) {
               final on = owrt!.ifaces.isNotEmpty && owrt!.ifaces.every((f) => f.macfilter == 'allow');
               final saved = _wlSaved();
-              final meMissing = on && _myMacsWl.isNotEmpty && !_myMacsWl.any(saved.containsKey);
+              final meNow = _phoneMacNow();
+              final meMissing = on && meNow != null && !saved.containsKey(meNow);
               return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 if (meMissing)
                   Card(
@@ -37320,7 +37711,7 @@ class _TotoPageState extends State<TotoPage> {
                               : (_knownApName(e.key, '', '', null) ?? '(اسم مش معروف)'),
                           overflow: TextOverflow.ellipsis),
                       subtitle: Text(
-                          '${e.key} • ${clients.any((c) => c.mac == e.key) ? 'متصل دلوقتي' : 'مش متصل دلوقتي'}${_myMacsWl.contains(e.key) ? ' • الموبايل ده' : ''}',
+                          '${e.key} • ${clients.any((c) => c.mac == e.key) ? 'متصل دلوقتي' : 'مش متصل دلوقتي'}${e.key == meNow ? ' • الموبايل ده' : ''}',
                           style: const TextStyle(fontSize: 11)),
                       trailing: IconButton(
                         icon: const Icon(Icons.delete_outline_rounded, color: kBad),
@@ -37450,7 +37841,8 @@ int? playerIndexOfNumber(List<StbChannel> list, int n) {
 
 /// الفلتر بتاع قايمة القنوات جوه المشغل: all / fav / recent / group:<name>
 List<int> playerFilter(List<StbChannel> list, String tab, String q, {Set<String> favs = const {}, List<String> recentKeys = const []}) {
-  bool hit(StbChannel c) => q.isEmpty || c.name.toLowerCase().contains(q.toLowerCase()) || '${c.index + 1}' == q;
+  final qk = chSearchKey(q);
+  bool hit(StbChannel c) => chSearchHitKey(c.name, c.index + 1, qk);
   if (tab == 'recent') {
     return [
       for (final k in recentKeys)
@@ -39668,7 +40060,7 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
   int _extCount = ExtAudioStore.load().length;
   double _extDelay = 0, _extBehind = 0, _vidBehind = 0; // التأخير المطلوب + قد إيه كل واحد متأخر فعلاً
   int _extOp = 0;
-  bool _extRunning = false, _gone = false;
+  bool _extRunning = false, _gone = false, _extResyncing = false;
 
   /// الصوت: لو في صوت خارجي → صوت القناة مكتوم والسلايدر بيتحكم في الخارجي
   void _setVol(double v) {
@@ -39781,6 +40173,30 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
       } catch (_) {}
     }
     return min(st.sec, sw.elapsedMilliseconds / 1000.0);
+  }
+
+  /// ظبط التزامن بضغطة: إعادة تشغيل الصوت الخارجي من حافة البث الحي وتطبيق
+  /// التأخير المحفوظ زي ما هو — من غير ما التأخير المحفوظ يتلمس أو يتحفظ من جديد
+  Future<void> _extResync() async {
+    final e = _ext;
+    if (e == null || _extResyncing) return;
+    if (_extDelay < 0 && vc?.canSpeed != true) {
+      toast(context, 'تأخير الصورة محتاج المشغّل الجديد');
+      return;
+    }
+    _extResyncing = true;
+    try {
+      final a = e.a, d = _extDelay;
+      AppLog.add('PLAYER', 'صوت خارجي: ظبط تزامن (${a.name} • ${extDelayLabel(d)})');
+      await _extStart(a, delay: d);
+      // نستنى خطوة التأخير تخلص قبل ما نقول اتظبط
+      for (var i = 0; i < 300 && _extRunning && mounted && !_gone; i++) {
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+      if (mounted && _ext != null) _showHud('التزامن اتظبط (${extDelayLabel(_extDelay)})');
+    } finally {
+      _extResyncing = false;
+    }
   }
 
   Future<void> _extNudge(double d) async {
@@ -40347,6 +40763,12 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
                       ]),
                     ),
                   ),
+                  ListTile(
+                    leading: const Icon(Icons.sync_rounded, color: kGold),
+                    title: const Text('ظبط التزامن'),
+                    subtitle: const Text('لو التعليق انحرف بعد تقطيع — بيرجع لنفس التأخير المحفوظ من غير ما يغيّره', style: TextStyle(fontSize: 11, color: kMuted)),
+                    onTap: () => Navigator.pop(s, 'resync'),
+                  ),
                 ],
                 for (var i = 0; i < ext.length; i++)
                   ListTile(
@@ -40368,6 +40790,10 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     if (id == null || !mounted) return;
     if (id == 'mgr') {
       await _extManage();
+      return;
+    }
+    if (id == 'resync') {
+      await _extResync();
       return;
     }
     if (id == 'orig') {
@@ -42398,20 +42824,25 @@ Map<String, dynamic> linkSpeedPayload(LinkSpeedCfg c, int nowMs) =>
     {'speedLimitOn': c.on, 'downMbps': c.downMbps, 'upMbps': c.upMbps, 't': nowMs};
 
 /// الحالة الراجعة من Link (رد /speedlimit أو حقول /usage) — null لو الحقول مش موجودة (pure)
-({LinkSpeedCfg cfg, bool vpnOn})? linkSpeedReported(Map? m) {
+({LinkSpeedCfg cfg, bool? vpnOn})? linkSpeedReported(Map? m) {
   if (m == null || !m.containsKey('speedLimitOn')) return null;
   double numOf(Object? v) => v is num ? v.toDouble() : linkMbpsParse('${v ?? ''}');
   return (
     cfg: (on: m['speedLimitOn'] == true, downMbps: numOf(m['downMbps']), upMbps: numOf(m['upMbps'])),
-    vpnOn: m['speedVpnOn'] == true,
+    vpnOn: m.containsKey('speedVpnOn') ? m['speedVpnOn'] == true : null, // غياب الحقل ≠ فشل: Link جزئي/قديم
   );
 }
 
-/// حالة الحد للعرض: off = مقفول ومش مطلوب • ok = الجهاز أكّد • wait = مستني الجهاز • old = Link قديم (pure)
-String linkSpeedStatus({required LinkSpeedCfg? want, required String ackSig, required String oldSig}) {
+/// حالة الحد للعرض (pure): off مقفول • ok شغّال فعليًا (VPN مؤكد) •
+/// vpnOff متظبط بس الـVPN مش شغال فالحد مش بيتنفذ • unconfirmed متظبط
+/// ومش مؤكد إن الـVPN شغال • wait مستني الجهاز • old Link قديم
+String linkSpeedStatus({required LinkSpeedCfg? want, required String ackSig, required String oldSig, bool? vpnOn}) {
   if (want == null) return 'off';
   final sig = linkSpeedSig(want);
-  if (ackSig == sig) return want.on ? 'ok' : 'off';
+  if (ackSig == sig) {
+    if (!want.on) return 'off';
+    return vpnOn == true ? 'ok' : (vpnOn == false ? 'vpnOff' : 'unconfirmed');
+  }
   if (oldSig == sig) return 'old';
   return 'wait';
 }
@@ -42446,34 +42877,45 @@ class LinkSpeedStore {
   /// آخر بصمة الجهاز أكّدها + هل الـVPN شغال فعليًا عنده
   static String ackSig(String id) => Store.p.getString('link_speed_ack_$id') ?? '';
   static bool vpnOn(String id) => Store.p.getBool('link_speed_vpn_$id') ?? false;
+  static bool? vpnState(String id) =>
+      (Store.p.getBool('link_speed_vpn_known_$id') ?? false) ? vpnOn(id) : null;
+  static int ackAt(String id) => Store.p.getInt('link_speed_ack_at_$id') ?? 0;
   static String oldSig(String id) => Store.p.getString('link_speed_old_$id') ?? '';
 
-  static Future<void> _setAck(String id, LinkSpeedCfg c, bool vpn) async {
+  static Future<void> _setAck(String id, LinkSpeedCfg c, bool? vpn) async {
     await Store.p.setString('link_speed_ack_$id', linkSpeedSig(c));
-    await Store.p.setBool('link_speed_vpn_$id', vpn);
+    await Store.p.setBool('link_speed_vpn_$id', vpn ?? false);
+    await Store.p.setBool('link_speed_vpn_known_$id', vpn != null);
+    await Store.p.setInt('link_speed_ack_at_$id', DateTime.now().millisecondsSinceEpoch);
     await Store.p.remove('link_speed_old_$id');
   }
 
   static Future<void> forget(String id) async {
-    for (final k in ['link_speed_$id', 'link_speed_ack_$id', 'link_speed_vpn_$id', 'link_speed_old_$id']) {
+    for (final k in ['link_speed_$id', 'link_speed_ack_$id', 'link_speed_vpn_$id', 'link_speed_vpn_known_$id', 'link_speed_ack_at_$id', 'link_speed_old_$id']) {
       await Store.p.remove(k);
     }
   }
 
-  static String statusOf(String id) => linkSpeedStatus(want: want(id), ackSig: ackSig(id), oldSig: oldSig(id));
+  static String statusOf(String id) =>
+      linkSpeedStatus(want: want(id), ackSig: ackSig(id), oldSig: oldSig(id), vpnOn: vpnState(id));
 
   /// يبعت الظبط لو الجهاز لسه ما أكّدوش. reported = رد /usage الأخير لو فيه.
   /// بيرجع: ok / wait / old / off (مفيش ظبط أصلًا)
-  static Future<String> pushIfNeeded(LinkDev d, {Map? reported}) async {
+  static Future<String> pushIfNeeded(LinkDev d, {Map? reported, bool force = false}) async {
     if (d.kind != 'link') return 'off';
     final w = want(d.id);
     if (w == null) return 'off';
     final rep = linkSpeedReported(reported);
     if (rep != null && linkSpeedSig(rep.cfg) == linkSpeedSig(w)) {
       await _setAck(d.id, rep.cfg, rep.vpnOn);
-      return 'ok';
+      // الخلفية ما تعيدش الإرسال لو الـVPN واقع عشان شاشة موافقته ما تطلعش
+      // كل سحبة؛ إعادة المحاولة بزر الحفظ اليدوي (force) بس
+      if (!force) return statusOf(d.id);
+    } else if (rep != null && ackSig(d.id) == linkSpeedSig(w)) {
+      // الرد الطازة بيغلب التأكيد المحفوظ: الظبط على الجهاز اتغير، التأكيد القديم يتلغي
+      await Store.p.remove('link_speed_ack_${d.id}');
     }
-    if (statusOf(d.id) == 'ok') return 'ok';
+    if (!force && statusOf(d.id) == 'ok') return 'ok';
     if (oldSig(d.id) == linkSpeedSig(w)) return 'old'; // Link قديم: مش هنزنّ عليه غير لما الظبط يتغير
     try {
       return await _send(d, w);
@@ -42508,7 +42950,7 @@ class LinkSpeedStore {
       if (rep != null && linkSpeedSig(rep.cfg) == linkSpeedSig(w)) {
         await _setAck(d.id, rep.cfg, rep.vpnOn);
         AppLog.add('LINKSPEED', '${d.name}: حد السرعة اتأكد (${linkSpeedAr(w)}) vpn=${rep.vpnOn}');
-        return 'ok';
+        return statusOf(d.id);
       }
       AppLog.add('LINKSPEED', '${d.name}: رد حد السرعة مش مطابق للظبط — مستني تأكيد');
       return 'wait';
@@ -42690,7 +43132,7 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
                 onTap: () => Navigator.pop(c, f),
               ),
             Row(children: [
-              Expanded(child: TextField(controller: ipC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'أو اكتب العنوان (مثلاً 192.168.7.20)'))),
+              Expanded(child: TextField(controller: ipC, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'أو اكتب عنوان الجهاز'))),
               const SizedBox(width: 8),
               FilledButton(onPressed: () => Navigator.pop(c, (host: ipC.text.trim(), name: ipC.text.trim(), id: '', port: kLinkHttpPort)), child: const Text('كمّل')),
             ]),
@@ -43135,12 +43577,15 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     }
     await LinkSpeedStore.setWant(d.id, r);
     setState(() => busy = true);
-    final st = await LinkSpeedStore.pushIfNeeded(d).catchError((e) => 'wait');
+    final st = await LinkSpeedStore.pushIfNeeded(d, force: true).catchError((e) => 'wait');
     if (!mounted) return;
     setState(() => busy = false);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(switch (st) {
-      'ok' => r.on ? 'اتطبق حد السرعة على ${d.name} ✓ (${linkSpeedAr(r)})' : 'اتقفل حد السرعة على ${d.name} ✓',
+      'ok' => 'اتطبق حد السرعة على ${d.name} ✓ (${linkSpeedAr(r)})',
+      'off' => 'اتقفل حد السرعة على ${d.name} ✓',
+      'vpnOff' => 'الظبط وصل ${d.name} بس الـ VPN المحلي مش شغال هناك — الحد مش بيتنفذ لحد ما توافق على طلب الـ VPN على الجهاز نفسه',
+      'unconfirmed' => 'الظبط وصل ${d.name} بس مش مؤكد إن الـ VPN شغال — حدّث A2R Link على الجهاز',
       'old' => 'A2R Link على ${d.name} قديم — حدّثه عشان حد السرعة يشتغل (الظبط محفوظ وهيتبعت بعد التحديث)',
       _ => 'الظبط اتحفظ وهيتبعت لـ${d.name} أول ما يرد على الشبكة',
     })));
@@ -43151,7 +43596,9 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
     final st = LinkSpeedStore.statusOf(d.id);
     final rep = linkSpeedReported(snap);
     final line = switch (st) {
-      'ok' => 'شغّال على الجهاز ✓ ${linkSpeedAr(w!)}${LinkSpeedStore.vpnOn(d.id) ? ' • الـ VPN المحلي شغال' : ''}',
+      'ok' => 'شغّال على الجهاز ✓ ${linkSpeedAr(w!)} • الـ VPN المحلي شغال',
+      'vpnOff' => 'متظبط (${linkSpeedAr(w!)}) بس الـ VPN المحلي مش شغال على الجهاز — الحد مش بيتنفذ. وافق على طلب الـ VPN على الجهاز نفسه، أو دوس هنا وحفظ تاني',
+      'unconfirmed' => 'متظبط (${linkSpeedAr(w!)}) ومش مؤكد إن الـ VPN شغال — حدّث A2R Link على الجهاز',
       'old' => 'مستني تحديث A2R Link على الجهاز — الظبط محفوظ (${linkSpeedAr(w!)})',
       'wait' => 'مستني الجهاز يرد — الظبط محفوظ (${linkSpeedAr(w!)}) وهيتبعت أول ما يبان',
       _ => rep != null && rep.cfg.on ? 'الجهاز بيقول الحد شغّال عنده (${linkSpeedAr(rep.cfg)})' : 'مقفول — دوس علشان تفعّله للجهاز ده بس',
