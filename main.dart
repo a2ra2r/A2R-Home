@@ -1416,6 +1416,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
           'ap' => _group(routes[h.ip]!) == 'ap',
           'new' => h.isNew,
           'blocked' => _blocked(h),
+          'capped' => _capped(h),
           _ => true,
         };
     final read = TotoStore.lastRead;
@@ -1447,6 +1448,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       'ap': nAp,
       'new': all.where((h) => h.isNew).length,
       'blocked': all.where(_blocked).length,
+      'capped': all.where(_capped).length,
     };
     Live.router.value = router != null;
     return PopScope(
@@ -1504,23 +1506,26 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                 ),
               ),
               const SizedBox(height: 4),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(children: [
-                  for (final f in const [('all', 'الكل'), ('direct', 'مباشر'), ('ap', 'الأكسس'), ('new', 'جديد'), ('blocked', 'محظور')])
-                    Padding(
-                      padding: const EdgeInsetsDirectional.only(end: 6),
-                      child: ChoiceChip(
-                        label: Text('${f.$2} ${counts[f.$1] ?? 0}'),
-                        selected: filter == f.$1,
-                        onSelected: (_) => setState(() => filter = f.$1),
-                      ),
-                    ),
-                ]),
-              ),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                for (final f in const [
+                  ('all', 'الكل'),
+                  ('blocked', 'محظورين'),
+                  ('capped', 'بحد سرعة'),
+                  ('direct', 'مباشر'),
+                  ('ap', 'الأكسس'),
+                  ('new', 'جديد'),
+                ])
+                  ChoiceChip(
+                    label: Text('${f.$2} ${counts[f.$1] ?? 0}'),
+                    selected: filter == f.$1,
+                    onSelected: (_) => setState(() => filter = f.$1),
+                  ),
+              ]),
             ]),
           ),
         ),
+        if (ApStore.list.isNotEmpty) _whitelistCard(),
+        _guestCard(),
         if (filter == 'blocked' && blockedOffline > 0)
           Card(
             child: ListTile(
@@ -2016,6 +2021,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                 Text('$simple${line3.isEmpty ? '' : line3}', style: const TextStyle(fontSize: 12, color: kMuted)),
               ]),
             ),
+            if (route != 'gw' && route != 'apSelf') _speedChip(h),
             if (canBlock)
               Padding(
                 padding: const EdgeInsetsDirectional.only(start: 6),
@@ -2035,6 +2041,159 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
               ),
           ]),
         ),
+      ),
+    );
+  }
+
+
+  // ===== التحكم من مكان واحد (2026-12-20، بعد موافقة أحمد على الرسمات) =====
+
+  /// حد سرعة الجهاز من أي مصدر متاح: A2R Link، أو أكسس OpenWrt
+  ({String src, bool on, int downKbit, int upKbit}) _speedInfo(LanHost h) {
+    final d = _linkDevFor(h);
+    if (d != null && d.kind == 'link') {
+      final c = LinkSpeedStore.want(d.id);
+      final on = c != null && c.on;
+      return (
+        src: 'link',
+        on: on,
+        downKbit: on ? (c.downMbps * 1000).round() : 0,
+        upKbit: on ? (c.upMbps * 1000).round() : 0,
+      );
+    }
+    final m = normMac(h.mac);
+    if (m.length == 17) {
+      for (final ap in ApStore.list) {
+        final l = ApStore.speedOf(ap.id)[m];
+        if (l != null) return (src: 'ap', on: true, downKbit: l.downKbit, upKbit: l.upKbit);
+      }
+    }
+    return (src: 'none', on: false, downKbit: 0, upKbit: 0);
+  }
+
+  bool _capped(LanHost h) => _speedInfo(h).on;
+
+  /// شيب السرعة في صف الجهاز: الرقم لو فيه حد، «بلا حد» لو ينفع، «مش مدعوم هنا» لو مفيش مصدر خالص
+  Widget _speedChip(LanHost h) {
+    final s = _speedInfo(h);
+    final unsupported = s.src == 'none';
+    final on = s.on;
+    final txt = unsupported ? 'مش مدعوم هنا' : (on ? speedMbpsAr(s.downKbit) : 'بلا حد');
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(start: 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: () => _hostSheet(h, _blocked(h), _route(h) == 'me'),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+          decoration: BoxDecoration(
+            color: on ? kGold.withValues(alpha: 0.18) : (unsupported ? Colors.transparent : kSurface2),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: on ? kGold.withValues(alpha: 0.55) : kLine),
+          ),
+          child: Text(txt, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: on ? kGold : kMuted)),
+        ),
+      ),
+    );
+  }
+
+  /// كارت القايمة البيضاء — بيظهر بس لما يكون فيه أكسس على الشبكة
+  Widget _whitelistCard() {
+    final ap = ApStore.active ?? ApStore.list.first;
+    final saved = ApStore.whitelistOf(ap.id);
+    final on = Store.p.getBool('ap_wl_on_${ap.id}') ?? false;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+        child: Row(children: [
+          Icon(Icons.verified_user_rounded, color: on ? kOk : kMuted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('المسموح لهم بس', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+              Text(
+                on ? '${saved.length} مسموح • بيتنفّذ من ${ap.name}' : 'مقفول • الكل مسموح • بيتنفّذ من ${ap.name}',
+                style: const TextStyle(fontSize: 12, color: kMuted),
+              ),
+            ]),
+          ),
+          Switch(value: on, onChanged: (v) => _wlToggle(ap, v)),
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _wlToggle(ApCfg ap, bool v) async {
+    final saved = ApStore.whitelistOf(ap.id);
+    if (v && saved.isEmpty) {
+      toast(context, 'مفيش قايمة محفوظة على ${ap.name} — ضيف الأجهزة المسموحة من صفحة الأكسس الأول');
+      return;
+    }
+    if (!await confirm(
+        context,
+        v
+            ? 'هيتقفل الواي فاي على ${ap.name} على كل الأجهزة ما عدا ${saved.length} مسموحين في القايمة المحفوظة.\nموبايلك الحالي بس هو اللي بيتحقق منه قبل التفعيل عشان ما تتقفلش برا، وأي جهاز تاني مش في القايمة هيخرج.\n\nنكمّل؟'
+            : 'ترجع ${ap.name} تسمح لكل الأجهزة تدخل؟')) {
+      return;
+    }
+    toast(context, 'بطبّق…');
+    final opened = await ApHeadless.open(ap);
+    final t = opened.t;
+    if (t == null) {
+      toast(context, opened.err ?? 'مقدرتش أدخل على ${ap.name}');
+      return;
+    }
+    try {
+      final ow = t.owrt;
+      if (ow == null) {
+        toast(context, 'القايمة البيضاء من التطبيق شغالة على أكسس OpenWrt بس');
+        return;
+      }
+      // زي صفحة الأكسس بالظبط: ماك موبايلي الحالي وعنوانه بيتبعتوا،
+      // وapplyWhitelist بيقرا الأكسس طازة وبيتحقق من الماك الحالي فعلًا
+      final myIp = net?.ip ?? '';
+      final myMacs = {
+        for (final m in {...myMacsFrom(myIp, hosts.values.toList(), const []), ...DevAlias.me})
+          if (!TotoStore.knownApMacs.contains(normMac(m))) normMac(m),
+      };
+      final currentMac = hosts.values
+          .where((h) => h.miss == 0 && myIp.isNotEmpty && h.ip == myIp && normMac(h.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(h.mac)))
+          .map((h) => normMac(h.mac))
+          .firstOrNull;
+      final list = owrtWhitelistDedupe({...saved}, myMacs: myMacs, currentMac: currentMac, groups: DevAlias.groups);
+      final r = await ow.applyWhitelist(v, list.keys.toList(), myMacs: myMacs, currentMac: currentMac, currentIp: myIp);
+      if (r.ok) await Store.p.setBool('ap_wl_on_${ap.id}', v);
+      AppLog.add('ACL', 'whitelist من شاشة الأجهزة: ${ap.name} enable=$v ok=${r.ok} ${r.msg}');
+      if (mounted) toast(context, r.msg);
+    } catch (e) {
+      if (mounted) toast(context, 'فشل: $e');
+    } finally {
+      t.close();
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// كارت شبكة الضيف: الحالة من اللي اتحفظ، والإعداد في شيت واحد
+  Widget _guestCard() {
+    final g = GuestStore.cfg;
+    final where = g == null ? '' : (g.point == 'router' ? 'الراوتر' : (ApStore.byId(g.point)?.name ?? 'أكسس'));
+    final state = g == null
+        ? 'افتح تقرا الحالة من الراوتر أو تظبطها على الأكسس'
+        : '${g.on ? 'شغالة' : 'مقفولة'} • ${g.ssid} • على $where${g.point == 'router' ? ' (آخر قراية)' : ''}';
+    return Card(
+      child: ListTile(
+        leading: const Icon(Icons.wifi_password_rounded, color: kGold),
+        title: const Text('شبكة الضيف', style: TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: Text(state, style: const TextStyle(fontSize: 12, color: kMuted)),
+        trailing: const Icon(Icons.chevron_left_rounded),
+        onTap: () async {
+          await showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            builder: (_) => GuestNetSheet(router: router),
+          );
+          if (mounted) setState(() {});
+        },
       ),
     );
   }
@@ -2417,6 +2576,20 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
                 Navigator.pop(c);
                 Navigator.push(context, MaterialPageRoute(builder: (_) => LinkDevicePage(dev: linkDev)));
               },
+            ),
+          if (linkDev == null)
+            ListTile(
+              leading: Icon(Icons.speed_rounded, color: _speedInfo(h).src == 'none' ? kMuted : kGold),
+              title: const Text('حد سرعة الجهاز'),
+              subtitle: Text(_speedInfo(h).src == 'none'
+                  ? 'الراوتر ده مش بيدعم حد سرعة لجهاز واحد — لو عليه A2R Link ينفع تحدده من كارت Link'
+                  : 'الحد بيتظبط من صفحة الأكسس — دوس تفتحها'),
+              onTap: _speedInfo(h).src == 'none'
+                  ? null
+                  : () {
+                      Navigator.pop(c);
+                      _openToto();
+                    },
             ),
           ListTile(leading: const Icon(Icons.copy), title: const Text('انسخ البيانات'), onTap: () {
             Clipboard.setData(ClipboardData(text: '${label(h)} ${h.ip} ${h.mac} ${h.vendor}'));
@@ -18452,6 +18625,38 @@ Set<String> repeaterMacs(String apIp, Map<String, Set<String>> macIps) => {
         if ((apIp.isNotEmpty && e.value.contains(apIp)) || e.value.length >= 2) e.key,
     };
 
+/// شبكة الضيف على راوتر ZTE: Access Point رقم 1 على كل شريحة (0 = 2.4GHz، 1 = 5GHz).
+/// الأرقام دي من رد queryAccessPointInfo على صفحة الراوتر نفسها، مش تخمين.
+class ZteGuestAp {
+  final int chip;
+  final bool on;
+  final String ssid;
+  final String pass;
+  final bool isolate;
+  final int activeMin; // 0 = من غير حد
+  const ZteGuestAp({
+    required this.chip,
+    required this.on,
+    required this.ssid,
+    required this.pass,
+    required this.isolate,
+    required this.activeMin,
+  });
+  String get bandAr => chip == 0 ? '2.4GHz' : (chip == 1 ? '5GHz' : 'شريحة $chip');
+}
+
+/// باسورد شبكة الضيف بييجي Base64 من الراوتر — بنفكّه، ولو مش Base64 نرجّعه زي ما هو (pure)
+String zteGuestPass(String raw) {
+  final t = raw.trim();
+  if (t.isEmpty) return '';
+  try {
+    final d = utf8.decode(base64.decode(t));
+    return d.isEmpty ? t : d;
+  } catch (_) {
+    return t;
+  }
+}
+
 class ZteRouter {
   String host;
   ZteRouter(this.host);
@@ -18937,6 +19142,63 @@ class ZteRouter {
       }
     }
     return (ssid: '${j['SSID1'] ?? ''}', key: key);
+  }
+
+
+  /// قراية شبكة الضيف: Access Point 1 على كل شريحة. null = الراوتر مردّش على الأمر،
+  /// وساعتها مفيش أي كتابة خالص.
+  Future<List<ZteGuestAp>?> guestAps() async {
+    try {
+      final j = await get(['queryAccessPointInfo']);
+      final raw = j['ResponseList'] ?? j['responseList'] ?? j['AccessPointList'] ?? j['accessPointList'];
+      if (raw == null) return null;
+      dynamic list;
+      if (raw is String) {
+        final t = raw.trim();
+        if (t.isEmpty) return null;
+        list = jsonDecode(t);
+      } else {
+        list = raw;
+      }
+      if (list is! List) return null;
+      final out = <ZteGuestAp>[];
+      for (final e in list) {
+        if (e is! Map) continue;
+        final chip = int.tryParse('${e['ChipIndex'] ?? ''}');
+        final idx = int.tryParse('${e['AccessPointIndex'] ?? ''}');
+        if (chip == null || idx != 1) continue;
+        out.add(ZteGuestAp(
+          chip: chip,
+          on: '${e['AccessPointSwitchStatus'] ?? '0'}'.trim() == '1',
+          ssid: '${e['SSID'] ?? ''}'.trim(),
+          pass: zteGuestPass('${e['Password'] ?? ''}'),
+          isolate: '${e['ApIsolate'] ?? '0'}'.trim() == '1',
+          activeMin: int.tryParse('${e['GuestSSIDActiveTime'] ?? '0'}'.trim()) ?? 0,
+        ));
+      }
+      out.sort((a, b) => a.chip.compareTo(b.chip));
+      AppLog.add('GUEST', 'ZTE شبكة الضيف: ${out.map((a) => '${a.bandAr}=${a.on ? 'on' : 'off'} «${a.ssid}»').join(' • ')}');
+      return out;
+    } catch (e) {
+      AppLog.add('GUEST', 'ZTE قراية شبكة الضيف فشلت: $e');
+      return null;
+    }
+  }
+
+  /// تشغيل/إطفاء شبكة الضيف — نفس اللي صفحة الراوتر بتبعته: السويتش بس،
+  /// من غير SSID ولا باسورد ولا تشفير، عشان الاسم والباسورد ما يتمسحوش.
+  Future<bool> setGuestAp(int chip, bool on) async {
+    final r = await set('setAccessPointInfo', {
+      'ChipIndex': '$chip',
+      'AccessPointIndex': '1',
+      'AccessPointSwitchStatus': on ? '1' : '0',
+      'QrImageShow': '1',
+      'lan_sec_ssid_control': '0',
+      'wifi_syncparas_flag': '0',
+    });
+    final ok = _okRes(r);
+    AppLog.add('GUEST', 'ZTE setAccessPointInfo chip=$chip on=$on → $ok ${r['result'] ?? ''}');
+    return ok;
   }
 
   void close() => _c.close();
@@ -34097,6 +34359,74 @@ class OwrtAp {
     };
   }
 
+
+  /// شبكة ضيف على الأكسس: SSID تاني على نفس الواجهة والشبكة (من غير عزل)،
+  /// وبتترجع بعد ريستارت الأكسس لأنها في uci. الكتابة بتتأكد بكود الخروج
+  /// وبردّ السكربت، وإعادة تحميل الواي فاي بتتشغّل منفصلة عشان الموبايل
+  /// لو واصل على الأكسس ما يتفصلش في نص الشغل.
+  String _guestScript(String ssid, String pass, {required bool on, required bool del}) {
+    if (del) {
+      return [
+        'uci -q delete wireless.a2rguest',
+        'uci commit wireless || { echo A2R_COMMIT_FAIL; exit 7; }',
+        'echo A2R_GUEST_DELETED',
+      ].join('\n');
+    }
+    final s = _shq(ssid);
+    final k = _shq(pass);
+    return [
+      'sec=""',
+      'for s in \$(uci -q show wireless | sed -n "s/^wireless\\.\\([^.=]*\\)=wifi-iface\$/\\1/p"); do',
+      '  [ "\$(uci -q get "wireless.\$s.mode")" = "ap" ] || continue',
+      '  [ -n "\$(uci -q get "wireless.\$s.device")" ] || continue',
+      '  sec="\$s"; break',
+      'done',
+      '[ -n "\$sec" ] || { echo A2R_NO_IFACE; exit 5; }',
+      'dev=\$(uci -q get "wireless.\$sec.device")',
+      'net=\$(uci -q get "wireless.\$sec.network")',
+      '[ -n "\$dev" ] || { echo A2R_NO_DEVICE; exit 6; }',
+      'g=a2rguest',
+      'uci -q set wireless.\$g=wifi-iface',
+      'uci -q set wireless.\$g.device="\$dev"',
+      'uci -q set wireless.\$g.mode=ap',
+      'uci -q set wireless.\$g.ssid=$s',
+      'uci -q set wireless.\$g.encryption=psk2',
+      'uci -q set wireless.\$g.key=$k',
+      'uci -q set wireless.\$g.network="\${net:-lan}"',
+      'uci -q set wireless.\$g.disabled=${on ? 0 : 1}',
+      'uci commit wireless || { echo A2R_COMMIT_FAIL; exit 7; }',
+      'echo A2R_GUEST_OK',
+      'uci -q get wireless.\$g.ssid',
+      'uci -q get wireless.\$g.disabled',
+    ].join('\n');
+  }
+
+  Future<({bool ok, String msg})> applyGuest(String ssid, String pass, {bool on = true, bool del = false}) async {
+    if (!del && on && pass.length < 8) {
+      return (ok: false, msg: 'شبكة الضيف لازم لها باسورد 8 حروف على الأقل — مش هعمل شبكة مفتوحة');
+    }
+    final script = _guestScript(ssid, pass, on: on, del: del);
+    await _writeFile('/tmp/a2r-guest.sh', '#!/bin/sh\n$script\n');
+    final run = await _exec('/bin/sh', ['/tmp/a2r-guest.sh']);
+    AppLog.add('AP', '${cfg.name} guest del=$del on=$on code=${run.code} ${run.out.trim().replaceAll('\n', ' | ')} ${run.err.trim()}');
+    if (del) {
+      if (run.code != 0 || !run.out.contains('A2R_GUEST_DELETED')) {
+        return (ok: false, msg: '${cfg.name} رفض مسح شبكة الضيف (كود ${run.code}) — ابعتلي السجل');
+      }
+    } else if (run.code != 0 || !run.out.contains('A2R_GUEST_OK')) {
+      return (ok: false, msg: '${cfg.name} رفض إعداد شبكة الضيف (كود ${run.code}) — ابعتلي السجل');
+    }
+    await _writeFile('/tmp/a2r-guest-reload.sh', '#!/bin/sh\nwifi reload\n');
+    final started = await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-guest-reload.sh')]);
+    AppLog.add('AP', '${cfg.name} guest reload ${started.out.trim()} ${started.err.trim()}');
+    return (
+      ok: true,
+      msg: del
+          ? 'شبكة الضيف اتشالت من ${cfg.name}'
+          : 'شبكة الضيف «$ssid» ${on ? 'اتظبطت' : 'اتقفلت'} على ${cfg.name} — الواي فاي بيعيد التحميل دلوقتي',
+    );
+  }
+
   Future<dynamic> _luciCall(String obj, String method, Map<String, dynamic> args) async {
     switch ('$obj.$method') {
       case 'uci.get':
@@ -46552,4 +46882,368 @@ class _ExtAudioPageState extends State<ExtAudioPage> {
           ),
         ]),
       );
+}
+
+
+// ================= شبكة الضيف (2026-12-20) =================
+
+class GuestCfg {
+  String point; // 'router' أو معرّف الأكسس
+  String ssid;
+  String pass;
+  bool on;
+  GuestCfg({required this.point, required this.ssid, required this.pass, required this.on});
+  Map<String, dynamic> toJson() => {'p': point, 's': ssid, 'k': pass, 'on': on};
+  static GuestCfg fromJson(Map m) => GuestCfg(
+        point: '${m['p'] ?? 'router'}',
+        ssid: '${m['s'] ?? 'A2R-Guest'}',
+        pass: '${m['k'] ?? ''}',
+        on: m['on'] == true,
+      );
+}
+
+class GuestStore {
+  static GuestCfg? get cfg {
+    final raw = Store.p.getString('guest_net');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return GuestCfg.fromJson(jsonDecode(raw) as Map);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> save(GuestCfg c) => Store.p.setString('guest_net', jsonEncode(c.toJson()));
+  static Future<void> clear() => Store.p.remove('guest_net');
+}
+
+class GuestNetSheet extends StatefulWidget {
+  final ZteRouter? router;
+  const GuestNetSheet({super.key, this.router});
+  @override
+  State<GuestNetSheet> createState() => _GuestNetSheetState();
+}
+
+class _GuestNetSheetState extends State<GuestNetSheet> {
+  late String point;
+  late final TextEditingController ssidC;
+  late final TextEditingController passC;
+  bool busy = false;
+  String msg = '';
+  List<ZteGuestAp>? zteAps;
+  bool zteBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final g = GuestStore.cfg;
+    final ow = ApStore.list.where((a) => a.isOwrt).firstOrNull;
+    point = g?.point ?? (widget.router != null ? 'router' : (ow?.id ?? 'router'));
+    ssidC = TextEditingController(text: g?.ssid ?? 'A2R-Guest');
+    passC = TextEditingController(text: g?.pass ?? '');
+    if (widget.router != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _readZte());
+    }
+  }
+
+  /// قراية شبكة الضيف من الراوتر — قبل أي كتابة، ومفيش أي أمر متخمّن
+  Future<void> _readZte() async {
+    final r = widget.router;
+    if (r == null || !mounted) return;
+    setState(() {
+      zteBusy = true;
+      msg = '';
+    });
+    try {
+      final aps = await r.guestAps();
+      if (!mounted) return;
+      setState(() {
+        zteAps = aps;
+        zteBusy = false;
+      });
+      if (aps != null && aps.isNotEmpty) {
+        final a = aps.first;
+        await GuestStore.save(GuestCfg(point: 'router', ssid: a.ssid, pass: a.pass, on: aps.any((x) => x.on)));
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          zteAps = null;
+          zteBusy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _zteToggle(ZteGuestAp a, bool v) async {
+    final r = widget.router;
+    if (r == null) return;
+    if (!await confirm(context, v ? 'تشغّل شبكة الضيف ${a.bandAr} على الراوتر؟' : 'تطفّي شبكة الضيف ${a.bandAr}؟')) return;
+    setState(() {
+      zteBusy = true;
+      msg = '';
+    });
+    try {
+      final ok = await r.setGuestAp(a.chip, v);
+      final after = await r.guestAps();
+      final now = after?.where((x) => x.chip == a.chip).firstOrNull;
+      if (!mounted) return;
+      // التأكد مش السويتش بس: الاسم والباسورد لازم يفضلوا زي ما كانوا
+      final kept = now != null && now.ssid == a.ssid && now.pass == a.pass && a.ssid.isNotEmpty;
+      if (ok && now != null && now.on == v && kept) {
+        await GuestStore.save(GuestCfg(point: 'router', ssid: now.ssid, pass: now.pass, on: after!.any((x) => x.on)));
+      }
+      if (!mounted) return;
+      setState(() {
+        if (after != null) zteAps = after;
+        zteBusy = false;
+        msg = ok && now != null && now.on == v && kept
+            ? 'تم: شبكة الضيف ${a.bandAr} ${v ? 'شغالة' : 'مقفولة'} والاسم والباسورد زي ما هما ✓'
+            : (now != null && !kept
+                ? 'فشل: الراوتر غيّر اسم شبكة الضيف أو باسوردها بعد الأمر — بص على صفحة الراوتر وظبطهم من هناك'
+                : 'فشل: الراوتر مردّش بالتأكيد — اقرا الحالة تاني أو بص على صفحة الراوتر');
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          zteBusy = false;
+          msg = 'فشل: $e';
+        });
+      }
+    }
+  }
+
+  Widget _zteGuestRow(ZteGuestAp a) => Padding(
+        padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
+        child: Row(children: [
+          Icon(a.on ? Icons.wifi_rounded : Icons.wifi_off_rounded, color: a.on ? kOk : kMuted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Text('شبكة الضيف ${a.bandAr}', style: const TextStyle(fontWeight: FontWeight.w700)),
+                if (a.isolate) const DevChip('معزولة', kOk),
+              ]),
+              Text(
+                a.on
+                    ? '${a.ssid.isEmpty ? 'من غير اسم' : a.ssid} • ${a.pass.isEmpty ? 'من غير باسورد' : 'باسورد محفوظ'}'
+                        '${a.activeMin == 0 ? '' : ' • ${a.activeMin} دقيقة'}'
+                    : 'مقفولة',
+                style: const TextStyle(fontSize: 12, color: kMuted),
+              ),
+            ]),
+          ),
+          Switch(value: a.on, onChanged: zteBusy ? null : (v) => _zteToggle(a, v)),
+        ]),
+      );
+
+  List<Widget> _zteBlock() {
+    final r = widget.router;
+    if (r == null) {
+      return const [
+        Padding(
+          padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
+          child: Text('الراوتر مش متصل بالتطبيق — ادخل عليه الأول من تبويب الشبكة وبعدين ارجع هنا.',
+              style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.5)),
+        ),
+      ];
+    }
+    if (zteBusy) {
+      return const [
+        Padding(padding: EdgeInsets.all(18), child: Center(child: CircularProgressIndicator())),
+      ];
+    }
+    final aps = zteAps;
+    if (aps == null) {
+      return [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('الراوتر ده مش بيرد على أمر شبكة الضيف — مفيش أي تغيير هيتعمل.',
+                style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.5)),
+            TextButton(onPressed: _readZte, child: const Text('اقرا تاني')),
+          ]),
+        ),
+      ];
+    }
+    if (aps.isEmpty) {
+      return const [
+        Padding(
+          padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
+          child: Text('الراوتر رد، بس مفيش Access Point رقم 1 لشبكة الضيف.',
+              style: TextStyle(fontSize: 12.5, color: kMuted)),
+        ),
+      ];
+    }
+    return [
+      for (final a in aps) _zteGuestRow(a),
+      if (msg.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
+          child: Text(msg, style: const TextStyle(fontSize: 12.5, color: kMuted, height: 1.5)),
+        ),
+      const Padding(
+        padding: EdgeInsets.fromLTRB(14, 4, 14, 14),
+        child: Text(
+            'الاسم والباسورد بيتقروا من الراوتر. التطبيق بيبعت السويتش بس زي صفحة الراوتر بالظبط، عشان الاسم والباسورد ما يتمسحوش.',
+            style: TextStyle(fontSize: 11.5, color: kMuted, height: 1.5)),
+      ),
+    ];
+  }
+
+  @override
+  void dispose() {
+    ssidC.dispose();
+    passC.dispose();
+    super.dispose();
+  }
+
+  List<({String id, String name, bool ok, String note})> _points() {
+    final out = <({String id, String name, bool ok, String note})>[
+      (
+        id: 'router',
+        name: widget.router == null ? 'الراوتر' : 'الراوتر (ZTE)',
+        ok: widget.router != null,
+        note: widget.router != null ? 'بيتقرا من الراوتر ويتشغّل ويطفّي من هنا' : 'الراوتر مش متصل — ادخل عليه الأول',
+      ),
+    ];
+    for (final a in ApStore.list) {
+      out.add((
+        id: a.id,
+        name: a.name,
+        ok: a.isOwrt,
+        note: a.isOwrt ? 'ينفع من التطبيق' : '${a.typeAr} — مش مدعوم من التطبيق، هيفتحلك صفحته',
+      ));
+    }
+    return out;
+  }
+
+  Future<void> _apply({bool off = false, bool del = false}) async {
+    final ssid = ssidC.text.trim();
+    final pass = passC.text.trim();
+    if (!del && ssid.isEmpty) {
+      setState(() => msg = 'اكتب اسم الشبكة');
+      return;
+    }
+    if (!del && !off && pass.length < 8) {
+      setState(() => msg = 'شبكة الضيف لازم لها باسورد 8 حروف على الأقل — مش هعمل شبكة مفتوحة');
+      return;
+    }
+    if (!del && !off && point != 'router') {
+      final apName = ApStore.byId(point)?.name ?? 'الأكسس';
+      if (!await confirm(context,
+          'شبكة الضيف على $apName من غير عزل عن شبكة البيت: الضيف هيبقى على نفس الشبكة ويقدر يشوف أجهزة البيت ويوصلها.\n\nتشغّلها كده؟')) {
+        return;
+      }
+    }
+    setState(() {
+      busy = true;
+      msg = '';
+    });
+    try {
+      if (point == 'router') {
+        await GuestStore.save(GuestCfg(point: point, ssid: ssid, pass: pass, on: false));
+        if (!mounted) return;
+        setState(() => msg = 'الاسم والباسورد اتسجلوا في التطبيق. أمر شبكة الضيف على الراوتر مش متأكد منه، فمش هبعت أمر متخمّن — اعملها من صفحة الراوتر.');
+        return;
+      }
+      final ap = ApStore.byId(point);
+      if (ap == null) {
+        setState(() => msg = 'الأكسس مش موجود في القايمة');
+        return;
+      }
+      if (!ap.isOwrt) {
+        await GuestStore.save(GuestCfg(point: point, ssid: ssid, pass: pass, on: false));
+        if (!mounted) return;
+        setState(() => msg = 'الاسم اتسجل. ${ap.name} (${ap.typeAr}) مش مدعوم من التطبيق — اعملها من صفحته.');
+        return;
+      }
+      final opened = await ApHeadless.open(ap);
+      final t = opened.t;
+      if (t == null) {
+        setState(() => msg = opened.err ?? 'مقدرتش أدخل ${ap.name}');
+        return;
+      }
+      try {
+        final ow = t.owrt;
+        if (ow == null) {
+          setState(() => msg = '${ap.name} مش OpenWrt');
+          return;
+        }
+        final r = del ? await ow.applyGuest(ssid, pass, del: true) : await ow.applyGuest(ssid, pass, on: !off);
+        if (r.ok) {
+          if (del) {
+            await GuestStore.clear();
+          } else {
+            await GuestStore.save(GuestCfg(point: point, ssid: ssid, pass: pass, on: !off));
+          }
+        }
+        if (mounted) setState(() => msg = r.msg);
+      } finally {
+        t.close();
+      }
+    } catch (e) {
+      if (mounted) setState(() => msg = 'فشل: $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pts = _points();
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+        child: ListView(shrinkWrap: true, children: [
+          ListTile(
+            title: const Text('شبكة الضيف', style: TextStyle(fontWeight: FontWeight.w800)),
+            subtitle: const Text('شبكة باسم وباسورد لوحدهم، وتختار تشغّلها على الراوتر ولا على الأكسس', style: TextStyle(fontSize: 12.5)),
+          ),
+          const Divider(height: 1),
+          for (final p in pts)
+            ListTile(
+              leading: Icon(point == p.id ? Icons.radio_button_checked : Icons.radio_button_off,
+                  color: point == p.id ? kGold : kMuted),
+              title: Row(children: [
+                Expanded(child: Text(p.name, style: const TextStyle(fontWeight: FontWeight.w700))),
+                DevChip(p.ok ? 'ينفع' : 'صفحة', p.ok ? kOk : kMuted),
+              ]),
+              subtitle: Text(p.note, style: const TextStyle(fontSize: 11.5, color: kMuted)),
+              onTap: busy ? null : () => setState(() => point = p.id),
+            ),
+          const Divider(height: 1),
+          if (point == 'router') ..._zteBlock(),
+          if (point != 'router')
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              TextField(controller: ssidC, decoration: const InputDecoration(labelText: 'اسم الشبكة')),
+              const SizedBox(height: 8),
+              TextField(controller: passC, obscureText: true, decoration: const InputDecoration(labelText: 'الباسورد (8 حروف على الأقل)')),
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(child: FilledButton(onPressed: busy ? null : () => _apply(), child: Text(busy ? '…' : 'شغّلها'))),
+                const SizedBox(width: 8),
+                OutlinedButton(onPressed: busy ? null : () => _apply(off: true), child: const Text('إيقاف')),
+                const SizedBox(width: 8),
+                OutlinedButton(onPressed: busy ? null : () => _apply(del: true), child: const Text('مسح')),
+              ]),
+              if (msg.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Text(msg, style: const TextStyle(fontSize: 12.5, color: kMuted, height: 1.5)),
+                ),
+              const SizedBox(height: 10),
+              const Text(
+                '⚠️ شبكة الضيف على الأكسس من غير عزل عن شبكة البيت: الضيف هيبقى على نفس الشبكة ويقدر يشوف أجهزة البيت ويوصلها. '
+                'وبترجع بعد ريستارت الأكسس. العزل الكامل محتاج شبكة منفصلة على الأكسس، مش SSID تاني بس.',
+                style: TextStyle(fontSize: 11.5, color: kMuted, height: 1.5),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
 }
