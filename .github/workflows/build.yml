@@ -2160,6 +2160,55 @@ jobs:
               print(f); print(s[-200:])
           PY2
 
+      # 2026-12-20: نسخ المشغل الجاهزة (libmpv) بتتنزل لكل المعالجات، وسطر
+      # --target-platform android-arm64 لوحده مش بيشيلها — فالـ APK كان فيه
+      # نسخة x86_64 (~15 ميجا) ونسخة 32-بت (~11 ميجا) مش بتشتغل على الموبايل.
+      # الفلتر ده بيخلي البناء يحط نسخة arm64 بس: نفس المشغل ونفس الكوديكات.
+      - name: Player ABIs — arm64 only (نسخ المشغل الزايدة وملف الويب يتشالوا)
+        run: |
+          python3 - <<'PYABI'
+          import glob, sys
+          # ملف hls بتاع نسخة الويب من المشغل (~0.4 ميجا) مش مستخدم على أندرويد
+          BLOCK_KTS = '''
+          android {
+              defaultConfig {
+                  ndk {
+                      abiFilters.add("arm64-v8a")
+                  }
+              }
+              androidResources {
+                  ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!hls*.js"
+              }
+          }
+          '''
+          BLOCK_GROOVY = '''
+          android {
+              defaultConfig {
+                  ndk {
+                      abiFilters "arm64-v8a"
+                  }
+              }
+              androidResources {
+                  ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!hls*.js"
+              }
+          }
+          '''
+          done = False
+          for f in glob.glob('android/app/build.gradle*'):
+              s = open(f, encoding='utf-8').read()
+              if 'abiFilters' in s:
+                  print(f, '— فيها abiFilters أصلًا، مش هتتلمس')
+                  done = True
+                  continue
+              s += BLOCK_KTS if f.endswith('.kts') else BLOCK_GROOVY
+              open(f, 'w', encoding='utf-8').write(s)
+              print(f, '— اتضاف فلتر arm64-v8a')
+              done = True
+          if not done:
+              print('::error title=ABI::ملقتش android/app/build.gradle* — مش هقدر أضيف الفلتر')
+              sys.exit(1)
+          PYABI
+
       # v7: توقيع ثابت — كل نسخة بنفس التوقيع، فالتحديث بيتثبت فوق القديم ومن غير «تطبيق جديد مجهول» كل مرة.
       # المفتاح بيتعمل من «جملة سر» واحدة في Secrets باسم A2R_SIGN_SECRET (مفيش ملف مفتاح في الريبو خالص).
       - name: Signing key (ثابت من A2R_SIGN_SECRET)
@@ -2339,6 +2388,19 @@ jobs:
           # حجم أصغر: arm64 بس، من غير split (رقم الإصدار versionCode عادي = رقم الـ build)
           cp build/app/outputs/flutter-apk/app-release.apk A2R-Home.apk
           ls -l A2R-Home.apk
+          # 2026-12-20: نتأكد إن نسخ المشغل الزايدة مش جوه الـ APK (تحذير، مش وقف للبناء)
+          ABIS=$(unzip -l A2R-Home.apk | awk '{print $4}' | grep '^lib/' | cut -d/ -f2 | sort -u | tr '\n' ' ' || true)
+          SZ=$(du -m A2R-Home.apk | cut -f1)
+          echo "ABIs في الـ APK: $ABIS — الحجم ${SZ} ميجا"
+          echo "- ABIs: $ABIS — حجم الـ APK: **${SZ} ميجا**" >> "$GITHUB_STEP_SUMMARY"
+          for A in $ABIS; do
+            if [ "$A" != "arm64-v8a" ]; then
+              echo "::warning title=ABI::لسه فيه نسخ مشغّل لـ $A جوه الـ APK — فلتر abiFilters ما اتطبّقش"
+            fi
+          done
+          if unzip -l A2R-Home.apk | grep -q 'assets/web/hls'; then
+            echo "::warning title=ABI::ملف hls بتاع الويب لسه جوه الـ APK — استبعاده ما اتطبّقش"
+          fi
           # v7: اتأكد من توقيع الـ APK الفعلي
           AS=$(ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1)apksigner
           if [ -x "$AS" ]; then
