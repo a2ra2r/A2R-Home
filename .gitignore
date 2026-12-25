@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+build/
+dist/
+.venv/
+venv/
+
+# Flutter / Dart / Android
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+android/
+lib/
+pubspec.yaml
+pubspec.lock
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p12
+*.pem
+
+# Logs / Local data
+*.log
+*.tmp
+*.part
+tokens.json
+pf.json
+settings.json
+SHA256SUMS.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
