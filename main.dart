@@ -26307,16 +26307,31 @@ class PhoneFilesServer {
   static List<({String label, String path})> _roots() {
     final out = <({String label, String path})>[(label: 'الذاكرة الداخلية', path: '/storage/emulated/0')];
     try {
-      final sds = <String>[];
-      for (final e in Directory('/storage').listSync(followLinks: false)) {
-        final n = e.path.split('/').last;
-        if (n == 'emulated' || n == 'self') continue;
-        if (!RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(n)) continue;
-        if (e is Directory) sds.add(e.path);
-      }
-      sds.sort();
-      for (final p in sds) {
-        out.add((label: sds.length == 1 ? 'كارت الذاكرة' : 'كارت الذاكرة (${p.split('/').last})', path: p));
+      final sds = <String>{};
+      // قراية /storage نفسها بتتمنع من غير صلاحية «كل الملفات» فالكارت بيختفي —
+      // /proc/mounts بيقول أماكن تركيب الكارت من غير صلاحية
+      try {
+        for (final line in File('/proc/mounts').readAsLinesSync()) {
+          final f = line.split(' ');
+          if (f.length < 2) continue;
+          final mp = f[1].replaceAll(r'\040', ' ');
+          if (!RegExp(r'^/storage/[A-Za-z0-9_-]+$').hasMatch(mp)) continue;
+          final n = mp.split('/').last;
+          if (n == 'emulated' || n == 'self') continue;
+          if (Directory(mp).existsSync()) sds.add(mp);
+        }
+      } catch (_) {}
+      try {
+        for (final e in Directory('/storage').listSync(followLinks: false)) {
+          final n = e.path.split('/').last;
+          if (n == 'emulated' || n == 'self') continue;
+          if (!RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(n)) continue;
+          if (e is Directory) sds.add(e.path);
+        }
+      } catch (_) {}
+      final sdList = sds.toList()..sort();
+      for (final p in sdList) {
+        out.add((label: sdList.length == 1 ? 'كارت الذاكرة' : 'كارت الذاكرة (${p.split('/').last})', path: p));
       }
     } catch (_) {} // من غير صلاحية /storage ممكن ما تتقريش — الداخلية بس
     return out;

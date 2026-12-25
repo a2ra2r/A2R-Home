@@ -3294,6 +3294,9 @@ def x2_hello():
     return {"a2r": "pc", "name": socket.gethostname(), "id": X2.my_id(), "port": HTTP_PORT, "v": VERSION, "xv": X2_XV, "caps": X2_CAPS, "pad": Pad.status()}
 
 
+PF_SEEN = {}  # id -> (peer, وقت آخر إعلان) — إعلانات Home/Link الدورية على 47811
+
+
 def x2_udp_loop():
     """بيرد على رادار A2R Link («A2R-LINK?» على 47811) + بيعلن عن نفسه كل 5 ثواني (broadcast)
     علشان Link يسجّله حتى لو طلب البحث اتفلتر في الطريق — شبكة البيت بس."""
@@ -3325,6 +3328,15 @@ def x2_udp_loop():
                     continue
                 if data.strip() == LINK_MAGIC and is_lan(addr[0]):
                     s.sendto(json.dumps(x2_hello(), ensure_ascii=False).encode("utf-8"), addr)
+                elif data.lstrip().startswith(b"{") and is_lan(addr[0]):
+                    # إعلان دوري من Home أو Link: نسجّله علشان يظهر في «ملفات التلفونات»
+                    # حتى لو رد البحث اتفلتر أو التطبيقين على نفس التلفون ونفس بورت UDP
+                    try:
+                        peer = x2_peer(json.loads(data.decode("utf-8")), addr[0], X2.my_id())
+                    except Exception:
+                        peer = None
+                    if peer and peer.get("kind") in ("home", "link"):
+                        PF_SEEN[peer["id"]] = (peer, time.time())
         except Exception:
             time.sleep(3)
 
@@ -3521,13 +3533,14 @@ def _pf_auth_or_raise(peer, status, what="التلفون"):
     return True
 
 
-def pf_hello_ip(ip):
-    """عنوان يدوي لملفات التلفونات: بنجرب 47810 و47812 على /hello و/pf/hello.
-    بنفضّل اللي بيعلن pf، ولو مفيش بنرجّع أول تلفون رد (علشان يظهر «حدّث التطبيق»)."""
+def pf_hello_all(ip):
+    """بيسأل العنوان على البورتين (Link 47810 وHome 47812) ويرجع كل اللي رد —
+    التطبيقين ممكن يكونوا على نفس التلفون، ورد UDP واحد منهم بس اللي يوصل
+    لأنهم بيشاركوا بورت الاكتشاف، فالسؤال المباشر هو اللي بيبين الاتنين."""
     ip = str(ip or "").strip()
     if not ip or not is_lan(ip):
-        return None
-    found = None
+        return []
+    out = []
     for port in (LINK_HTTP, HOME_HTTP):
         kind = "link" if port == LINK_HTTP else "home"
         here = None
@@ -3545,9 +3558,8 @@ def pf_hello_ip(ip):
                 continue
             if not isinstance(j, dict):
                 continue
-            p = x2_peer(j, ip, X2.my_id())
-            if p is None and path == "/pf/hello" and (j.get("id") or here):
-                # /pf/hello ممكن يرد من غير a2r — النوع معروف من البورت
+            peer = x2_peer(j, ip, X2.my_id())
+            if peer is None and path == "/pf/hello" and (j.get("id") or here):
                 jj = dict(j)
                 jj.setdefault("a2r", kind)
                 if here:
@@ -3556,20 +3568,30 @@ def pf_hello_ip(ip):
                 jj.setdefault("port", port)
                 if "pf" not in jj and "caps" not in jj:
                     jj["pf"] = 1  # رد على /pf/hello أصلًا = بيدعم PF1
-                p = x2_peer(jj, ip, X2.my_id())
-            if p and p["kind"] in ("link", "home"):
+                peer = x2_peer(jj, ip, X2.my_id())
+            if peer and peer["kind"] in ("link", "home"):
                 if not j.get("port"):
-                    p["port"] = port  # رد من البورت ده أصلًا
-                if here and p["id"] == here["id"]:
-                    here["pf"] = here["pf"] or p["pf"]
-                    here["caps"] = p.get("caps") or here.get("caps")
+                    peer["port"] = port
+                if here and peer["id"] == here["id"]:
+                    here["pf"] = here["pf"] or peer["pf"]
+                    here["caps"] = peer.get("caps") or here.get("caps")
                 else:
-                    here = p
+                    here = peer
                 if here["pf"]:
-                    return here
-        if here and found is None:
-            found = here
-    return found
+                    break
+        if here:
+            out.append(here)
+    return out
+
+
+def pf_hello_ip(ip):
+    """عنوان يدوي: بنفضّل اللي بيعلن pf (وLink قبل Home لو الاتنين)،
+    ولو مفيش بنرجّع أول تلفون رد (علشان يظهر «حدّث التطبيق»)."""
+    found = pf_hello_all(ip)
+    for peer in found:
+        if peer.get("pf"):
+            return peer
+    return found[0] if found else None
 
 
 # ---------- الموافقة: POST /pf/ask كل ثانيتين لحد 120 ثانية
@@ -3632,7 +3654,7 @@ def _pf_entry(e, parent="", default_dir=False):
     if not isinstance(e, dict):
         return None
     path = str(e.get("p") or e.get("path") or e.get("full") or "")
-    name = str(e.get("n") or e.get("name") or e.get("title") or (path.rstrip("/").rsplit("/", 1)[-1] if path else ""))
+    name = str(e.get("n") or e.get("name") or e.get("label") or e.get("title") or (path.rstrip("/").rsplit("/", 1)[-1] if path else ""))
     if not name and not path:
         return None
     if not path:
@@ -3647,7 +3669,16 @@ def _pf_entry(e, parent="", default_dir=False):
         mtime = int(e.get("m", e.get("mtime", e.get("modified", 0))) or 0)
     except (TypeError, ValueError):
         mtime = 0
-    return {"n": name or path, "p": path, "d": bool(d), "s": size, "m": mtime}
+    out = {"n": name or path, "p": path, "d": bool(d), "s": size, "m": mtime}
+    if e.get("root"):
+        out["root"] = True
+    for k in ("free", "total"):
+        try:
+            if e.get(k) is not None:
+                out[k] = max(0, int(e[k]))
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def pf_files(peer, path=None, token=None):
@@ -3666,13 +3697,17 @@ def pf_files(peer, path=None, token=None):
             return []
         return [x for x in (_pf_entry(e, parent, default_dir) for e in raw) if x]
     roots = entries("roots", True) or entries("storages", True)
-    shortcuts = entries("shortcuts", True) or entries("quick", True)
+    shortcuts = entries("shortcuts", True) or entries("places", True) or entries("quick", True)
     items = []
     for key in ("items", "entries", "files", "list", "children"):
         items = entries(key, False)
         if items:
             break
     if not path:
+        # Home/Link بيبعتوا الجذور جوه items بعلم root والاختصارات في places،
+        # وroots نفسها boolean — نطلّع الجذور من items علشان الكارت يبان باسمه
+        if not roots:
+            roots = [e for e in items if e.get("root")]
         for e in roots:
             e["root"] = True
         for e in shortcuts:
@@ -6047,7 +6082,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             ok.clicked.connect(self._go)
             br.addWidget(c)
             br.addWidget(ok, 1)
-            v.addLayout(br)
+            bv.addLayout(br)
             n = QtWidgets.QLabel("الموبايل لازم يكون عليه آخر نسخة من A2R Link (النسخ القديمة بتسأل على كل ملف لوحده) وعلى نفس الواي فاي.")
             n.setObjectName("muted")
             n.setWordWrap(True)
@@ -6124,8 +6159,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowTitle("A2R PC")
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
-            self.resize(780, 660)
-            self.setMinimumSize(680, 580)
+            self.resize(880, 780)
+            self.setMinimumSize(720, 660)
             self.setAcceptDrops(True)
             self.told = False
             self.quitting = False
@@ -6344,7 +6379,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             w = QtWidgets.QWidget()
             v = QtWidgets.QVBoxLayout(w)
             v.setContentsMargins(0, 0, 0, 0)
-            v.setSpacing(10)
+            v.setSpacing(8)
             self.pf_found = {}       # id -> (peer, آخر مرة ظهر)
             self.pf_peer = None      # التلفون المفتوح دلوقتي
             self.pf_path = None      # None = الجذور
@@ -6372,11 +6407,20 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             scan.clicked.connect(lambda: self.pf_scan())
             hdr.addWidget(scan)
             v.addLayout(hdr)
+            # فوق: التلفونات والعنوان والرسالة — تحت: الملفات واخدة باقي الشباك
+            # (فاصل يتشد بالماوس لو عايز تكبّر جزء على حساب التاني)
+            self.pf_split = QtWidgets.QSplitter(Qt.Vertical)
+            self.pf_split.setChildrenCollapsible(False)
+            top_w = QtWidgets.QWidget()
+            tv = QtWidgets.QVBoxLayout(top_w)
+            tv.setContentsMargins(0, 0, 0, 0)
+            tv.setSpacing(8)
             self.pf_phones = QtWidgets.QListWidget()
-            self.pf_phones.setMaximumHeight(104)
+            self.pf_phones.setMinimumHeight(46)
+            self.pf_phones.setMaximumHeight(150)
             self.pf_phones.itemClicked.connect(lambda it: self.pf_phone_clicked(it))
             self.pf_phones.itemDoubleClicked.connect(lambda it: self.pf_phone_clicked(it, force=True))
-            v.addWidget(self.pf_phones)
+            tv.addWidget(self.pf_phones)
             mr = QtWidgets.QHBoxLayout()
             self.pf_ip = QtWidgets.QLineEdit()
             self.pf_ip.setPlaceholderText("التلفون مش ظاهر؟ اكتب رقمه على الشبكة (مثلاً 192.168.1.20)")
@@ -6388,11 +6432,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             mb.setCursor(Qt.PointingHandCursor)
             mb.clicked.connect(self.pf_by_ip)
             mr.addWidget(mb)
-            v.addLayout(mr)
+            tv.addLayout(mr)
             self.pf_msg = QtWidgets.QLabel("دوس «دوّر» وبعدين دوس على التلفون — هيطلب موافقة من التلفون أول مرة بس.")
             self.pf_msg.setObjectName("muted")
             self.pf_msg.setWordWrap(True)
-            v.addWidget(self.pf_msg)
+            self.pf_msg.setMaximumHeight(36)
+            tv.addWidget(self.pf_msg)
             # الموافقة باينة في الشباك مع إلغاء طول ما احنا مستنيين التلفون
             self.pf_ask_box = QtWidgets.QFrame()
             self.pf_ask_box.setObjectName("card")
@@ -6407,12 +6452,16 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             ac.clicked.connect(lambda: self.pf_ask_cancel and self.pf_ask_cancel.set())
             al.addWidget(ac)
             self.pf_ask_box.setVisible(False)
-            v.addWidget(self.pf_ask_box)
+            tv.addWidget(self.pf_ask_box)
             self.pf_warn = QtWidgets.QLabel("التلفون لسه ما اداش صلاحية كل الملفات — اللي ظاهر جزئي، فعّلها من التلفون")
             self.pf_warn.setWordWrap(True)
             self.pf_warn.setStyleSheet("color:#F0C35A; font-weight:700;")
             self.pf_warn.setVisible(False)
-            v.addWidget(self.pf_warn)
+            tv.addWidget(self.pf_warn)
+            bot_w = QtWidgets.QWidget()
+            bv = QtWidgets.QVBoxLayout(bot_w)
+            bv.setContentsMargins(0, 0, 0, 0)
+            bv.setSpacing(8)
             pr = QtWidgets.QHBoxLayout()
             up = QtWidgets.QPushButton("اللي فوقه")
             up.setObjectName("ghost")
@@ -6434,10 +6483,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_path_l.setLayoutDirection(Qt.LeftToRight)
             self.pf_path_l.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             pr.addWidget(self.pf_path_l, 1)
-            v.addLayout(pr)
+            bv.addLayout(pr)
             self.pf_files = QtWidgets.QListWidget()
+            self.pf_files.setMinimumHeight(260)
             self.pf_files.itemDoubleClicked.connect(self.pf_file_double)
-            v.addWidget(self.pf_files, 1)
+            bv.addWidget(self.pf_files, 1)
             br = QtWidgets.QHBoxLayout()
             cb = QtWidgets.QPushButton("انسخ للكمبيوتر")
             cb.setObjectName("ghost")
@@ -6459,6 +6509,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             dr = QtWidgets.QHBoxLayout()
             self.pf_dl_l = QtWidgets.QLabel("")
             self.pf_dl_l.setObjectName("muted")
+            self.pf_dl_l.setVisible(False)  # بيظهر مع النسخ ونتيجته بس، علشان قايمة الملفات تكبر
             self.pf_dl_l.setWordWrap(True)
             dr.addWidget(self.pf_dl_l, 1)
             self.pf_dl_x = QtWidgets.QPushButton("إلغاء النسخ")
@@ -6467,12 +6518,18 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_dl_x.setVisible(False)
             self.pf_dl_x.clicked.connect(lambda: self.pf_dl_cancel and self.pf_dl_cancel.set())
             dr.addWidget(self.pf_dl_x)
-            v.addLayout(dr)
+            bv.addLayout(dr)
             self.pf_bar = QtWidgets.QProgressBar()
             self.pf_bar.setTextVisible(False)
             self.pf_bar.setRange(0, 1000)
             self.pf_bar.setVisible(False)
-            v.addWidget(self.pf_bar)
+            bv.addWidget(self.pf_bar)
+            self.pf_split.addWidget(top_w)
+            self.pf_split.addWidget(bot_w)
+            self.pf_split.setStretchFactor(0, 0)
+            self.pf_split.setStretchFactor(1, 1)
+            self.pf_split.setSizes([200, 460])
+            v.addWidget(self.pf_split, 1)
             return w
 
         def pf_tab_opened(self):
@@ -6486,12 +6543,29 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_scanned = True
             self.pf_msg.setText("بيدوّر على التلفونات على الواي فاي…")
 
+            known_hosts = {p["host"] for p, _t in list(self.pf_found.values())}
+
             def work():
+                by_id = {}
                 try:
-                    res = [p for p in x2_scan(1.5) if p.get("kind") in ("home", "link")]
+                    for p in x2_scan(1.5):
+                        if p.get("kind") in ("home", "link"):
+                            by_id[p["id"]] = p
                 except Exception:
-                    res = []
-                self.pf_q.put(("scan", res))
+                    pass
+                now = time.time()
+                for p, t in list(PF_SEEN.values()):
+                    if now - t < 25:
+                        by_id[p["id"]] = p
+                # Home وLink على نفس التلفون بيشاركوا بورت UDP فممكن واحد بس يرد —
+                # نسأل كل عنوان ظهر على البورتين علشان الاتنين يبانوا
+                for host in {p["host"] for p in by_id.values()} | known_hosts:
+                    try:
+                        for p in pf_hello_all(host):
+                            by_id[p["id"]] = p
+                    except Exception:
+                        pass
+                self.pf_q.put(("scan", list(by_id.values())))
             threading.Thread(target=work, daemon=True, name="a2r-pf-scan").start()
 
         def pf_by_ip(self):
@@ -6510,7 +6584,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
 
         def pf_phones_fill(self):
             now = time.time()
-            live = [p for p, t in self.pf_found.values() if now - t < 30 or t > now]
+            cur0 = self.pf_peer["id"] if self.pf_peer else None
+            live = [p for p, t in self.pf_found.values() if now - t < 120 or t > now or p["id"] == cur0]
             live.sort(key=lambda p: (0 if p.get("pf") else 1, p["name"]))
             cur = self.pf_peer["id"] if self.pf_peer else None
             self.pf_phones.blockSignals(True)
@@ -6629,6 +6704,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             for e in items:
                 if e.get("root"):
                     txt = "💾 " + e["n"]
+                    if e.get("total"):
+                        txt += "  •  فاضي %s من %s" % (fmt_size(e.get("free")), fmt_size(e.get("total")))
                 elif e.get("shortcut"):
                     txt = "⭐ " + e["n"]
                 elif e["d"]:
@@ -6684,6 +6761,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_dl_cancel = cancel
             self.pf_dl = {"name": e["n"], "got": 0, "total": e.get("s") or 0, "speed": 0.0, "eta": -1}
             self.pf_dl_x.setVisible(True)
+            self.pf_dl_l.setVisible(True)
             self.pf_bar.setVisible(True)
             self.pf_bar.setValue(0)
             self.pf_dl_l.setText("بينسخ «%s» من «%s»…" % (e["n"], peer["name"]))
