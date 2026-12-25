@@ -5176,9 +5176,15 @@ def parse_version(v):
 def pick_pc_release(releases, current=VERSION):
     """من رد GitHub releases: أحدث pc-vX.Y.Z أكبر من الحالي. الشكل الجديد A2R-PC.zip
     (مجلد برنامج ثابت ما بيفكش نفسه في Temp — ملف واحد كان بيوقع Failed to load
-    Python DLL لما الأنتي فايروس يحجز الـDLL وقت الفك)، وA2R-PC.exe القديم احتياطي."""
+    Python DLL لما الأنتي فايروس يحجز الـDLL وقت الفك)، وA2R-PC.exe القديم احتياطي.
+
+    لو في نسخة أحدث بس ملفها مش من الشكلين دول (حصل فعلًا: نسخة 2.0.30 كانت
+    بتدوّر على A2R-PC.exe بس والريليزات من 2.0.31 بتنشر A2R-PC.zip بس، ففضلت
+    تقول «أحدث نسخة» وهي قديمة): بنرجّعها kind=manual علشان البرنامج يقول صراحة
+    إن في تحديث ويفتح صفحة التنزيل، بدل ما يسكت على نسخة قديمة."""
     cur = parse_version(current) or (0, 0, 0)
     best = None
+    manual = None
     for r in releases or []:
         if not isinstance(r, dict) or r.get("draft"):
             continue
@@ -5186,13 +5192,21 @@ def pick_pc_release(releases, current=VERSION):
         if not m:
             continue
         ver = parse_version(m.group(1))
-        if not ver or ver <= cur or (best and ver <= best[0]):
+        if not ver or ver <= cur:
+            continue
+        if not manual or ver > manual[0]:
+            page = str(r.get("html_url") or "")
+            if not page.startswith("https://github.com/" + UPDATE_REPO + "/releases/"):
+                page = "https://github.com/" + UPDATE_REPO + "/releases/tag/" + str(r.get("tag_name"))
+            manual = (ver, {"version": m.group(1), "url": page, "size": 0,
+                            "kind": "manual", "sha256": ""})
+        if best and ver <= best[0]:
             continue
         assets = {}
         for a in r.get("assets") or []:
-            if isinstance(a, dict) and a.get("name") in ("A2R-PC.zip", "A2R-PC.exe"):
-                assets[a["name"]] = a
-        for name in ("A2R-PC.zip", "A2R-PC.exe"):
+            if isinstance(a, dict) and str(a.get("name") or "").lower() in ("a2r-pc.zip", "a2r-pc.exe"):
+                assets[str(a["name"]).lower()] = a
+        for name in ("a2r-pc.zip", "a2r-pc.exe"):
             a = assets.get(name)
             if not a:
                 continue
@@ -5204,7 +5218,9 @@ def pick_pc_release(releases, current=VERSION):
             best = (ver, {"version": m.group(1), "url": url, "size": size, "kind": name.rsplit(".", 1)[1],
                           "sha256": digest[7:].lower() if digest.startswith("sha256:") else ""})
             break
-    return best[1] if best else None
+    if best:
+        return best[1]
+    return manual[1] if manual else None
 
 
 def update_helper_bat(exe, new_exe, pid, ok_file):
@@ -5357,8 +5373,10 @@ class Updater:
             cls.state = "checking"
             cls.msg = "بيفحص التحديث…"
         try:
+            # per_page=100: ريليزات Home (v1.0.N) كتير وممكن تزق ريليز الكمبيوتر
+            # بره أول 30 لو عدّى وقت من غير تحديث PC، فيبان إنه مفيش تحديث.
             req = urllib.request.Request(
-                "https://api.github.com/repos/%s/releases?per_page=30" % UPDATE_REPO,
+                "https://api.github.com/repos/%s/releases?per_page=100" % UPDATE_REPO,
                 headers={"Accept": "application/vnd.github+json", "User-Agent": "A2R-PC/" + VERSION})
             with (opener or urllib.request.urlopen)(req, timeout=20) as r:
                 releases = json.loads(r.read().decode("utf-8"))
@@ -5382,7 +5400,16 @@ class Updater:
                 log("فحص التحديث: أحدث نسخة v" + VERSION)
             if found:
                 cls.avail = found
-                if cls.state == "ready" and cls.ready_version == found["version"] and cls.ready_path and os.path.exists(cls.ready_path):
+                if found.get("kind") == "manual":
+                    # نسخة أحدث موجودة بس ملفها مش شكل يقدر ينزّله ويركّبه لوحده:
+                    # نقول صراحة ونفتح صفحة التنزيل بدوسة، ما نقولش «أحدث نسخة».
+                    cls.state = "idle"
+                    cls.msg = "في نسخة جديدة v%s — تنزيلها يدوي مرة واحدة من صفحة الإصدارات" % found["version"]
+                    if cls._told != found["version"]:
+                        cls._told = found["version"]
+                        State.toasts.put(("في تحديث جديد", "A2R PC v%s — افتح البرنامج ودوس «افتح صفحة التنزيل»" % found["version"]))
+                        log("في تحديث جديد: v" + found["version"] + " — تنزيل يدوي (ملف الريليز مش zip/exe معروف)")
+                elif cls.state == "ready" and cls.ready_version == found["version"] and cls.ready_path and os.path.exists(cls.ready_path):
                     cls.msg = "التحديث v%s جاهز، دوس ركّبه" % found["version"]
                 elif cls.state != "downloading":
                     cls.state = "idle"  # جاهز القديم ما يتلخبطش مع النسخة الجديدة
@@ -5391,7 +5418,7 @@ class Updater:
                     # نسخة قديمة شايفة زرار التنزيل بس.
                     auto_dl = True
                     cls.msg = "في نسخة جديدة v%s — بتنزّل لوحدها في الخلفية…" % found["version"]
-                if cls._told != found["version"]:
+                if found.get("kind") != "manual" and cls._told != found["version"]:
                     cls._told = found["version"]
                     State.toasts.put(("في تحديث جديد", "A2R PC v%s — بتنزّل لوحدها في الخلفية، ولما تجهز دوس ركّبه" % found["version"]))
                     log("في تحديث جديد: v" + found["version"] + " — بيتنزّل لوحده في الخلفية")
@@ -5412,7 +5439,7 @@ class Updater:
     def download(cls):
         """بينزّل الـ exe الجديد (بيكمّل من مكانه) وبيتأكد من الحجم والهاش. على ثريد."""
         with cls.lock:
-            if not cls.avail or cls.state == "downloading":
+            if not cls.avail or cls.state == "downloading" or cls.avail.get("kind") == "manual":
                 return
             if (cls.state == "ready" and cls.ready_version == cls.avail["version"]
                     and cls.ready_path and os.path.exists(cls.ready_path)):
@@ -6931,6 +6958,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                         self.really_quit()
                     else:
                         QtWidgets.QMessageBox.information(self, "A2R PC", "التركيب بيشتغل من الـ exe بس.")
+            elif u["avail"] and u["avail"].get("kind") == "manual":
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl(u["avail"]["url"]))
             elif u["avail"]:
                 threading.Thread(target=Updater.download, daemon=True).start()
                 self.refresh(force=True)
@@ -6949,6 +6978,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_b.setVisible(True)
             self.upd_box.setVisible(True)
             v, size = u["avail"]["version"], u["avail"]["size"]
+            if u["avail"].get("kind") == "manual":
+                self.upd_l.setText("في تحديث جديد v%s — تنزيله يدوي مرة واحدة: نزّل A2R-PC.zip وفكّه وشغّل A2R-PC.exe من جوه مجلده" % v)
+                self.upd_bar.setVisible(False)
+                self.upd_b.setEnabled(True)
+                self.upd_b.setText("افتح صفحة التنزيل")
+                return
             if u["state"] == "downloading":
                 pct = int(u["got"] * 100 / size) if size else 0
                 self.upd_l.setText("بينزّل التحديث v%s: %d%% (%s من %s) • %s/s" % (v, pct, fmt_size(u["got"]), fmt_size(size), fmt_size(u["speed"])))
