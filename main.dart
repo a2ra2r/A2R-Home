@@ -148,20 +148,82 @@ ThemeData a2rTheme() {
     );
 }
 
+final ValueNotifier<ThemeMode> kThemeMode = ValueNotifier<ThemeMode>(
+  switch (Store.p.getString('app_theme_mode')) {
+    'light' => ThemeMode.light,
+    'system' => ThemeMode.system,
+    _ => ThemeMode.dark,
+  },
+);
+
+Future<void> setAppThemeMode(ThemeMode m) async {
+  kThemeMode.value = m;
+  await Store.p.setString('app_theme_mode', switch (m) {
+    ThemeMode.light => 'light',
+    ThemeMode.system => 'system',
+    ThemeMode.dark => 'dark',
+  });
+}
+
+ThemeData a2rLightTheme() {
+  final scheme = ColorScheme.fromSeed(
+    seedColor: kGold,
+    brightness: Brightness.light,
+    primary: const Color(0xFFB88318),
+    onPrimary: Colors.white,
+    surface: Colors.white,
+  );
+  final round = RoundedRectangleBorder(borderRadius: BorderRadius.circular(14));
+  return ThemeData(
+    colorScheme: scheme,
+    useMaterial3: true,
+    scaffoldBackgroundColor: const Color(0xFFF5F6FA),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Color(0xFFF5F6FA),
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      centerTitle: false,
+      titleTextStyle: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: Color(0xFF1A1D26)),
+    ),
+    cardTheme: CardThemeData(
+      color: Colors.white,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18), side: const BorderSide(color: Color(0x18000000))),
+    ),
+    listTileTheme: const ListTileThemeData(iconColor: Color(0xFFB88318), contentPadding: EdgeInsets.symmetric(horizontal: 14)),
+    filledButtonTheme: FilledButtonThemeData(style: FilledButton.styleFrom(shape: round, padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12))),
+    outlinedButtonTheme: OutlinedButtonThemeData(style: OutlinedButton.styleFrom(shape: round)),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: Colors.white,
+      surfaceTintColor: Colors.transparent,
+      indicatorColor: kGold.withValues(alpha: 0.25),
+      height: 66,
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(color: Color(0xFFB88318)),
+  );
+}
+
 class A2RHome extends StatelessWidget {
   const A2RHome({super.key});
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'A2R Home',
-      debugShowCheckedModeBanner: false,
-      locale: const Locale('ar', 'EG'),
-      supportedLocales: const [Locale('ar', 'EG')],
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      builder: (c, w) => Directionality(textDirection: TextDirection.rtl, child: AppLockGate(child: w!)),
-      navigatorKey: kNavKey, // PF1: حوار موافقة الكمبيوتر على ملفات التلفون
-      theme: a2rTheme(),
-      home: const Shell(),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: kThemeMode,
+      builder: (_, mode, __) => MaterialApp(
+        title: 'A2R Home',
+        debugShowCheckedModeBanner: false,
+        locale: const Locale('ar', 'EG'),
+        supportedLocales: const [Locale('ar', 'EG')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        builder: (c, w) => Directionality(textDirection: TextDirection.rtl, child: AppLockGate(child: w!)),
+        navigatorKey: kNavKey, // PF1: حوار موافقة الكمبيوتر على ملفات التلفون
+        theme: a2rLightTheme(),
+        darkTheme: a2rTheme(),
+        themeMode: mode,
+        home: const Shell(),
+      ),
     );
   }
 }
@@ -650,8 +712,48 @@ class SettingsPage extends StatelessWidget {
       appBar: AppBar(title: const Text('الإعدادات')),
       body: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
         const SectionTitle('عام', icon: Icons.tune_rounded),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('المظهر', style: TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 8),
+              ValueListenableBuilder<ThemeMode>(
+                valueListenable: kThemeMode,
+                builder: (_, mode, __) => SegmentedButton<ThemeMode>(
+                  segments: const [
+                    ButtonSegment(value: ThemeMode.dark, icon: Icon(Icons.dark_mode_rounded), label: Text('داكن')),
+                    ButtonSegment(value: ThemeMode.light, icon: Icon(Icons.light_mode_rounded), label: Text('فاتح')),
+                    ButtonSegment(value: ThemeMode.system, icon: Icon(Icons.brightness_auto_rounded), label: Text('النظام')),
+                  ],
+                  selected: {mode},
+                  onSelectionChanged: (s) => setAppThemeMode(s.first),
+                ),
+              ),
+            ]),
+          ),
+        ),
         tile(Icons.system_update_rounded, 'دوّر على تحديث', 'النسخة اللي عندك: $appVersion', () => AppUpdate.manualCheck(context)),
+        tile(Icons.health_and_safety_rounded, 'فحص البيت كله', 'يتأكد من الواي فاي، الراوتر، الريسيفر، الكمبيوتر والأذونات', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HomeDiagnosticsPage()))),
+        tile(Icons.speed_rounded, 'اختبار سرعة النت', 'قياس سرعة التحميل والبنق مع سجل آخر النتائج', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SpeedTestPage()))),
+        tile(Icons.cleaning_services_rounded, 'المساحة والكاش', 'عرض حجم الكاش وتنظيف الملفات المؤقتة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const StorageCachePage()))),
         tile(Icons.receipt_long_rounded, 'سجل التشخيص', AppLog.detail ? 'السجل التفصيلي شغال' : 'ملخص — والتفصيلي من جوه', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LogPage()))),
+        tile(Icons.privacy_tip_rounded, 'دليل الأذونات', 'ليه التطبيق بيطلب صلاحيات الوصول أو الشاشة أو الملفات', () => showDialog(
+          context: context,
+          builder: (d) => AlertDialog(
+            title: const Text('دليل الأذونات الحساسة'),
+            content: const SingleChildScrollView(
+              child: Text(
+                '• كل الملفات (MANAGE_EXTERNAL_STORAGE): لتصفح ملفات التلفون من A2R PC (قراية فقط وعلى واي فاي البيت).\n\n'
+                '• مشاركة الشاشة (MediaProjection): لعرض شاشة الموبايل على الكمبيوتر.\n\n'
+                '• إمكانية الوصول (Accessibility): للتحكم الاختياري باللمس أثناء مشاركة الشاشة فقط.\n\n'
+                '• تثبيت التطبيقات: لتثبيت تحديثات A2R Home من GitHub Releases بعد موافقتك.',
+                style: TextStyle(height: 1.6),
+              ),
+            ),
+            actions: [FilledButton(onPressed: () => Navigator.pop(d), child: const Text('فهمت'))],
+          ),
+        )),
         const SectionTitle('الحماية', icon: Icons.shield_rounded),
         tile(Icons.settings_backup_restore_rounded, 'النسخة الاحتياطية والقفل', 'نسخة يدوي + أوتوماتيك كل أسبوع، واسترجاع بمعاينة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const BackupPage()))),
         const SectionTitle('الشبكة', icon: Icons.router_rounded),
@@ -664,6 +766,285 @@ class SettingsPage extends StatelessWidget {
         tile(Icons.satellite_alt_rounded, 'الريسيفر', 'الاتصال، القنوات، الأصوات الخارجية', () => go(2)),
         const SectionTitle('الكمبيوتر', icon: Icons.desktop_windows_rounded),
         tile(Icons.desktop_windows_rounded, 'A2R PC', 'الربط ونقل الملفات والتحكم', () => go(3)),
+      ]),
+    );
+  }
+}
+
+// ---------------- فحص البيت كله (تشخيص شامل) ----------------
+class HomeDiagnosticsPage extends StatefulWidget {
+  const HomeDiagnosticsPage({super.key});
+  @override
+  State<HomeDiagnosticsPage> createState() => _HomeDiagnosticsPageState();
+}
+
+class _HomeDiagnosticsPageState extends State<HomeDiagnosticsPage> {
+  bool running = false;
+  List<({String title, bool ok, String detail, int? goTab})> items = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  Future<void> _run() async {
+    setState(() => running = true);
+    final out = <({String title, bool ok, String detail, int? goTab})>[];
+    final ip = await NetworkInfo().getWifiIP().catchError((_) => null);
+    out.add((title: 'الواي فاي المحلي', ok: ip != null && ip.isNotEmpty, detail: ip ?? 'غير متصل بواي فاي', goTab: 0));
+    final rOk = Live.router.value;
+    out.add((title: 'الراوتر', ok: rOk, detail: rOk ? 'متصل ✓' : 'غير متصل — افتح تبويب الشبكة', goTab: 0));
+    final rxIp = Store.receiverIp;
+    out.add((title: 'الريسيفر', ok: Live.receiver.value || (rxIp != null && rxIp.isNotEmpty), detail: Live.receiver.value ? 'متصل ✓' : (rxIp ?? 'غير محفوظ بعد'), goTab: 2));
+    final pcS = PcSaved.get();
+    out.add((title: 'A2R PC', ok: pcS != null, detail: pcS == null ? 'غير مربوط — اربطه من تبويب الكمبيوتر' : 'مربوط: ${pcS.name} (${pcS.host})', goTab: 3));
+    final pfUp = PhoneFilesServer.httpUp;
+    out.add((title: 'سيرفر ملفات التلفون (PF1)', ok: pfUp, detail: pfUp ? 'شغال على بورت $kPfHttpPort ✓' : 'غير شغال حالياً', goTab: 3));
+    final allF = await PhoneFilesServer.allFiles(fresh: true).catchError((_) => false);
+    out.add((title: 'صلاحية كل الملفات', ok: allF, detail: allF ? 'مفعّلة ✓' : 'ناقصة — التصفح من الكمبيوتر هيكون جزئي', goTab: 3));
+    if (!mounted) return;
+    setState(() {
+      items = out;
+      running = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final okCount = items.where((e) => e.ok).length;
+    return Scaffold(
+      appBar: AppBar(title: const Text('فحص البيت كله'), actions: [
+        IconButton(icon: const Icon(Icons.refresh_rounded), tooltip: 'إعادة الفحص', onPressed: running ? null : _run),
+      ]),
+      body: ListView(padding: const EdgeInsets.all(12), children: [
+        if (running) const LinearProgressIndicator(),
+        if (items.isNotEmpty)
+          Card(
+            child: ListTile(
+              leading: Icon(okCount == items.length ? Icons.verified_rounded : Icons.info_outline_rounded,
+                  color: okCount == items.length ? kOk : kGold),
+              title: Text('النتيجة: $okCount من ${items.length} سليم'),
+              subtitle: const Text('اضغط على أي بند للانتقال لصفحته', style: TextStyle(fontSize: 12, color: kMuted)),
+            ),
+          ),
+        for (final it in items)
+          Card(
+            child: ListTile(
+              leading: Icon(it.ok ? Icons.check_circle_rounded : Icons.warning_amber_rounded, color: it.ok ? kOk : kBad),
+              title: Text(it.title, style: const TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text(it.detail, style: const TextStyle(fontSize: 12, color: kMuted)),
+              trailing: it.goTab == null ? null : const Icon(Icons.chevron_left_rounded),
+              onTap: it.goTab == null
+                  ? null
+                  : () {
+                      Navigator.pop(context);
+                      kGoTab.value = null;
+                      kGoTab.value = it.goTab;
+                    },
+            ),
+          ),
+      ]),
+    );
+  }
+}
+
+// ---------------- إدارة المساحة والكاش ----------------
+class StorageCachePage extends StatefulWidget {
+  const StorageCachePage({super.key});
+  @override
+  State<StorageCachePage> createState() => _StorageCachePageState();
+}
+
+class _StorageCachePageState extends State<StorageCachePage> {
+  bool busy = true;
+  int tmpBytes = 0, appBytes = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _scan();
+  }
+
+  Future<int> _dirSize(Directory d) async {
+    var total = 0;
+    try {
+      if (!await d.exists()) return 0;
+      await for (final e in d.list(recursive: true, followLinks: false)) {
+        if (e is File) total += await e.length().catchError((_) => 0);
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  Future<void> _scan() async {
+    setState(() => busy = true);
+    final t = await getTemporaryDirectory();
+    final a = await getApplicationSupportDirectory();
+    final ts = await _dirSize(t);
+    final as = await _dirSize(a);
+    if (!mounted) return;
+    setState(() {
+      tmpBytes = ts;
+      appBytes = as;
+      busy = false;
+    });
+  }
+
+  Future<void> _clean() async {
+    if (!await confirm(context, 'تمسح الكاش المؤقت (${_fmt(tmpBytes)})؟ لو في كاست أو تحويل شغال ممكن يقف.')) return;
+    setState(() => busy = true);
+    try {
+      final t = await getTemporaryDirectory();
+      if (await t.exists()) {
+        await for (final e in t.list(followLinks: false)) {
+          try {
+            await e.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
+      if (mounted) toast(context, 'اتمسح الكاش المؤقت ✓');
+    } catch (e) {
+      if (mounted) toast(context, 'تعذّر مسح بعض الملفات: $e');
+    }
+    await _scan();
+  }
+
+  String _fmt(int b) {
+    if (b >= 1024 * 1024) return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (b >= 1024) return '${(b / 1024).toStringAsFixed(0)} KB';
+    return '$b B';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('المساحة والكاش')),
+      body: ListView(padding: const EdgeInsets.all(12), children: [
+        if (busy) const LinearProgressIndicator(),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.cached_rounded, color: kGold),
+            title: const Text('الملفات المؤقتة (Cache)'),
+            subtitle: Text(_fmt(tmpBytes), style: const TextStyle(color: kMuted)),
+            trailing: FilledButton.icon(
+              onPressed: busy || tmpBytes == 0 ? null : _clean,
+              icon: const Icon(Icons.delete_sweep_rounded),
+              label: const Text('امسح'),
+            ),
+          ),
+        ),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.folder_special_rounded, color: kGold),
+            title: const Text('بيانات التطبيق والسجل'),
+            subtitle: Text(_fmt(appBytes), style: const TextStyle(color: kMuted)),
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+// ---------------- اختبار سرعة النت المدمج ----------------
+class SpeedTestPage extends StatefulWidget {
+  const SpeedTestPage({super.key});
+  @override
+  State<SpeedTestPage> createState() => _SpeedTestPageState();
+}
+
+class _SpeedTestPageState extends State<SpeedTestPage> {
+  bool running = false;
+  double mbps = 0;
+  int pingMs = 0;
+  String status = 'اضغط «ابدأ الاختبار» لقياس سرعة التحميل والبنق.';
+  List<String> hist = [];
+
+  @override
+  void initState() {
+    super.initState();
+    hist = List<String>.from(Store.p.getStringList('speed_hist_v1') ?? const []);
+  }
+
+  Future<void> _start() async {
+    setState(() {
+      running = true;
+      mbps = 0;
+      pingMs = 0;
+      status = 'جاري قياس الاستجابة (Ping)…';
+    });
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final pSw = Stopwatch()..start();
+      final prq = await c.headUrl(Uri.parse('https://speed.cloudflare.com/__down?bytes=1'));
+      final prs = await prq.close();
+      await prs.drain<void>();
+      pSw.stop();
+      pingMs = pSw.elapsedMilliseconds;
+      if (mounted) setState(() => status = 'جاري قياس سرعة التحميل (5 MB)…');
+      final sw = Stopwatch()..start();
+      final rq = await c.getUrl(Uri.parse('https://speed.cloudflare.com/__down?bytes=5000000'));
+      final rs = await rq.close();
+      var got = 0;
+      await for (final chunk in rs) {
+        got += chunk.length;
+        final sec = sw.elapsedMilliseconds / 1000.0;
+        if (sec > 0.2 && mounted) {
+          setState(() => mbps = (got * 8 / 1e6) / sec);
+        }
+      }
+      sw.stop();
+      final totalSec = max(0.001, sw.elapsedMilliseconds / 1000.0);
+      mbps = (got * 8 / 1e6) / totalSec;
+      final now = DateTime.now();
+      final entry = '${now.day}/${now.month} ${now.hour}:${now.minute.toString().padLeft(2, '0')} — ${mbps.toStringAsFixed(1)} Mbps • ${pingMs}ms';
+      hist.insert(0, entry);
+      if (hist.length > 15) hist = hist.sublist(0, 15);
+      await Store.p.setStringList('speed_hist_v1', hist);
+      status = 'اكتمل الاختبار ✓';
+    } catch (e) {
+      status = 'فشل الاختبار: $e';
+    } finally {
+      c.close(force: true);
+    }
+    if (mounted) setState(() => running = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('اختبار سرعة النت')),
+      body: ListView(padding: const EdgeInsets.all(12), children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(children: [
+              Text(mbps > 0 ? '${mbps.toStringAsFixed(1)} Mbps' : '-- Mbps',
+                  style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w800, color: kGold)),
+              const SizedBox(height: 6),
+              Text(pingMs > 0 ? 'Ping: $pingMs ms' : 'Ping: --', style: const TextStyle(color: kMuted)),
+              const SizedBox(height: 12),
+              Text(status, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13, color: kMuted)),
+              const SizedBox(height: 16),
+              if (running) const LinearProgressIndicator(),
+              if (running) const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: running ? null : _start,
+                icon: const Icon(Icons.speed_rounded),
+                label: Text(running ? 'جاري القياس…' : 'ابدأ الاختبار'),
+              ),
+            ]),
+          ),
+        ),
+        if (hist.isNotEmpty) const SectionTitle('آخر النتائج', icon: Icons.history_rounded),
+        for (final h in hist)
+          Card(
+            child: ListTile(
+              dense: true,
+              leading: const Icon(Icons.bolt_rounded, color: kGold),
+              title: Text(h, style: const TextStyle(fontSize: 13)),
+            ),
+          ),
       ]),
     );
   }
@@ -3737,6 +4118,7 @@ class CastPage extends StatefulWidget {
 
 class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin {
   final cs = CastState.I;
+  final TextEditingController _qFilter = TextEditingController();
   Timer? t;
   bool _polling = false;
   @override
@@ -3760,6 +4142,7 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
 
   @override
   void dispose() {
+    _qFilter.dispose();
     t?.cancel();
     super.dispose();
   }
@@ -4012,10 +4395,29 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                   child: const Text('فضّي')),
           ]),
         ),
+        if (cs.queue.length > 3)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+            child: TextField(
+              controller: _qFilter,
+              decoration: InputDecoration(
+                hintText: 'ابحث في قايمة التشغيل…',
+                prefixIcon: const Icon(Icons.search_rounded),
+                suffixIcon: _qFilter.text.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.clear_rounded),
+                        onPressed: () => setState(() => _qFilter.clear()),
+                      ),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
         ReorderableListView(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           onReorderItem: (a, b) {
+            if (_qFilter.text.trim().isNotEmpty) return;
             final x = cs.queue.removeAt(a);
             cs.queue.insert(b, x);
             if (cs.playing == a) {
@@ -4029,6 +4431,7 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
           },
           children: [
             for (var i = 0; i < cs.queue.length; i++)
+              if (_qFilter.text.trim().isEmpty || cs.queue[i].title.toLowerCase().contains(_qFilter.text.trim().toLowerCase()))
               ListTile(
                 key: ValueKey('${cs.queue[i].url}#$i'),
                 leading: Icon(i == cs.playing ? Icons.play_arrow : Icons.movie_outlined, color: i == cs.playing ? kGold : null),
@@ -25528,6 +25931,10 @@ class PcClient {
   }
 
   Future<void> killProc(int pid) => _json('POST', '/kill', json: {'pid': pid, 'confirm': true});
+  Future<void> media(String action) => _json('POST', '/media', json: {'action': action});
+  Future<void> pushClip(String text) => _json('POST', '/clip', json: {'text': text});
+  Future<Map<String, dynamic>> pullPcClip() => _json('GET', '/pc_clip');
+  Future<void> openUrl(String url) => _json('POST', '/open', json: {'url': url});
   Future<Map<String, dynamic>> files([String? path]) => _json('GET', '/files', q: path == null ? null : {'path': path});
 
   /// رابط بث ملف من الكمبيوتر للتشغيل على الموبايل على طول من غير نسخ.
@@ -26428,8 +26835,48 @@ class PcSaved {
     }
   }
 
-  static Future<void> put(String host, String name, String token) => Store.p.setString('pc_saved', jsonEncode({'h': host, 'n': name, 't': token}));
-  static Future<void> clear() => Store.p.remove('pc_saved');
+  static List<({String host, String name, String token})> list() {
+    final raw = Store.p.getString('pc_saved_list');
+    final out = <({String host, String name, String token})>[];
+    if (raw != null) {
+      try {
+        for (final e in jsonDecode(raw) as List) {
+          final m = e as Map;
+          out.add((host: '${m['h']}', name: '${m['n']}', token: '${m['t']}'));
+        }
+      } catch (_) {}
+    }
+    final cur = get();
+    if (cur != null && !out.any((x) => x.host == cur.host && x.token == cur.token)) {
+      out.insert(0, cur);
+    }
+    return out;
+  }
+
+  static Future<void> put(String host, String name, String token) async {
+    await Store.p.setString('pc_saved', jsonEncode({'h': host, 'n': name, 't': token}));
+    final all = list().where((x) => x.host != host).toList();
+    all.insert(0, (host: host, name: name, token: token));
+    await Store.p.setString('pc_saved_list', jsonEncode([for (final x in all) {'h': x.host, 'n': x.name, 't': x.token}]));
+  }
+
+  static Future<void> remove(String host) async {
+    final all = list().where((x) => x.host != host).toList();
+    await Store.p.setString('pc_saved_list', jsonEncode([for (final x in all) {'h': x.host, 'n': x.name, 't': x.token}]));
+    final cur = get();
+    if (cur != null && cur.host == host) {
+      if (all.isNotEmpty) {
+        await Store.p.setString('pc_saved', jsonEncode({'h': all.first.host, 'n': all.first.name, 't': all.first.token}));
+      } else {
+        await Store.p.remove('pc_saved');
+      }
+    }
+  }
+
+  static Future<void> clear() async {
+    await Store.p.remove('pc_saved');
+    await Store.p.remove('pc_saved_list');
+  }
 }
 
 // ======== ملفات التلفون من الكمبيوتر (PF1) ========
@@ -27395,9 +27842,131 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
     if (ip != null && ip.trim().isNotEmpty) await pairWith(ip.trim());
   }
 
+  Future<void> pairByLink() async {
+    final raw = await askText(context, 'رابط الربط (من QR أو زر نسخ رابط الربط في A2R PC)', hint: 'a2r://pair?ip=...&port=47800&code=...');
+    if (raw == null || raw.trim().isEmpty) return;
+    final u = Uri.tryParse(raw.trim());
+    final host = u?.queryParameters['ip'] ?? '';
+    final code = u?.queryParameters['code'] ?? '';
+    final port = int.tryParse(u?.queryParameters['port'] ?? '') ?? kPcHttpPort;
+    if (u?.scheme != 'a2r' || host.isEmpty || code.isEmpty || !pfIsPrivateIp(host) || port != kPcHttpPort) {
+      if (mounted) toast(context, 'الرابط مش صحيح — انسخه من تاب الربط في A2R PC');
+      return;
+    }
+    final c = PcClient(host, port: port);
+    setState(() => busy = true);
+    try {
+      final n = await c.pair(code);
+      await PcSaved.put(host, n, c.token!);
+      unawaited(PcInbox.afterPair());
+      pc?.close();
+      setState(() {
+        pc = c;
+        name = n;
+        msg = '$n • $host';
+        found = [];
+      });
+      AppLog.add('PC', 'paired by link $host');
+    } catch (e) {
+      c.close();
+      if (mounted) toast(context, '$e'.replaceFirst('Bad state: ', ''));
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> _switchPc() async {
+    final all = PcSaved.list();
+    if (all.isEmpty) return;
+    final pick = await showModalBottomSheet<({String host, String name, String token})>(
+      context: context,
+      builder: (d) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          const ListTile(title: Text('تبديل الكمبيوتر', style: TextStyle(fontWeight: FontWeight.bold))),
+          for (final x in all)
+            ListTile(
+              leading: Icon(Icons.desktop_windows_rounded, color: x.host == pc?.host ? kGold : kMuted),
+              title: Text(x.name),
+              subtitle: Text(x.host),
+              onTap: () => Navigator.pop(d, x),
+            ),
+          ListTile(
+            leading: const Icon(Icons.add_rounded, color: kGold),
+            title: const Text('ربط كمبيوتر جديد'),
+            onTap: () {
+              Navigator.pop(d);
+              setState(() => pc = null);
+            },
+          ),
+        ]),
+      ),
+    );
+    if (pick == null) return;
+    await PcSaved.put(pick.host, pick.name, pick.token);
+    pc?.close();
+    setState(() {
+      pc = PcClient(pick.host, token: pick.token);
+      name = pick.name;
+      msg = '${pick.name} • ${pick.host}';
+    });
+    _check();
+  }
+
+  Future<void> _mediaCmd(String action) async {
+    try {
+      await pc?.media(action);
+    } catch (e) {
+      onErr(e);
+    }
+  }
+
+  Future<void> _sendClip() async {
+    final d = await Clipboard.getData('text/plain');
+    final txt = d?.text ?? '';
+    if (txt.isEmpty) {
+      if (mounted) toast(context, 'الحافظة فاضية');
+      return;
+    }
+    try {
+      await pc?.pushClip(txt);
+      if (mounted) toast(context, 'اتنسخت للكمبيوتر ✓');
+    } catch (e) {
+      onErr(e);
+    }
+  }
+
+  Future<void> _pullClip() async {
+    try {
+      final m = await pc?.pullPcClip();
+      final txt = '${m?['text'] ?? ''}';
+      if (txt.isEmpty) {
+        if (mounted) toast(context, 'مفيش نص مبعتوت من الكمبيوتر لسه');
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: txt));
+      if (mounted) toast(context, 'اتنسخ لحافظة الموبايل ✓');
+    } catch (e) {
+      onErr(e);
+    }
+  }
+
+  Future<void> _openUrlOnPc() async {
+    final u = await askText(context, 'افتح رابط على متصفح الكمبيوتر', hint: 'https://...');
+    if (u == null || u.trim().isEmpty) return;
+    try {
+      await pc?.openUrl(u.trim());
+      if (mounted) toast(context, 'اتفتح على الكمبيوتر ✓');
+    } catch (e) {
+      onErr(e);
+    }
+  }
+
   Future<void> unpair() async {
     if (!await confirm(context, 'تلغي الربط مع $name؟')) return;
-    await PcSaved.clear();
+    if (pc != null) {
+      await PcSaved.remove(pc!.host);
+    } else {
+      await PcSaved.clear();
+    }
     unawaited(PcInbox.rearm());
     pc?.close();
     setState(() {
@@ -27439,11 +28008,13 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
           trailing: PopupMenuButton<String>(
             onSelected: (v) {
               if (v == 'check') _check();
+              if (v == 'switch') _switchPc();
               if (v == 'unpair') unpair();
               if (v == 'wol') PcWake.wake(context);
             },
             itemBuilder: (c) => [
               const PopupMenuItem(value: 'check', child: Text('اتأكد من الاتصال')),
+              const PopupMenuItem(value: 'switch', child: Text('تبديل / إضافة كمبيوتر')),
               if (PcWake.macs.isNotEmpty) const PopupMenuItem(value: 'wol', child: Text('شغّل الكمبيوتر (Wake-on-LAN)')),
               const PopupMenuItem(value: 'unpair', child: Text('الغي الربط')),
             ],
@@ -27464,6 +28035,24 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
         ),
       const PcInboxBar(), // v2.0: اللي جاي من الكمبيوتر
       const PhoneFilesCard(), // PF1: ملفات التلفون من الكمبيوتر (حالة/صلاحية/إلغاء موافقة)
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(children: [
+            IconButton.filledTonal(onPressed: () => _mediaCmd('mute'), icon: const Icon(Icons.volume_off_rounded, size: 19), tooltip: 'كتم'),
+            IconButton.filledTonal(onPressed: () => _mediaCmd('vol_down'), icon: const Icon(Icons.volume_down_rounded, size: 19), tooltip: 'وطّي الصوت'),
+            IconButton.filledTonal(onPressed: () => _mediaCmd('prev'), icon: const Icon(Icons.skip_previous_rounded, size: 19), tooltip: 'السابق'),
+            IconButton.filled(onPressed: () => _mediaCmd('play_pause'), icon: const Icon(Icons.play_arrow_rounded, size: 20), tooltip: 'تشغيل / إيقاف'),
+            IconButton.filledTonal(onPressed: () => _mediaCmd('next'), icon: const Icon(Icons.skip_next_rounded, size: 19), tooltip: 'التالي'),
+            IconButton.filledTonal(onPressed: () => _mediaCmd('vol_up'), icon: const Icon(Icons.volume_up_rounded, size: 19), tooltip: 'علّي الصوت'),
+            const SizedBox(width: 6),
+            IconButton.outlined(onPressed: _sendClip, icon: const Icon(Icons.upload_rounded, size: 18), tooltip: 'ابعت الحافظة للكمبيوتر'),
+            IconButton.outlined(onPressed: _pullClip, icon: const Icon(Icons.download_rounded, size: 18), tooltip: 'استلم الحافظة من الكمبيوتر'),
+            IconButton.outlined(onPressed: _openUrlOnPc, icon: const Icon(Icons.open_in_browser_rounded, size: 18), tooltip: 'افتح رابط على الكمبيوتر'),
+          ]),
+        ),
+      ),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: SegmentedButton<int>(
@@ -27502,10 +28091,10 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
                 'الربط مرة واحدة بس: بعد كده الموبايل بيلاقي الكمبيوتر لوحده، وأي ملف تسحبه على شباك A2R PC بيوصل هنا في التنزيلات ← A2R.',
                 style: TextStyle(fontSize: 13, color: kMuted, height: 1.6)),
             const SizedBox(height: 10),
-            Row(children: [
+            Wrap(spacing: 8, runSpacing: 8, children: [
               FilledButton.icon(onPressed: busy ? null : discover, icon: const Icon(Icons.search_rounded), label: const Text('دوّر')),
-              const SizedBox(width: 8),
               OutlinedButton.icon(onPressed: busy ? null : manual, icon: const Icon(Icons.edit_rounded), label: const Text('عنوان يدوي')),
+              OutlinedButton.icon(onPressed: busy ? null : pairByLink, icon: const Icon(Icons.qr_code_rounded), label: const Text('رابط الربط (QR)')),
             ]),
           ]),
         ),

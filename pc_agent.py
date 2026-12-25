@@ -1429,12 +1429,321 @@ def home_part_cleanup(max_age=7 * 86400):
 class State:
     pairing = None
     events = queue.Queue()  # رسايل للشباك
+    log_lines = []  # آخر 200 سطر للوحة اللوج في الإعدادات
     shutdown_at = None  # وقت الإطفاء المتجدول (epoch)
     show_req = False
     opened = []  # للاختبارات
     outbox = None  # v2.0: الصادر للموبايل
     seen = {}  # token -> آخر مرة الموبايل كلّم الكمبيوتر (للنقطة الخضرا)
     toasts = queue.Queue()  # (عنوان، نص) لرسايل جنب الساعة
+    clip_push = {"id": 0, "text": "", "at": 0.0}  # نص/رابط مبعتوت من الكمبيوتر للموبايل
+
+
+_MEDIA_VKS = {
+    "mute": 0xAD,
+    "vol_down": 0xAE,
+    "vol_up": 0xAF,
+    "next": 0xB0,
+    "prev": 0xB1,
+    "stop": 0xB2,
+    "play_pause": 0xB3,
+}
+_sleep_active = False
+
+
+def media_key(action):
+    """تنفيذ مفتاح صوت أو وسائط على ويندوز (SendInput بدون مكتبات خارجية)."""
+    act = str(action or "").strip().lower()
+    vk = _MEDIA_VKS.get(act)
+    if not vk:
+        raise ValueError("bad_action")
+    if not IS_WIN:
+        return True
+    _send(_key(vk, 0, 0), _key(vk, 0, K_UP))
+    return True
+
+
+def prevent_sleep(active):
+    """منع ويندوز من الدخول في وضع السكون أثناء نقل الملفات."""
+    global _sleep_active
+    want = bool(active)
+    if want == _sleep_active:
+        return
+    _sleep_active = want
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if want else ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def set_recv_dir(path):
+    """تغيير فولدر استقبال الملفات runtime مع الحفاظ على RECV_DIR متزامن."""
+    global RECV_DIR
+    d = str(path or "").strip()
+    ok = False
+    if d and os.path.isdir(d):
+        RECV_DIR = d
+        ok = True
+    elif d:
+        try:
+            os.makedirs(d, exist_ok=True)
+            RECV_DIR = d
+            ok = True
+        except OSError:
+            return False
+    if ok:
+        try:
+            if X2.recv is not None:
+                X2.recv.store.base = RECV_DIR
+                X2.recv.store.parts = os.path.join(RECV_DIR, ".a2r_part")
+        except Exception:
+            pass
+    return ok
+
+
+def pair_uri(ip, port=HTTP_PORT, code=""):
+    return "a2r://pair?ip=%s&port=%d&code=%s" % (quote(str(ip or "")), int(port), quote(str(code or "")))
+
+
+# ---------------- Pure-Python QR Code (Byte mode, ECC-L, Versions 1..4) ----------------
+_QR_SPEC = {
+    # ver: (size, data_cw, ec_cw, align_centers)
+    1: (21, 19, 7, []),
+    2: (25, 34, 10, [6, 18]),
+    3: (29, 55, 15, [6, 22]),
+    4: (33, 80, 20, [6, 26]),
+}
+_QR_FMT_L = [
+    0x77C4, 0x72F3, 0x7DAA, 0x789D, 0x662F, 0x6318, 0x6C41, 0x6976,
+]
+
+
+def _gf_init():
+    exp = [0] * 512
+    logt = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        logt[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, logt
+
+
+_GF_EXP, _GF_LOG = _gf_init()
+
+
+def _gf_mul(a, b):
+    return 0 if (a == 0 or b == 0) else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_gen(deg):
+    p = [1]
+    for i in range(deg):
+        np = [0] * (len(p) + 1)
+        a = _GF_EXP[i]
+        for j, c in enumerate(p):
+            np[j] ^= c
+            np[j + 1] ^= _gf_mul(c, a)
+        p = np
+    return p
+
+
+def _rs_encode(data, ec_len):
+    gen = _rs_gen(ec_len)
+    buf = list(data) + [0] * ec_len
+    for i in range(len(data)):
+        coef = buf[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                buf[i + j] ^= _gf_mul(gen[j], coef)
+    return buf[len(data):]
+
+
+def qr_matrix(text):
+    """توليد مصفوفة QR (Bool) لنص قصير (حتى 78 بايت UTF-8) بدون مكتبات خارجية."""
+    raw = text.encode("utf-8") if isinstance(text, str) else bytes(text)
+    ver = None
+    for v in (1, 2, 3, 4):
+        cap = _QR_SPEC[v][1] - 2  # 4-bit mode + 8-bit len + 4-bit term
+        if len(raw) <= cap:
+            ver = v
+            break
+    if ver is None:
+        return None
+    size, data_cw, ec_cw, aligns = _QR_SPEC[ver]
+    bits = []
+
+    def push(val, n):
+        for i in range(n - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push(0b0100, 4)  # Byte mode
+    push(len(raw), 8)
+    for b in raw:
+        push(b, 8)
+    max_bits = data_cw * 8
+    push(0, min(4, max_bits - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    cw = []
+    for i in range(0, len(bits), 8):
+        v8 = 0
+        for j in range(8):
+            v8 = (v8 << 1) | bits[i + j]
+        cw.append(v8)
+    pad = (0xEC, 0x11)
+    pi = 0
+    while len(cw) < data_cw:
+        cw.append(pad[pi & 1])
+        pi += 1
+    full_cw = cw + _rs_encode(cw, ec_cw)
+
+    mat = [[None] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def setf(r, c, v):
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = bool(v)
+            func[r][c] = True
+
+    def finder(r0, c0):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if not (0 <= r < size and 0 <= c < size):
+                    continue
+                if 0 <= dr <= 6 and 0 <= dc <= 6:
+                    on = (dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4))
+                else:
+                    on = False
+                setf(r, c, on)
+
+    finder(0, 0)
+    finder(0, size - 7)
+    finder(size - 7, 0)
+    for i in range(8, size - 8):
+        setf(6, i, (i & 1) == 0)
+        setf(i, 6, (i & 1) == 0)
+    if aligns:
+        for ar in aligns:
+            for ac in aligns:
+                if func[ar][ac]:
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        setf(ar + dr, ac + dc, max(abs(dr), abs(dc)) in (0, 2))
+    setf(4 * ver + 9, 8, True)  # dark module
+    # reserve format info
+    for i in range(9):
+        if not func[8][i]:
+            setf(8, i, False)
+        if not func[i][8]:
+            setf(i, 8, False)
+    for i in range(8):
+        setf(8, size - 1 - i, False)
+        if i < 7:
+            setf(size - 1 - i, 8, False)
+
+    # place data bits
+    stream = []
+    for byte in full_cw:
+        for i in range(7, -1, -1):
+            stream.append((byte >> i) & 1)
+    idx = 0
+    up = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not func[r][c]:
+                    bit = stream[idx] if idx < len(stream) else 0
+                    idx += 1
+                    mat[r][c] = bool(bit)
+        up = not up
+        col -= 2
+
+    def apply_fmt(m, mask_id):
+        fmt = _QR_FMT_L[mask_id]
+        for i in range(6):
+            m[8][i] = bool((fmt >> i) & 1)
+        m[8][7] = bool((fmt >> 6) & 1)
+        m[8][8] = bool((fmt >> 7) & 1)
+        m[7][8] = bool((fmt >> 8) & 1)
+        for i in range(9, 15):
+            m[14 - i][8] = bool((fmt >> i) & 1)
+        for i in range(8):
+            m[size - 1 - i][8] = bool((fmt >> i) & 1)
+        for i in range(8, 15):
+            m[8][size - 15 + i] = bool((fmt >> i) & 1)
+
+    def mask_fn(k, r, c):
+        if k == 0:
+            return (r + c) % 2 == 0
+        if k == 1:
+            return r % 2 == 0
+        if k == 2:
+            return c % 3 == 0
+        if k == 3:
+            return (r + c) % 3 == 0
+        if k == 4:
+            return (r // 2 + c // 3) % 2 == 0
+        if k == 5:
+            return (r * c) % 2 + (r * c) % 3 == 0
+        if k == 6:
+            return ((r * c) % 2 + (r * c) % 3) % 2 == 0
+        return ((r + c) % 2 + (r * c) % 3) % 2 == 0
+
+    best_pen, best_m = 10 ** 9, None
+    for k in range(8):
+        cand = [[(mat[r][c] ^ mask_fn(k, r, c)) if not func[r][c] else mat[r][c] for c in range(size)] for r in range(size)]
+        apply_fmt(cand, k)
+        # simple penalty score (runs + 2x2 blocks + balance)
+        pen = 0
+        for r in range(size):
+            run = 1
+            for c in range(1, size):
+                if cand[r][c] == cand[r][c - 1]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        for c in range(size):
+            run = 1
+            for r in range(1, size):
+                if cand[r][c] == cand[r - 1][c]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        for r in range(size - 1):
+            for c in range(size - 1):
+                if cand[r][c] == cand[r][c + 1] == cand[r + 1][c] == cand[r + 1][c + 1]:
+                    pen += 3
+        dark = sum(1 for r in range(size) for c in range(size) if cand[r][c])
+        pen += abs(dark * 100 // (size * size) - 50) // 5 * 10
+        if pen < best_pen:
+            best_pen, best_m = pen, cand
+    return best_m
 
 
 LOG_FILE = os.path.join(APP_DIR, "a2r-pc.log")
@@ -1453,6 +1762,9 @@ def log(msg):
     (آخر ~512KB) علشان نعرف المشكلة فين لو حصلت. من غير توكنات."""
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + log_sanitize(msg)
     State.events.put(line[11:])
+    State.log_lines.append(line[11:])
+    if len(State.log_lines) > 200:
+        del State.log_lines[:-200]
     try:
         with _log_lock:
             os.makedirs(APP_DIR, exist_ok=True)
@@ -4466,6 +4778,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, Usage.report(max(1, min(days, USAGE_KEEP_DAYS)), since))
             if u.path == "/clip":
                 return self._json(200, {"text": clip_get()})
+            if u.path == "/pc_clip":
+                cp = dict(State.clip_push)
+                if cp.get("text") and time.time() - float(cp.get("at") or 0) > 600:
+                    cp = {"id": cp.get("id", 0), "text": "", "at": 0.0}
+                State.clip_push = {"id": cp.get("id", 0), "text": "", "at": 0.0}
+                return self._json(200, cp)
             if u.path == "/procs":
                 return self._json(200, {"procs": list_procs()[:300], "self": os.getpid()})
             if u.path == "/frame.jpg":
@@ -4646,6 +4964,15 @@ class Handler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError) as e:
                     return self._json(400, {"error": str(e) if str(e) in ("protected", "no_such_pid", "kill_failed") else "bad_pid"})
                 log("اتقفلت عملية %s" % d.get("pid"))
+                return self._json(200, {"ok": True})
+            if u.path == "/media":
+                d = json.loads(self._body(1024) or b"{}")
+                try:
+                    media_key(d.get("action"))
+                except ValueError:
+                    return self._json(400, {"error": "bad_action"})
+                except InputBlocked:
+                    return self._json(403, {"error": "blocked"})
                 return self._json(200, {"ok": True})
             if u.path == "/clip":
                 d = json.loads(self._body(512 * 1024) or b"{}")
@@ -5814,6 +6141,7 @@ QScrollBar::handle:horizontal { background: #3A4050; border-radius: 4px; min-wid
 QScrollBar::handle:horizontal:hover { background: #5A6275; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QFrame#logbox { background: #141720; border: 1px solid #2A2F3B; border-radius: 12px; }
+QPlainTextEdit#logview { background: #0F1219; border: 1px solid #2A2F3B; border-radius: 10px; color: #C9CED8; font-family: 'Consolas', 'DejaVu Sans Mono'; font-size: 12px; padding: 8px; }
 QToolTip { background: #1E222C; color: #F2F2F2; border: 1px solid #3A4050; padding: 4px 8px; }
 """
 
@@ -5870,11 +6198,32 @@ def app_icon(QtGui, QtCore):
     return QtGui.QIcon(make_icon_pixmap(QtGui, QtCore))
 
 
+def make_qr_pixmap(QtGui, QtCore, text, module_px=5, margin=3):
+    m = qr_matrix(text)
+    if not m:
+        return None
+    n = len(m)
+    sz = (n + 2 * margin) * module_px
+    pm = QtGui.QPixmap(sz, sz)
+    pm.fill(QtGui.QColor("#FFFFFF"))
+    p = QtGui.QPainter(pm)
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(QtGui.QColor("#111319"))
+    for r in range(n):
+        for c in range(n):
+            if m[r][c]:
+                p.drawRect((c + margin) * module_px, (r + margin) * module_px, module_px, module_px)
+    p.end()
+    return pm
+
+
 def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
     """الشباك الجديد (شكل 2): حالة الاتصال فوق + 4 تابات + دايرة السحب + آخر الملفات كمربعات"""
     Qt = QtCore.Qt
     icon = app_icon(QtGui, QtCore)
     settings = load_settings()
+    if settings.get("recv_dir"):
+        set_recv_dir(settings["recv_dir"])
 
     class DropCircle(QtWidgets.QWidget):
         dropped = QtCore.Signal(list)
@@ -6528,6 +6877,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             xb.setCursor(Qt.PointingHandCursor)
             xb.clicked.connect(self.x2_pick)
             xr.addWidget(xb)
+            cb_push = QtWidgets.QPushButton("📋  ابعت الحافظة")
+            cb_push.setObjectName("ghost")
+            cb_push.setCursor(Qt.PointingHandCursor)
+            cb_push.setToolTip("إرسال النص أو الرابط المنسوخ حاليًا لـ A2R Home")
+            cb_push.clicked.connect(self.push_clipboard)
+            xr.addWidget(cb_push)
             self.x2_l = QtWidgets.QLabel("")
             self.x2_l.setObjectName("muted")
             self.x2_l.setWordWrap(True)
@@ -6596,6 +6951,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_ask_cancel = None
             self.pf_dl_cancel = None
             self.pf_dl = None        # {name, got, total, speed, eta} وهو بينسخ
+            self.pf_queue = []       # طابور نسخ متعدد الملفات / فولدر
+            self.pf_items_raw = []   # آخر قائمة عناصر للبحث والفرز
             hdr = QtWidgets.QHBoxLayout()
             h = QtWidgets.QLabel("التلفونات اللي عليها Home أو Link على نفس الواي فاي")
             h.setObjectName("h2")
@@ -6690,8 +7047,20 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_path_l.setTextInteractionFlags(Qt.TextSelectableByMouse)
             pr.addWidget(self.pf_path_l, 1)
             bv.addLayout(pr)
+            fr = QtWidgets.QHBoxLayout()
+            self.pf_filter = QtWidgets.QLineEdit()
+            self.pf_filter.setPlaceholderText("🔍 دوّر جوه الفولدر…")
+            self.pf_filter.textChanged.connect(self._pf_apply_view)
+            fr.addWidget(self.pf_filter, 1)
+            self.pf_sort = QtWidgets.QComboBox()
+            self.pf_sort.setMinimumWidth(120)
+            self.pf_sort.addItems(["بالاسم", "الحجم ↓", "الأحدث"])
+            self.pf_sort.currentIndexChanged.connect(self._pf_apply_view)
+            fr.addWidget(self.pf_sort)
+            bv.addLayout(fr)
             self.pf_files = QtWidgets.QListWidget()
-            self.pf_files.setMinimumHeight(240)
+            self.pf_files.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+            self.pf_files.setMinimumHeight(220)
             self.pf_files.itemDoubleClicked.connect(self.pf_file_double)
             self.pf_files.itemActivated.connect(self.pf_file_double)
             bv.addWidget(self.pf_files, 1)
@@ -6904,9 +7273,24 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.pf_roots = {e["p"] for e in res.get("roots") or []}
             self.pf_path_l.setText(path or "الجذور والاختصارات")
             self.pf_path_l.setToolTip(path or "")
-            items = list(res.get("items") or [])
-            if path:
-                items.sort(key=lambda e: (0 if e["d"] else 1, e["n"].casefold()))
+            self.pf_items_raw = list(res.get("items") or [])
+            self._pf_apply_view()
+            if self.pf_items_raw:
+                self.pf_msg.setText("ملفات «%s» — تقدر تختار أكتر من ملف (Ctrl/Shift) أو فولدر كامل وتنسخهم." % self.pf_peer["name"])
+            else:
+                self.pf_msg.setText("مفيش حاجة ظاهرة هنا — يمكن الفولدر فاضي أو الصلاحية لسه ما اتفعلتش من التلفون.")
+
+        def _pf_apply_view(self):
+            q = self.pf_filter.text().strip().casefold() if hasattr(self, "pf_filter") else ""
+            sm = self.pf_sort.currentIndex() if hasattr(self, "pf_sort") else 0
+            items = [e for e in getattr(self, "pf_items_raw", []) if not q or q in e["n"].casefold()]
+            if self.pf_path:
+                if sm == 1:
+                    items.sort(key=lambda e: (0 if e["d"] else 1, -(e.get("s") or 0), e["n"].casefold()))
+                elif sm == 2:
+                    items.sort(key=lambda e: (0 if e["d"] else 1, -(e.get("m") or 0), e["n"].casefold()))
+                else:
+                    items.sort(key=lambda e: (0 if e["d"] else 1, e["n"].casefold()))
             self.pf_files.clear()
             for e in items:
                 if e.get("root"):
@@ -6929,10 +7313,6 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 it.setData(Qt.UserRole, e)
                 it.setToolTip(e["p"])
                 self.pf_files.addItem(it)
-            if items:
-                self.pf_msg.setText("ملفات «%s» — دبل كليك على فولدر يفتحه، وعلى ملف ينسخه ويفتحه." % self.pf_peer["name"])
-            else:
-                self.pf_msg.setText("مفيش حاجة ظاهرة هنا — يمكن الفولدر فاضي أو الصلاحية لسه ما اتفعلتش من التلفون.")
 
         def pf_file_double(self, it):
             e = it.data(Qt.UserRole) if it else None
@@ -6948,22 +7328,48 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             if not peer:
                 self.pf_msg.setText("اختار تلفون الأول من القايمة اللي فوق.")
                 return
-            e = entry
-            if e is None:
-                it = self.pf_files.currentItem()
-                e = it.data(Qt.UserRole) if it else None
-            if not e:
-                self.pf_msg.setText("اختار ملف من القايمة الأول.")
-                return
-            if e["d"]:
-                self.pf_msg.setText("ده فولدر — افتحه واختار ملف من جواه علشان تنسخه.")
+            entries = [entry] if entry is not None else [it.data(Qt.UserRole) for it in self.pf_files.selectedItems() if it.data(Qt.UserRole)]
+            if not entries:
+                self.pf_msg.setText("اختار ملف أو فولدر من القايمة الأول.")
                 return
             if self.pf_dl is not None:
                 self.pf_msg.setText("في نسخ شغال دلوقتي — استنى يخلص أو الغيه الأول.")
                 return
             if not pf_token_for(peer["id"]):
-                self.pf_ask_then(lambda: self.pf_copy(open_after, entry=e))
+                self.pf_ask_then(lambda: self.pf_copy(open_after, entry=entry))
                 return
+            # لو فيه فولدر أو أكتر من ملف: نجهز طابور النسخ في الخلفية
+            if len(entries) > 1 or any(e["d"] for e in entries):
+                self.pf_msg.setText("بيجهّز قايمة الملفات للنسخ…")
+                self.pf_dl_l.setVisible(True)
+                self.pf_dl_l.setText("بيجمع الملفات من التلفون…")
+                def gather():
+                    queue_items = []
+                    def walk_dir(dpath, rel_base, depth=0):
+                        if depth > 6 or len(queue_items) >= 500:
+                            return
+                        try:
+                            res = pf_files(peer, dpath)
+                        except Exception:
+                            return
+                        for child in res.get("items") or []:
+                            if child.get("root") or child.get("shortcut"):
+                                continue
+                            if child["d"]:
+                                walk_dir(child["p"], os.path.join(rel_base, safe_name(child["n"])), depth + 1)
+                            else:
+                                queue_items.append((child, rel_base))
+                    for e in entries:
+                        if e["d"]:
+                            walk_dir(e["p"], safe_name(e["n"]))
+                        else:
+                            queue_items.append((e, ""))
+                    self.pf_q.put(("dl_queue", peer, queue_items, open_after and len(queue_items) == 1))
+                threading.Thread(target=gather, daemon=True, name="a2r-pf-walk").start()
+                return
+            self._pf_start_dl(peer, entries[0], "", open_after)
+
+        def _pf_start_dl(self, peer, e, rel_dir, open_after):
             cancel = threading.Event()
             self.pf_dl_cancel = cancel
             self.pf_dl = {"name": e["n"], "got": 0, "total": e.get("s") or 0, "speed": 0.0, "eta": -1}
@@ -6971,7 +7377,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_dl_l.setVisible(True)
             self.pf_bar.setVisible(True)
             self.pf_bar.setValue(0)
-            self.pf_dl_l.setText("بينسخ «%s» من «%s»…" % (e["n"], peer["name"]))
+            left = len(self.pf_queue)
+            pfx = ("(فاضل %d) " % left) if left else ""
+            self.pf_dl_l.setText(pfx + "بينسخ «%s» من «%s»…" % (e["n"], peer["name"]))
+            dst_dir = os.path.join(RECV_DIR, rel_dir) if rel_dir else RECV_DIR
 
             def prog(got, total, speed, eta):
                 if self.pf_dl is not None:
@@ -6979,8 +7388,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
 
             def work():
                 try:
+                    os.makedirs(dst_dir, exist_ok=True)
                     res = pf_download(peer, e["p"], name=e["n"], size=e.get("s"),
-                                      cancel=cancel, on_progress=prog)
+                                      dest_dir=dst_dir, cancel=cancel, on_progress=prog)
                     self.pf_q.put(("dl_ok", peer, e, res, open_after))
                 except PfError as ex:
                     self.pf_q.put(("dl_err", peer, e, (ex.kind, str(ex)), open_after))
@@ -7040,28 +7450,49 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                                 self.pf_msg.setText(err[1])
                         else:
                             self.pf_files_fill(res, path)
+                    elif kind == "dl_queue":
+                        _k, peer, qitems, open_after = m
+                        if not qitems:
+                            self.pf_dl_l.setText("مفيش ملفات جوه الاختيار.")
+                        else:
+                            self.pf_queue = list(qitems)
+                            nxt, rel = self.pf_queue.pop(0)
+                            self._pf_start_dl(peer, nxt, rel, open_after)
                     elif kind == "dl_ok":
                         _k, peer, e, res, open_after = m
                         self.pf_dl = None
                         self.pf_dl_cancel = None
-                        self.pf_dl_x.setVisible(False)
-                        self.pf_bar.setVisible(False)
                         where = res["path"]
-                        self.pf_dl_l.setText(("«%s» موجود أصلًا في Downloads\\A2R بنفس الحجم ✓" % e["n"]) if res.get("already")
-                                             else "اتنسخ «%s» (%s) في Downloads\\A2R ✓" % (e["n"], fmt_size(res.get("size") or 0)))
                         log("اتنسخ من «%s»: %s" % (peer["name"], where))
-                        if open_after and not _open_path(where):
-                            self.pf_dl_l.setText("اتنسخ «%s» في Downloads\\A2R بس مقدرناش نفتحه — افتحه من الفولدر." % e["n"])
+                        if self.pf_queue:
+                            nxt, rel = self.pf_queue.pop(0)
+                            self._pf_start_dl(peer, nxt, rel, False)
+                        else:
+                            self.pf_dl_x.setVisible(False)
+                            self.pf_bar.setVisible(False)
+                            self.pf_dl_l.setText(("«%s» موجود أصلًا بنفس الحجم ✓" % e["n"]) if res.get("already")
+                                                 else "خلص النسخ ✓ — آخر ملف: «%s» (%s)" % (e["n"], fmt_size(res.get("size") or 0)))
+                            if open_after and not _open_path(where):
+                                self.pf_dl_l.setText("اتنسخ «%s» بس مقدرناش نفتحه — افتحه من الفولدر." % e["n"])
                     elif kind == "dl_err":
                         _k, peer, e, err, open_after = m
                         self.pf_dl = None
                         self.pf_dl_cancel = None
-                        self.pf_dl_x.setVisible(False)
-                        self.pf_bar.setVisible(False)
-                        self.pf_dl_l.setText(err[1])
+                        if err[0] == "cancelled":
+                            self.pf_queue.clear()
                         if err[0] == "auth" and self.pf_peer and self.pf_peer["id"] == peer["id"]:
-                            # موافقة من جديد وبعدين نكمّل نفس النسخ
+                            self.pf_dl_x.setVisible(False)
+                            self.pf_bar.setVisible(False)
+                            self.pf_dl_l.setText(err[1])
                             self.pf_ask_then(lambda: self.pf_copy(open_after, entry=e))
+                        elif self.pf_queue:
+                            log("تخطي «%s»: %s" % (e["n"], err[1]))
+                            nxt, rel = self.pf_queue.pop(0)
+                            self._pf_start_dl(peer, nxt, rel, False)
+                        else:
+                            self.pf_dl_x.setVisible(False)
+                            self.pf_bar.setVisible(False)
+                            self.pf_dl_l.setText(err[1])
             except queue.Empty:
                 pass
             if self.pf_dl is not None:
@@ -7215,6 +7646,16 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 rl.addWidget(b)
                 self.tr_box.addWidget(rw)
 
+        def push_clipboard(self):
+            txt = clip_get() or ""
+            if not txt.strip():
+                QtWidgets.QMessageBox.information(self, "A2R PC", "الحافظة فاضية — انسخ نص أو رابط الأول.")
+                return
+            State.clip_push = {"id": int(State.clip_push["id"]) + 1, "text": txt[:200000], "at": time.time()}
+            log("الحافظة جاهزة للموبايل (%d حرف)" % len(txt))
+            if tray.isVisible():
+                tray.showMessage("A2R PC", "الحافظة جاهزة — افتح تاب الكمبيوتر في A2R Home واضغط «استلم الحافظة».", icon, 3000)
+
         def pick(self):
             files, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "اختار الملفات اللي هتتبعت للموبايل", HOME)
             if files:
@@ -7258,8 +7699,19 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.code_info = QtWidgets.QLabel("")
             self.code_info.setObjectName("muted")
             self.code_info.setAlignment(Qt.AlignCenter)
+            self.qr_l = QtWidgets.QLabel()
+            self.qr_l.setAlignment(Qt.AlignCenter)
+            self.qr_l.setToolTip("امسح الرمز أو انسخ رابط الربط المباشر")
+            self.qr_l.setVisible(False)
+            self._last_qr_uri = ""
+            cp_pair = QtWidgets.QPushButton("نسخ رابط الربط (QR)")
+            cp_pair.setObjectName("ghost")
+            cp_pair.setCursor(Qt.PointingHandCursor)
+            cp_pair.clicked.connect(self.copy_pair_uri)
             cl.addWidget(a)
             cl.addWidget(self.code_l)
+            cl.addWidget(self.qr_l)
+            cl.addWidget(cp_pair, 0, Qt.AlignHCenter)
             cl.addWidget(self.code_info)
             v.addWidget(self.code_card)
             self.pad_card = QtWidgets.QFrame()
@@ -7285,6 +7737,16 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             pcl.addLayout(prow)
             self.pad_rej.setVisible(False)
             self.pad_acc.setVisible(False)
+            vr = QtWidgets.QHBoxLayout()
+            self.vg_l = QtWidgets.QLabel("")
+            self.vg_l.setObjectName("muted")
+            vr.addWidget(self.vg_l, 1)
+            self.vg_b = QtWidgets.QPushButton("ثبّت تعريف الدراع")
+            self.vg_b.setObjectName("ghost")
+            self.vg_b.setCursor(Qt.PointingHandCursor)
+            self.vg_b.clicked.connect(self.install_vigem)
+            vr.addWidget(self.vg_b)
+            pcl.addLayout(vr)
             v.addWidget(self.pad_card)
             row = QtWidgets.QHBoxLayout()
             h = QtWidgets.QLabel("الموبايلات المربوطة")
@@ -7296,6 +7758,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.new_b.setCursor(Qt.PointingHandCursor)
             self.new_b.clicked.connect(self.toggle_new)
             row.addWidget(self.new_b)
+            self.forget_all_b = QtWidgets.QPushButton("الغي كل الربط")
+            self.forget_all_b.setObjectName("danger")
+            self.forget_all_b.setCursor(Qt.PointingHandCursor)
+            self.forget_all_b.clicked.connect(self.forget_all)
+            row.addWidget(self.forget_all_b)
             v.addLayout(row)
             self.phones = QtWidgets.QVBoxLayout()
             self.phones.setSpacing(8)
@@ -7369,6 +7836,33 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 hl.addWidget(b)
                 self.phones.addWidget(f)
 
+        def copy_pair_uri(self):
+            ips = local_ips()
+            if not ips:
+                QtWidgets.QMessageBox.information(self, "A2R PC", "مش متصل بشبكة محلية حالياً.")
+                return
+            uri = pair_uri(ips[0], HTTP_PORT, State.pairing.code)
+            QtWidgets.QApplication.clipboard().setText(uri)
+            log("اتنسخ رابط الربط المباشر")
+
+        def install_vigem(self):
+            if not IS_WIN:
+                QtWidgets.QMessageBox.information(self, "A2R PC", "تعريف ViGEmBus لويندوز بس.")
+                return
+            with Pad._lock:
+                Pad._install_tried = False
+            threading.Thread(target=Pad._install_driver, daemon=True, name="a2r-vigem-retry").start()
+            log("جاري محاولة تثبيت تعريف ViGEmBus…")
+
+        def forget_all(self):
+            if not State.pairing.tokens:
+                return
+            if QtWidgets.QMessageBox.question(self, "A2R PC", "تلغي ربط كل الأجهزة؟ هتحتاج تربطهم تاني بكود جديد.") == QtWidgets.QMessageBox.Yes:
+                State.pairing.forget_all()
+                save_tokens(State.pairing.tokens)
+                log("اتلغى ربط جميع الأجهزة")
+                self.refresh(force=True)
+
         def forget(self, tok, name):
             if QtWidgets.QMessageBox.question(self, "A2R PC", "تلغي ربط «%s»؟ هيحتاج يتربط تاني بكود جديد." % name) == QtWidgets.QMessageBox.Yes:
                 State.pairing.forget(tok)
@@ -7396,6 +7890,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.hist_cb.setChecked(bool(settings.get("share_browser_history", True)))
             self.hist_cb.toggled.connect(self.set_hist)
             cl.addWidget(self.hist_cb)
+            self.awake_cb = QtWidgets.QCheckBox("منع وضع السكون أثناء نقل الملفات")
+            self.awake_cb.setChecked(bool(settings.get("keep_awake_transfer", True)))
+            self.awake_cb.toggled.connect(self.set_awake)
+            cl.addWidget(self.awake_cb)
             ur = QtWidgets.QHBoxLayout()
             self.ver_l = QtWidgets.QLabel("النسخة: v" + VERSION)
             self.ver_l.setObjectName("muted")
@@ -7419,11 +7917,16 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             fr.addWidget(self.fw_b)
             cl.addLayout(fr)
             rr = QtWidgets.QHBoxLayout()
-            rl = QtWidgets.QLabel("فولدر اللي جاي من الموبايل:  " + RECV_DIR)
-            rl.setObjectName("muted")
-            rl.setWordWrap(True)
-            rl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            rr.addWidget(rl, 1)
+            self.recv_l = QtWidgets.QLabel("فولدر اللي جاي من الموبايل:  " + RECV_DIR)
+            self.recv_l.setObjectName("muted")
+            self.recv_l.setWordWrap(True)
+            self.recv_l.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            rr.addWidget(self.recv_l, 1)
+            ch_dir = QtWidgets.QPushButton("غيّر الفولدر")
+            ch_dir.setObjectName("ghost")
+            ch_dir.setCursor(Qt.PointingHandCursor)
+            ch_dir.clicked.connect(self.choose_recv_dir)
+            rr.addWidget(ch_dir)
             ob = QtWidgets.QPushButton("افتح")
             ob.setObjectName("ghost")
             ob.setCursor(Qt.PointingHandCursor)
@@ -7453,17 +7956,33 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             lb_l = QtWidgets.QVBoxLayout(lbox)
             lb_l.setContentsMargins(14, 10, 14, 10)
             lb_l.setSpacing(6)
+            self.log_view = QtWidgets.QPlainTextEdit()
+            self.log_view.setObjectName("logview")
+            self.log_view.setReadOnly(True)
+            self.log_view.setMinimumHeight(130)
+            self.log_view.setMaximumHeight(200)
+            self.log_view.setPlainText("\n".join(State.log_lines[-200:]) or "جاهز")
             self.log_l = QtWidgets.QLabel("جاهز")
             self.log_l.setObjectName("muted")
             self.log_l.setWordWrap(True)
-            self.log_l.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lb_l.addWidget(self.log_l)
+            lb_l.addWidget(self.log_view)
             lrow = QtWidgets.QHBoxLayout()
             ll = QtWidgets.QLabel("ملف اللوج (من غير أسرار): " + LOG_FILE)
             ll.setObjectName("muted")
             ll.setWordWrap(True)
             ll.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lrow.addWidget(ll, 1)
+            lc_b = QtWidgets.QPushButton("نسخ")
+            lc_b.setObjectName("ghost")
+            lc_b.setCursor(Qt.PointingHandCursor)
+            lc_b.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(self.log_view.toPlainText()))
+            lrow.addWidget(lc_b)
+            lx_b = QtWidgets.QPushButton("امسح")
+            lx_b.setObjectName("ghost")
+            lx_b.setCursor(Qt.PointingHandCursor)
+            lx_b.clicked.connect(lambda: (State.log_lines.clear(), self.log_view.clear(), self.log_l.setText("تم مسح العرض")))
+            lrow.addWidget(lx_b)
             lob = QtWidgets.QPushButton("افتح اللوج")
             lob.setObjectName("ghost")
             lob.setCursor(Qt.PointingHandCursor)
@@ -7489,6 +8008,21 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             settings["share_browser_history"] = bool(on)
             save_settings(settings)
             log("تم تفعيل مشاركة سجل المتصفح" if on else "تم إيقاف مشاركة سجل المتصفح")
+
+        def set_awake(self, on):
+            settings["keep_awake_transfer"] = bool(on)
+            save_settings(settings)
+            if not on:
+                prevent_sleep(False)
+            log("تم تفعيل منع السكون أثناء النقل" if on else "تم إيقاف منع السكون أثناء النقل")
+
+        def choose_recv_dir(self):
+            d = QtWidgets.QFileDialog.getExistingDirectory(self, "اختار فولدر استقبال الملفات", RECV_DIR)
+            if d and set_recv_dir(d):
+                settings["recv_dir"] = RECV_DIR
+                save_settings(settings)
+                self.recv_l.setText("فولدر اللي جاي من الموبايل:  " + RECV_DIR)
+                log("اتغيّر فولدر الاستقبال إلى: " + RECV_DIR)
 
         def set_auto(self, on):
             try:
@@ -7572,8 +8106,24 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                     self.code_l.setText(p.code[:3] + " " + p.code[3:])
                     self.code_info.setText(("الكود بيقفل لوحده بعد %d دقيقة أو أول ما موبايل يتربط" % max(1, int((p.open_until - now) / 60) + 1))
                                            if p.tokens else "بعد أول ربط الكود ده مش هيظهر تاني")
+                    ips0 = local_ips()
+                    uri = pair_uri(ips0[0], HTTP_PORT, p.code) if ips0 else ""
+                    if uri and uri != self._last_qr_uri:
+                        self._last_qr_uri = uri
+                        pm = make_qr_pixmap(QtGui, QtCore, uri, module_px=4, margin=2)
+                        if pm:
+                            self.qr_l.setPixmap(pm)
+                            self.qr_l.setVisible(True)
+                    elif not uri:
+                        self.qr_l.setVisible(False)
             self.new_b.setText("اقفل الكود" if (p.tokens and opened) else "اربط موبايل جديد")
             self.new_b.setVisible(bool(p.tokens))
+            self.forget_all_b.setVisible(bool(p.tokens))
+            vg_ok = vigem_installed() if IS_WIN else False
+            self.vg_l.setText("تعريف الدراع (ViGEmBus): " + ("متثبت ✓" if vg_ok else ("مش متثبت — اضغط لتثبيته" if IS_WIN else "(ويندوز بس)")))
+            self.vg_l.setStyleSheet("color:#5BD38E;" if vg_ok else "color:#F0C35A;")
+            self.vg_b.setVisible(IS_WIN)
+            self.vg_b.setText("أعد التثبيت" if vg_ok else "ثبّت تعريف الدراع")
             pa = PadPair.asking()
             if pa:
                 extra = PadPair.asking_count() - 1
@@ -7628,9 +8178,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
     win = Win()
     tray.setToolTip("A2R PC — شغال")
     menu = QtWidgets.QMenu()
+    tray_st = menu.addAction("الحالة: جاهز")
+    tray_st.setEnabled(False)
+    menu.addSeparator()
     menu.addAction("افتح الشباك", win.show_front)
     menu.addAction("ابعت ملف للموبايل…", lambda: (win.show_front(), win.pick()))
     menu.addAction("ابعت لموبايل عليه A2R Link…", lambda: (win.show_front(), win.x2_pick()))
+    menu.addAction("ابعت الحافظة للموبايل", win.push_clipboard)
+    menu.addAction("افتح فولدر اللي جاي", open_recv)
+    menu.addAction("اربط موبايل جديد", lambda: (State.pairing.open_new(), win.group.button(1).click(), win.show_front(), win.refresh(force=True)))
     menu.addSeparator()
     menu.addAction("اقفل البرنامج خالص", win.really_quit)
     tray.setContextMenu(menu)
@@ -7645,11 +8201,18 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
 
     def tick():
         try:
+            got_ev = False
             while True:
                 m = State.events.get_nowait()
                 win.log_l.setText(m)
+                got_ev = True
+            
         except queue.Empty:
             pass
+        if got_ev:
+            win.log_view.setPlainText("\n".join(State.log_lines[-200:]))
+            sb = win.log_view.verticalScrollBar()
+            sb.setValue(sb.maximum())
         try:
             while True:
                 title, body = State.toasts.get_nowait()
@@ -7700,14 +8263,25 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
         win.refresh()
         act = next((x for x in inbox().snapshot() if x["state"] == "receiving"), None)
         x2act = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted" and o.start_at), None)
+        x2_tx = any(j.active() for j in X2.jobs)
+        busy_tx = bool(act or x2act or x2_tx or win.pf_dl is not None)
+        prevent_sleep(busy_tx and bool(settings.get("keep_awake_transfer", True)))
         if act:
-            tray.setToolTip("A2R PC — بيستلم %s: %d%%" % (act["name"], int(act["got"] * 100 / max(1, act["size"]))))
+            pct_t = int(act["got"] * 100 / max(1, act["size"]))
+            tray.setToolTip("A2R PC — بيستلم %s: %d%%" % (act["name"], pct_t))
+            tray_st.setText("بيستلم: %d%%" % pct_t)
         elif x2act:
             cur = next((f.n for f in x2act.files if not f.done), "")
-            tray.setToolTip("A2R PC — بيستقبل %s: %d%%" % (cur, int(x2act.got() * 100 / max(1, x2act.total))))
+            pct_t = int(x2act.got() * 100 / max(1, x2act.total))
+            tray.setToolTip("A2R PC — بيستقبل %s: %d%%" % (cur, pct_t))
+            tray_st.setText("بيستقبل: %d%%" % pct_t)
+        elif win.pf_dl is not None:
+            tray.setToolTip("A2R PC — بينسخ من التلفون…")
+            tray_st.setText("بينسخ من التلفون…")
         else:
             u = Updater.snapshot()
             tray.setToolTip("A2R PC — في تحديث جديد v%s" % u["avail"]["version"] if u["avail"] else "A2R PC — شغال")
+            tray_st.setText("الحالة: متصل/جاهز (%d جهاز)" % len(State.pairing.tokens))
 
     timer = QtCore.QTimer()
     timer.timeout.connect(tick)
