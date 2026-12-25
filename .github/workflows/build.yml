@@ -8,6 +8,16 @@ on:
       - 'pc_agent.py'
       - 'app.ico'
       - '.github/workflows/pc.yml'
+      - 'requirements.txt'
+      - '.gitignore'
+      - '*.md'
+  pull_request:
+    paths-ignore:
+      - 'pc_agent.py'
+      - 'app.ico'
+      - '.github/workflows/pc.yml'
+      - 'requirements.txt'
+      - '.gitignore'
       - '*.md'
   workflow_dispatch:
 
@@ -134,6 +144,7 @@ jobs:
               private var uriNextId = 1
               private val uriExec = Executors.newSingleThreadExecutor()
               private var pendingAction: String? = null
+              private var pendingPairUri: String? = null
               // «شارك لـ A2R Home»: الملفات بتتنسخ في الخلفية وبعدين تتبعت لدارت
               private var pendingShare: String? = null
               private var dartReady = false
@@ -141,6 +152,7 @@ jobs:
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
                   pendingAction = actionOf(intent)
+                  pendingPairUri = pairUriOf(intent)
                   takeShare(intent)
                   val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/native")
                   live = ch
@@ -327,6 +339,11 @@ jobs:
                                   pendingAction = null
                                   result.success(a)
                               }
+                          "pendingPairUri" -> {
+                                  val u = pendingPairUri
+                                  pendingPairUri = null
+                                  result.success(u)
+                              }
                               else -> A2RNative.handle(this, call, result)
                           }
                       } catch (e: Exception) {
@@ -337,6 +354,12 @@ jobs:
 
               private fun actionOf(i: Intent?): String? =
                   if (i != null && i.action == A2RNative.ACTION_CHANNEL) i.getStringExtra("ch") else null
+
+              private fun pairUriOf(i: Intent?): String? {
+                  if (i == null || i.action != Intent.ACTION_VIEW) return null
+                  val u = i.data ?: return null
+                  return if (u.scheme == "a2r" && u.host == "pair") u.toString() else null
+              }
 
               private fun takeShare(i: Intent?) {
                   if (i == null || (i.action != Intent.ACTION_SEND && i.action != Intent.ACTION_SEND_MULTIPLE)) return
@@ -381,6 +404,12 @@ jobs:
                   super.onNewIntent(intent)
                   if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
                       takeShare(intent)
+                      return
+                  }
+                  val pu = pairUriOf(intent)
+                  if (pu != null) {
+                      val ch = live
+                      if (dartReady && ch != null) ch.invokeMethod("pairUri", pu) else pendingPairUri = pu
                       return
                   }
                   val a = actionOf(intent) ?: return
@@ -1912,12 +1941,13 @@ jobs:
               'POST_NOTIFICATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'WAKE_LOCK',
               'RECEIVE_BOOT_COMPLETED', 'USE_EXACT_ALARM', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION',
               'FOREGROUND_SERVICE_DATA_SYNC',
+              'MANAGE_EXTERNAL_STORAGE',
               'REQUEST_INSTALL_PACKAGES'])
           # منبه دقيق لمواعيد الحظر: أندرويد 12 بيطلب SCHEDULE_EXACT_ALARM، و13+ بيكفيه USE_EXACT_ALARM
           perms += '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>\n'
           # v2.0: ملفات الكمبيوتر في Download/A2R — أندرويد 9 وأقدم بس (10+ بيستخدم MediaStore من غير صلاحية)
           perms += '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n'
-          s = s.replace('<application', perms + '    <application android:usesCleartextTraffic="true"', 1)
+          s = s.replace('<application', perms + '    <application android:allowBackup="false" android:networkSecurityConfig="@xml/a2r_net_sec" android:usesCleartextTraffic="true"', 1)
 
           cands = glob.glob('android/app/src/main/**/MainActivity.kt', recursive=True)
           assert cands, 'MainActivity.kt not found'
@@ -1934,6 +1964,16 @@ jobs:
           share = ''.join(
               '            <intent-filter><action android:name="android.intent.action.%s"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="%s"/></intent-filter>\n' % (a, m)
               for a, m in [('SEND', 'video/*'), ('SEND', 'image/*'), ('SEND', 'text/plain'), ('SEND_MULTIPLE', 'video/*'), ('SEND_MULTIPLE', 'image/*')])
+          # رابط الربط المباشر من QR برنامج الكمبيوتر: a2r://pair?ip=...&port=...&code=...
+          pair_link = (
+              '            <intent-filter>\n'
+              '                <action android:name="android.intent.action.VIEW"/>\n'
+              '                <category android:name="android.intent.category.DEFAULT"/>\n'
+              '                <category android:name="android.intent.category.BROWSABLE"/>\n'
+              '                <data android:scheme="a2r" android:host="pair"/>\n'
+              '            </intent-filter>\n'
+          )
+          share += pair_link
           # v6: صورة جوه صورة لمشغل القنوات
           s, npip = re.subn(r'(<activity\b[^>]*?android:name="\.MainActivity")', r'\1\n            android:supportsPictureInPicture="true"', s, count=1)
           assert npip == 1, 'MainActivity activity tag not found for PiP'
@@ -1956,6 +1996,17 @@ jobs:
           resdir = os.path.join(os.path.dirname(p), 'res')
           os.makedirs(os.path.join(resdir, 'xml'), exist_ok=True)
           os.makedirs(os.path.join(resdir, 'values'), exist_ok=True)
+          # أمان الشبكة: الوثوق بشهادات النظام فقط (يمنع اعتراض HTTPS بشهادات مستخدم في Release)
+          # مع إبقاء HTTP مسموحاً لأجهزة الشبكة المحلية ذات العناوين المتغيرة (راوتر/ريسيفر/DLNA/PC)
+          open(os.path.join(resdir, 'xml', 'a2r_net_sec.xml'), 'w', encoding='utf-8').write(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<network-security-config>\n'
+              '    <base-config cleartextTrafficPermitted="true">\n'
+              '        <trust-anchors>\n'
+              '            <certificates src="system"/>\n'
+              '        </trust-anchors>\n'
+              '    </base-config>\n'
+              '</network-security-config>\n')
           open(os.path.join(resdir, 'xml', 'a2r_access.xml'), 'w', encoding='utf-8').write(
               '<?xml version="1.0" encoding="utf-8"?>\n'
               '<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"\n'
@@ -2236,13 +2287,58 @@ jobs:
 
       # v7: توقيع ثابت — كل نسخة بنفس التوقيع، فالتحديث بيتثبت فوق القديم ومن غير «تطبيق جديد مجهول» كل مرة.
       # المفتاح بيتعمل من «جملة سر» واحدة في Secrets باسم A2R_SIGN_SECRET (مفيش ملف مفتاح في الريبو خالص).
-      - name: Signing key (ثابت من A2R_SIGN_SECRET)
+      - name: Signing key (keystore رسمي أو A2R_SIGN_SECRET)
         env:
           A2R_SIGN_SECRET: ${{ secrets.A2R_SIGN_SECRET }}
+          A2R_KEYSTORE_BASE64: ${{ secrets.A2R_KEYSTORE_BASE64 }}
+          A2R_KEYSTORE_PASSWORD: ${{ secrets.A2R_KEYSTORE_PASSWORD }}
+          A2R_KEY_ALIAS: ${{ secrets.A2R_KEY_ALIAS }}
+          A2R_KEY_PASSWORD: ${{ secrets.A2R_KEY_PASSWORD }}
+          IS_RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
         run: |
+          if [ -n "$A2R_KEYSTORE_BASE64" ] && [ -n "$A2R_KEYSTORE_PASSWORD" ] && [ -n "$A2R_KEY_ALIAS" ]; then
+            KS_DIR="$RUNNER_TEMP/a2rks"
+            mkdir -p "$KS_DIR"
+            chmod 700 "$KS_DIR"
+            printf '%s' "$A2R_KEYSTORE_BASE64" | base64 -d > "$KS_DIR/release.keystore"
+            KEY_PW="${A2R_KEY_PASSWORD:-$A2R_KEYSTORE_PASSWORD}"
+            FP=$(keytool -list -v -keystore "$KS_DIR/release.keystore" -storepass "$A2R_KEYSTORE_PASSWORD" -alias "$A2R_KEY_ALIAS" 2>/dev/null | grep -m1 'SHA256:' | awk '{print $2}' || true)
+            echo "A2R_KS=$KS_DIR/release.keystore" >> "$GITHUB_ENV"
+            echo "A2R_KS_PW=$A2R_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "A2R_KEY_ALIAS_ENV=$A2R_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "A2R_KEY_PW=$KEY_PW" >> "$GITHUB_ENV"
+            echo "A2R_CERT_FP=$FP" >> "$GITHUB_ENV"
+            python3 - <<'PYKS'
+          import glob, re
+          f = glob.glob('android/app/build.gradle.kts')[0]
+          s = open(f, encoding='utf-8').read()
+          cfg = (
+              '    signingConfigs {\n'
+              '        create("a2r") {\n'
+              '            storeFile = file(System.getenv("A2R_KS"))\n'
+              '            storePassword = System.getenv("A2R_KS_PW")\n'
+              '            keyAlias = System.getenv("A2R_KEY_ALIAS_ENV")\n'
+              '            keyPassword = System.getenv("A2R_KEY_PW")\n'
+              '            enableV1Signing = true\n'
+              '            enableV2Signing = true\n'
+              '        }\n'
+              '    }\n\n')
+          assert s.count('    buildTypes {') == 1
+          s = s.replace('    buildTypes {', cfg + '    buildTypes {', 1)
+          s, n = re.subn(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)', 'signingConfig = signingConfigs.getByName("a2r")', s)
+          assert n == 1
+          open(f, 'w', encoding='utf-8').write(s)
+          PYKS
+            echo "### 🔏 التوقيع: Keystore رسمي — بصمة الشهادة: \`$FP\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ ${#A2R_SIGN_SECRET} -lt 12 ]; then
-            echo "::warning title=التوقيع::مفيش Secret اسمه A2R_SIGN_SECRET (أو أقصر من 12 حرف) — النسخة دي متوقعة بمفتاح مؤقت وهتتطلب مسح التطبيق القديم"
-            echo "### ⚠️ التوقيع: مفتاح مؤقت (ضيف Secret اسمه A2R_SIGN_SECRET علشان التوقيع يثبت)" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$IS_RELEASE_REF" = "true" ]; then
+              echo "::error title=التوقيع::مفيش مفتاح توقيع مضبوط (A2R_KEYSTORE_BASE64 أو A2R_SIGN_SECRET) — تم إيقاف نشر نسخة Release بمفتاح debug"
+              exit 1
+            fi
+            echo "::warning title=التوقيع::بناء تجريبي على فرع جانبي بمفتاح debug"
+            echo "### ⚠️ التوقيع: مفتاح debug (فرع تجريبي فقط)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           KS_DIR="$RUNNER_TEMP/a2rks"
@@ -2393,7 +2489,6 @@ jobs:
 
       - name: Install dependencies
         run: |
-          rm -f analysis_options.yaml
           flutter pub get
           echo "--- JNI deps (لازم تكون فاضية) ---"
           flutter pub deps --style=compact | grep -i "jni" || echo "no jni"
@@ -2442,17 +2537,23 @@ jobs:
             done
           fi
 
+      - name: Generate SHA256SUMS.txt
+        run: sha256sum A2R-Home.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+
       - name: Upload APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
           name: A2R-Home-1.0.${{ github.run_number }}
           path: |
             A2R-Home.apk
+            SHA256SUMS.txt
 
       - name: Publish to GitHub Releases
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: A2R Home v1.0.${{ github.run_number }}
           files: |
             A2R-Home.apk
+            SHA256SUMS.txt
