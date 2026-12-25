@@ -28630,35 +28630,236 @@ String pcDur(Duration d) {
 /// فيديو/صوت بيتبث كمبيوتر ← موبايل (بروكسي) ← ريسيفر من غير نسخ، والتوكن في هيدر البروكسي بس
 /// (الريسيفر بياخد رابط الموبايل المؤقت، مبيشوفش التوكن). الصورة بتنزل نسخة مؤقتة على الموبايل
 /// وبتروح بنفس سلّم/تحويل صور الموبايل اللي الريسيفر بيقبلها.
-/// اختيار شاشة تانية غير اللي شغالة (ريسيفر محفوظ تاني أو شاشة DLNA تانية).
-/// null = لغى. لو مفيش شاشة تانية بيقول كده صراحة.
+/// اختيار الريسيفر اللي هيشتغل عليه الكاست: أول ما تدوس «على الريسيفر»
+/// بتطلع قايمة الريسيفرات وبيتعمل بحث على اللي متصل دلوقتي (إعلانات
+/// الريسيفرات + فحص المحفوظين + شاشات DLNA)، والمتصل معلّم بالأخضر.
+/// اختيار نفس الريسيفر اللي شغال = يبدّل اللي عليه، واختيار ريسيفر
+/// تاني = يبعتله بفيديو مختلف واللي شغال يفضل زي ما هو.
+class CastTargetPick {
+  final DlnaDevice? dlna;
+  final StbSaved? stb;
+  final bool main; // ده الريسيفر الأساسي اللي الكاست العادي بيروحله
+  const CastTargetPick({this.dlna, this.stb, this.main = false});
+  String get ip => stb?.ip ?? dlna?.ip ?? '';
+  String get name => stb?.name ?? dlna?.name ?? 'الريسيفر';
+}
+
+bool castTargetIsMain(CastState cs, String ip) {
+  if (ip.isEmpty) return false;
+  if (cs.gm?.host == ip) return true;
+  if (cs.way == CastWay.dlna && cs.current?.ip == ip) return true;
+  if (cs.gm == null && Store.receiverIp == ip) return true;
+  return false;
+}
+
+Future<CastTargetPick?> pickCastReceiver(BuildContext context, {bool extraOnly = false}) =>
+    showDialog<CastTargetPick>(context: context, builder: (_) => _CastReceiverPicker(extraOnly: extraOnly));
+
+/// اختيار شاشة تانية غير اللي شغالة (نفس القايمة والبحث، من غير الأساسي).
+/// null = لغى.
 Future<({DlnaDevice? dlna, StbSaved? stb})?> pickExtraCastTarget(BuildContext context) async {
+  final t = await pickCastReceiver(context, extraOnly: true);
+  if (t == null) return null;
+  return (dlna: t.dlna, stb: t.stb);
+}
+
+class _CastReceiverPicker extends StatefulWidget {
+  final bool extraOnly;
+  const _CastReceiverPicker({required this.extraOnly});
+  @override
+  State<_CastReceiverPicker> createState() => _CastReceiverPickerState();
+}
+
+class _CastReceiverPickerState extends State<_CastReceiverPicker> {
   final cs = CastState.I;
-  if (cs.devices.isEmpty) await cs.discover();
-  if (!context.mounted) return null;
-  final curIp = cs.gm?.host ?? cs.current?.ip;
-  final stbs = StbBook.all.where((x) => x.ip.isNotEmpty && x.ip != curIp).toList();
-  final stbIps = stbs.map((x) => x.ip).toSet();
-  final screens = cs.devices.where((d) => d.ip != curIp && !stbIps.contains(d.ip)).toList();
-  if (stbs.isEmpty && screens.isEmpty) {
-    toast(context, 'مفيش شاشة تانية ظاهرة — اتصل بالريسيفر التاني مرة من تبويب الريسيفر علشان يتحفظ، أو دوّر على الشاشات من تبويب الكاست');
-    return null;
+  bool _searching = true;
+  bool _dlnaSearched = false;
+  Map<String, StbInfo> _found = {}; // ريسيفرات أعلنت عن نفسها دلوقتي (متصلة)
+  final Set<String> _probedOk = {}; // محفوظين ردّوا على الفحص (متصلين)
+
+  @override
+  void initState() {
+    super.initState();
+    _search();
   }
-  return showDialog<({DlnaDevice? dlna, StbSaved? stb})>(
-    context: context,
-    builder: (d) => SimpleDialog(title: const Text('ابعت لشاشة تانية (اللي شغال يفضل زي ما هو)'), children: [
-      for (final x in stbs)
-        SimpleDialogOption(
-          onPressed: () => Navigator.pop(d, (dlna: null, stb: x)),
-          child: ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: Text(x.name), subtitle: Text(x.ip, textDirection: TextDirection.ltr)),
-        ),
-      for (final x in screens)
-        SimpleDialogOption(
-          onPressed: () => Navigator.pop(d, (dlna: x, stb: null)),
-          child: ListTile(leading: const Icon(Icons.tv_rounded, color: kGold), title: Text(x.name), subtitle: Text(x.ip, textDirection: TextDirection.ltr)),
-        ),
-    ]),
-  );
+
+  Future<void> _search() async {
+    if (mounted) setState(() => _searching = true);
+    final jobs = <Future<void>>[
+      // بحث الريسيفرات المتصلة: بنسمع إعلاناتهم على الشبكة
+      discoverReceivers(wait: const Duration(seconds: 6)).then((m) {
+        _found = m;
+        for (final e in m.entries) {
+          if (e.value.model.isNotEmpty) unawaited(KnownStb.put(e.key, e.value.model));
+        }
+        if (mounted) setState(() {});
+      }).catchError((_) {}),
+      // وشاشات DLNA
+      cs.discover().then((_) {
+        _dlnaSearched = true;
+        if (mounted) setState(() {});
+      }).catchError((_) {}),
+      // والمحفوظين بنفحصهم واحد واحد (الإعلان ممكن يتأخر)
+      Future(() async {
+        final ips = <String>{
+          for (final x in StbBook.all) if (x.ip.isNotEmpty) x.ip,
+          if (Store.receiverIp != null && Store.receiverIp!.isNotEmpty) Store.receiverIp!,
+        };
+        await Future.wait([
+          for (final ip in ips)
+            stbProbe(ip).then((ok) {
+              if (ok) _probedOk.add(ip);
+              if (mounted) setState(() {});
+            }).catchError((_) {}),
+        ]);
+      }),
+    ];
+    await Future.wait(jobs);
+    if (mounted) setState(() => _searching = false);
+    AppLog.add('CAST', 'بحث الريسيفرات: لقيت ${_found.length} معلن، ${_probedOk.length} محفوظ بيرد، ${cs.devices.length} شاشة DLNA');
+  }
+
+  Future<void> _pick(StbSaved? stb, DlnaDevice? dlna, StbInfo? info) async {
+    var s = stb;
+    if (info != null) {
+      // ريسيفر ظهر في البحث: يتحفظ (أو يتحدّث عنوانه لو اتغيّر) علشان يفضل ظاهر بعد كده
+      final ip = info.ip.isNotEmpty ? info.ip : (s?.ip ?? '');
+      if (ip.isNotEmpty) s = await StbBook.upsert(ip, info.serial, info.model);
+    }
+    if (!mounted) return;
+    final ip = s?.ip ?? dlna?.ip ?? '';
+    Navigator.pop(context, CastTargetPick(dlna: s == null ? dlna : null, stb: s, main: castTargetIsMain(cs, ip)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mainIp = cs.gm?.host ?? cs.current?.ip ?? Store.receiverIp ?? '';
+    final playingNow = cs.playing >= 0 &&
+        cs.playing < cs.queue.length &&
+        (cs.state == 'PLAYING' || cs.state == 'PAUSED_PLAYBACK' || cs.castKeepAlive);
+    final extraIps = cs.extras.map((e) => e.targetIp).toSet();
+    // دمج: المحفوظين + اللي ظهروا في البحث + شاشات DLNA، من غير تكرار بالعنوان
+    final rows = <({String name, String ip, StbSaved? stb, DlnaDevice? dlna, StbInfo? info, bool online})>[];
+    final seen = <String>{};
+    void addRow(String name, String ip, StbSaved? stb, DlnaDevice? dlna, StbInfo? info, bool online) {
+      if (ip.isEmpty || seen.contains(ip)) return;
+      if (widget.extraOnly && castTargetIsMain(cs, ip)) return;
+      seen.add(ip);
+      rows.add((name: name, ip: ip, stb: stb, dlna: dlna, info: info, online: online));
+    }
+
+    for (final x in StbBook.all) {
+      // المحفوظ ممكن عنوانه اتغيّر: لو ظهر في البحث بنفس الـS/N ناخد عنوانه الجديد
+      final info = _found.values.where((i) => x.sn.isNotEmpty && i.serial == x.sn).firstOrNull ??
+          (x.ip.isNotEmpty ? _found[x.ip] : null);
+      final ip = info != null && info.ip.isNotEmpty ? info.ip : x.ip;
+      addRow(x.name, ip, x, null, info, info != null || _probedOk.contains(ip) || cs.gm?.host == ip);
+    }
+    for (final e in _found.entries) {
+      final ip = e.value.ip.isNotEmpty ? e.value.ip : e.key;
+      addRow(e.value.model.isNotEmpty ? e.value.model : 'ريسيفر', ip, null, null, e.value, true);
+    }
+    for (final d in cs.devices) {
+      // الشاشة المختارة حاليًا بتتحط في القايمة حتى لو البحث ملقاهاش،
+      // فمبنحسبهاش «متصلة» من DLNA لوحدها
+      final online = _dlnaSearched && d.ip != cs.current?.ip;
+      addRow(d.name, d.ip, null, d, null, online || _found.containsKey(d.ip) || _probedOk.contains(d.ip));
+    }
+    if (mainIp.isNotEmpty) {
+      addRow(StbBook.byIp(mainIp)?.name ?? 'الريسيفر الأساسي', mainIp, StbBook.byIp(mainIp), null, _found[mainIp],
+          cs.gm != null || _found.containsKey(mainIp) || _probedOk.contains(mainIp));
+    }
+    // المتصل الأول، وبعده الأساسي، وبعده الباقي
+    rows.sort((a, b) {
+      int rank(({String name, String ip, StbSaved? stb, DlnaDevice? dlna, StbInfo? info, bool online}) r) =>
+          r.online ? 0 : (castTargetIsMain(cs, r.ip) ? 1 : 2);
+      return rank(a).compareTo(rank(b));
+    });
+    return AlertDialog(
+      title: Text(widget.extraOnly ? 'ابعت لشاشة تانية' : 'يشتغل على أنهي ريسيفر؟'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            if (_searching) ...[
+              const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: kGold)),
+              const SizedBox(width: 8),
+            ],
+            Expanded(
+              child: Text(
+                _searching ? 'بدوّر على الريسيفرات المتصلة…' : 'المتصل معلّم بالأخضر',
+                style: const TextStyle(fontSize: 12, color: kMuted),
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.refresh_rounded, size: 20),
+              tooltip: 'دوّر تاني',
+              onPressed: _searching ? null : _search,
+            ),
+          ]),
+          if (playingNow && !widget.extraOnly)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 6),
+              child: Text('في فيديو شغال: اختيار نفس الريسيفر يبدّله، واختيار ريسيفر تاني يبعتله بفيديو مختلف واللي شغال يفضل زي ما هو.',
+                  style: TextStyle(fontSize: 12, color: kGold)),
+            ),
+          Flexible(
+            child: rows.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Text(
+                      _searching
+                          ? 'لسه بدوّر…'
+                          : 'مفيش ريسيفرات ظاهرة — اتأكد إن الريسيفر شغال وعلى نفس الواي فاي، ودوس «دوّر تاني».',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  )
+                : ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final r in rows)
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(r.dlna != null && r.stb == null && r.info == null ? Icons.tv_rounded : Icons.satellite_alt_rounded,
+                              color: kGold),
+                          title: Text(r.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            [
+                              r.ip,
+                              if (cs.gm?.host == r.ip)
+                                'متصل دلوقتي ✓'
+                              else if (r.online)
+                                'متصل على الشبكة ✓'
+                              else if (_searching)
+                                'بدوّر عليه…'
+                              else
+                                'محفوظ — مش ظاهر دلوقتي',
+                              if (castTargetIsMain(cs, r.ip)) 'الأساسي',
+                              if (playingNow && castTargetIsMain(cs, r.ip)) 'شغال عليه اللي بيتعرض',
+                              if (extraIps.contains(r.ip)) 'شغال عليه فيديو تاني',
+                            ].join(' • '),
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          trailing: Container(
+                            width: 10,
+                            height: 10,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: r.online || cs.gm?.host == r.ip ? Colors.greenAccent : Colors.white24,
+                            ),
+                          ),
+                          onTap: () => _pick(r.stb, r.dlna, r.info),
+                        ),
+                    ],
+                  ),
+          ),
+        ]),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
+      ],
+    );
+  }
 }
 
 Future<void> pcCastToReceiver(BuildContext context, PcClient pc, String path, String name) async {
@@ -28666,35 +28867,29 @@ Future<void> pcCastToReceiver(BuildContext context, PcClient pc, String path, St
   final nav = Navigator.of(context);
   void say(String m) => messenger.showSnackBar(SnackBar(content: Text(m)));
   final cs = CastState.I;
-  // في حاجة شغالة؟ يختار: يبدّلها على نفس الريسيفر، ولا يبعت لشاشة تانية بفيديو مختلف
-  final playingNow = cs.playing >= 0 && cs.playing < cs.queue.length && (cs.state == 'PLAYING' || cs.state == 'PAUSED_PLAYBACK' || cs.castKeepAlive);
-  if (playingNow && !pcIsImage(name)) {
-    final how = await showDialog<int>(
-      context: context,
-      builder: (d) => SimpleDialog(title: const Text('في فيديو شغال على الريسيفر'), children: [
-        SimpleDialogOption(onPressed: () => Navigator.pop(d, 1), child: const Text('ابعت لشاشة تانية — اللي شغال يفضل زي ما هو')),
-        SimpleDialogOption(onPressed: () => Navigator.pop(d, 0), child: const Text('بدّل اللي شغال على نفس الريسيفر')),
-      ]),
-    );
-    if (how == null) return;
-    if (how == 1) {
-      final t = await pickExtraCastTarget(context);
-      if (t == null) return;
-      try {
-        say('ببعت للشاشة التانية…');
-        await cs.castExtra(
-          QueueItem(name, pc.streamUrl(path), secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true),
-          dlna: t.dlna, stb: t.stb);
-      } catch (e) {
-        say('مقدرتش أعرض على الشاشة التانية: ${castErrorAr(e)}');
-        return;
-      }
-      nav.pop();
-      kGoTab.value = null;
-      kGoTab.value = 1;
-      say('اتبعت للشاشة التانية — التحكم من تبويب الكاست');
+  // أول ما تدوس «على الريسيفر»: قايمة الريسيفرات + بحث على المتصل، وانت تختار
+  final t = await pickCastReceiver(context);
+  if (t == null) return;
+  if (!t.main) {
+    // ريسيفر/شاشة تانية: فيديو مختلف واللي شغال على الأساسي يفضل زي ما هو
+    if (pcIsImage(name)) {
+      say('الصورة لشاشة تانية لسه مش مدعومة — اختار الريسيفر الأساسي للصورة');
       return;
     }
+    try {
+      say('ببعت لـ ${t.name}…');
+      await cs.castExtra(
+        QueueItem(name, pc.streamUrl(path), secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true),
+        dlna: t.dlna, stb: t.stb);
+    } catch (e) {
+      say('مقدرتش أعرض على ${t.name}: ${castErrorAr(e)}');
+      return;
+    }
+    nav.pop();
+    kGoTab.value = null;
+    kGoTab.value = 1;
+    say('اتبعت لـ ${t.name} — التحكم من تبويب الكاست');
+    return;
   }
   try {
     if (cs.current == null && cs.gm == null) await cs.discover(); // اختار الريسيفر لو لسه متختارش
