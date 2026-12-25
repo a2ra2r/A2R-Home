@@ -3322,6 +3322,53 @@ class CastState extends ChangeNotifier {
   /// كمّلنا الفيديو من الثانية دي (علشان زرار «من الأول»)
   int? resumedFrom;
   DateTime _lastSave = DateTime(2000);
+  bool _askingResume = false;
+
+  bool _isVideoItem(QueueItem q) {
+    final mime = q.mime ?? (q.file != null ? mimeOf(q.file!.path) : pfMimeOf(q.title));
+    if (mime.startsWith('video')) return true;
+    if (mime.startsWith('image') || mime.startsWith('audio')) return false;
+    final ext = extOf(q.title) ?? extOf(q.url);
+    return ext == null || const {'mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'm4v', '3gp', 'mpg', 'mpeg', 'wmv', 'flv'}.contains(ext);
+  }
+
+  /// فيديو اتبعت للريسيفر قبل كده ووقف: أحمد يختار بنفسه يبدأ من جديد
+  /// ولا يستكمل من مكان ما وقف. بيرجع مكان الاستكمال، أو 0 للبدء من
+  /// جديد، أو null لو لغى (ساعتها ما يتبعتش حاجة خالص).
+  Future<int?> _askResumeChoice(QueueItem q) async {
+    final saved = ResumeStore.get(ResumeStore.keyOf(q)) ?? 0;
+    if (saved < 30 || !_isVideoItem(q)) return saved;
+    final ctx = kNavKey.currentContext;
+    if (ctx == null || _askingResume) return saved;
+    _askingResume = true;
+    try {
+      final choice = await showDialog<bool>(
+        context: ctx,
+        builder: (d) => AlertDialog(
+          title: const Text('الفيديو ده وقف قبل كده'),
+          content: Text('"${q.title}"\n\nوقفت عند ${fmtHms(Duration(seconds: saved))}. تحب تبدأ من جديد ولا تستكمل من مكان ما وقفت؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(d), child: const Text('إلغاء')),
+            OutlinedButton.icon(
+              onPressed: () => Navigator.pop(d, false),
+              icon: const Icon(Icons.restart_alt_rounded, size: 18),
+              label: const Text('ابدأ من جديد'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(d, true),
+              icon: const Icon(Icons.play_arrow_rounded, size: 18),
+              label: const Text('استكمل'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null) return null;
+      AppLog.add('CAST', choice ? 'اختيار أحمد: استكمال من ${fmtHms(Duration(seconds: saved))}' : 'اختيار أحمد: البدء من جديد');
+      return choice ? saved : 0;
+    } finally {
+      _askingResume = false;
+    }
+  }
 
   void _saveResume({bool force = false}) {
     if (playing < 0 || playing >= queue.length) return;
@@ -3367,17 +3414,22 @@ class CastState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _maybeResume(int i) async {
+  Future<void> _maybeResume(int i, int resumeTarget) async {
     if (i < 0 || i >= queue.length) return;
-    final saved = ResumeStore.get(ResumeStore.keyOf(queue[i]));
-    if (saved == null || saved < 30) return;
+    if (resumeTarget == 0) {
+      // اختار يبدأ من جديد والفيديو بدأ فعلًا: مكان الوقوف القديم يتمسح
+      await ResumeStore.put(ResumeStore.keyOf(queue[i]), Duration.zero, dur);
+      return;
+    }
+    final saved = resumeTarget;
+    if (saved < 30) return;
     // الريسيفر ممكن يرفض التقديم وهو لسه بيجهّز: نعيد المحاولة ونتأكد
     // من الموضع الفعلي بدل ما نقول كمّلنا وهو لسه في الأول
     for (var k = 0; k < 5; k++) {
       if (i != playing) return;
       if (pos.inSeconds >= saved - 20) {
         resumedFrom = saved;
-        _note('كمّلت من ${fmtHms(Duration(seconds: saved))} (زي آخر مرة) — «من الأول» لو عايز تبدأ من الأول');
+        _note('كمّلت من ${fmtHms(Duration(seconds: saved))} — «من الأول» لو عايز تبدأ من الأول');
         return;
       }
       try {
@@ -3390,7 +3442,7 @@ class CastState extends ChangeNotifier {
     }
     if (pos.inSeconds >= saved - 20) {
       resumedFrom = saved;
-      _note('كمّلت من ${fmtHms(Duration(seconds: saved))} (زي آخر مرة) — «من الأول» لو عايز تبدأ من الأول');
+      _note('كمّلت من ${fmtHms(Duration(seconds: saved))} — «من الأول» لو عايز تبدأ من الأول');
     } else {
       AppLog.add('CAST', 'resume: الريسيفر ما قبلش التقديم لـ ${fmtHms(Duration(seconds: saved))} (الموضع ${fmtHms(pos)})');
       _note('معرفتش أكمّل من مكان ما وقفت (${fmtHms(Duration(seconds: saved))}) — الريسيفر ما قبلش التقديم، قدّم بنفسك من الشريط');
@@ -3481,8 +3533,16 @@ class CastState extends ChangeNotifier {
     return q.url;
   }
 
-  Future<void> playIndex(int i) async {
-    if (i < 0 || i >= queue.length) return;
+  Future<bool> playIndex(int i, {bool askResume = true, int? resumeTarget}) async {
+    if (i < 0 || i >= queue.length) return false;
+    if (resumeTarget == null) {
+      if (askResume) {
+        resumeTarget = await _askResumeChoice(queue[i]);
+        if (resumeTarget == null) return false; // لغى: ما يتبعتش حاجة
+      } else {
+        resumeTarget = ResumeStore.get(ResumeStore.keyOf(queue[i])) ?? 0;
+      }
+    }
     if (way == CastWay.dlna && client == null) {
       // مفيش تبديل تلقائي للطريقة التانية: أحمد يختار الشاشة أو يبدّل بنفسه
       throw StateError(gm != null
@@ -3520,7 +3580,7 @@ class CastState extends ChangeNotifier {
       final img = q.file != null && isImagePath(q.file!.path) ? await prepareCastImage(q.file!) : null;
       if (img != null) {
         await _castImage(img, q.title, my);
-        return;
+        return true;
       }
       // الطريقة اللي أحمد مختارها هي اللي تشتغل: القديمة G-MScreen افتراضي،
       // والجديدة DLNA بديل يبدّل بيه يدوي — مفيش تبديل تلقائي بينهم.
@@ -3529,7 +3589,7 @@ class CastState extends ChangeNotifier {
       var castFile = q.file;
       if (q.file != null && mimeOf(q.file!.path).startsWith('video')) {
         castFile = await prepareCastVideo(q.file!, _note, downscale: downscaleVideo, rotate: rotateVideo);
-        if (my != _seq) return;
+        if (my != _seq) return false;
       }
       final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.allHeaders);
       final url = await _urlFor(q, castFile);
@@ -3544,7 +3604,8 @@ class CastState extends ChangeNotifier {
       _mainKeepStart(q);
       _note('اتبعت للشاشة — مستني يبدأ…');
       if (!q.noHistory) unawaited(CastHistory.add(q));
-      _watchStart(my, i);
+      _watchStart(my, i, resumeTarget);
+      return true;
     } catch (e) {
       AppLog.add('CAST', 'play ✗ $e');
       // زي Web Video Caster: لو الرابط المباشر اترفض نجرب عبر الموبايل
@@ -3552,7 +3613,7 @@ class CastState extends ChangeNotifier {
         _note('الشاشة رفضت الرابط المباشر — بجرب عبر الموبايل…');
         q.viaPhone = true;
         busy = false;
-        return playIndex(i);
+        return playIndex(i, askResume: false, resumeTarget: resumeTarget);
       }
       if (way == CastWay.dlna && gmPossible && my == _seq) {
         _note('الـDLNA فشل — بدّل لـ G-MScreen من «متقدم» لو حبيت');
@@ -3620,7 +3681,7 @@ class CastState extends ChangeNotifier {
       return;
     }
     if (next != null) {
-      await playIndex(next);
+      await playIndex(next, askResume: false, resumeTarget: next == playing ? 0 : null);
     } else {
       _mainKeepStop();
     }
@@ -3728,7 +3789,7 @@ class CastState extends ChangeNotifier {
   }
 
   /// لو الشاشة مبدأتش خلال 12 ثانية والرابط مباشر → نعيده عبر الموبايل
-  void _watchStart(int my, int i) {
+  void _watchStart(int my, int i, int resumeTarget) {
     Future(() async {
       for (var k = 0; k < 6; k++) {
         await Future.delayed(const Duration(seconds: 2));
@@ -3736,7 +3797,7 @@ class CastState extends ChangeNotifier {
         await poll();
         if (state == 'PLAYING' || state == 'PAUSED_PLAYBACK' || pos > Duration.zero) {
           _note('شغال ✓');
-          await _maybeResume(i);
+          await _maybeResume(i, resumeTarget);
           return;
         }
       }
@@ -3746,7 +3807,7 @@ class CastState extends ChangeNotifier {
         _note('الشاشة مبدأتش — بعيد المحاولة عبر الموبايل…');
         q.viaPhone = true;
         try {
-          await playIndex(i);
+          await playIndex(i, askResume: false, resumeTarget: resumeTarget);
         } catch (_) {}
       } else if (way == CastWay.gm && q.file != null) {
         // مفيش تبديل تلقائي: أحمد يبدّل لـ DLNA بنفسه من «متقدم» لو حب
@@ -3759,10 +3820,12 @@ class CastState extends ChangeNotifier {
 
   /// ابعت فيديو/صوت لشاشة تانية (ريسيفر تاني بطريقة G-MScreen أو شاشة DLNA)
   /// من غير ما اللي شغال دلوقتي يقف أو يتبدّل.
-  Future<void> castExtra(QueueItem q, {DlnaDevice? dlna, StbSaved? stb}) async {
+  Future<bool> castExtra(QueueItem q, {DlnaDevice? dlna, StbSaved? stb}) async {
     final targetIp = stb?.ip ?? dlna?.ip;
     if (targetIp == null || targetIp.isEmpty) throw StateError('اختار الشاشة التانية الأول');
     if (q.file != null && isImagePath(q.file!.path)) throw StateError('الصورة للشاشة التانية لسه مش مدعومة — الفيديو والصوت بس');
+    final resumeTarget = await _askResumeChoice(q);
+    if (resumeTarget == null) return false; // لغى: اللي شغال يفضل زي ما هو وما يتبعتش حاجة
     if (extras.any((e) => e.targetIp == targetIp)) await stopExtra(extras.indexWhere((e) => e.targetIp == targetIp));
     var castFile = q.file;
     if (q.file != null && mimeOf(q.file!.path).startsWith('video')) {
@@ -3784,7 +3847,7 @@ class CastState extends ChangeNotifier {
       ..media = gmMediaTypeFor(mime)
       ..dlna = dlna
       ..resumeKey = ResumeStore.keyOf(q)
-      ..resumeTarget = ResumeStore.get(ResumeStore.keyOf(q)) ?? 0;
+      ..resumeTarget = resumeTarget;
     // علشان نعرف الريسيفر طلب الملف فعلًا ولا لأ (مش ادعاء نجاح وخلاص)
     final fetchId = MediaServer.idOfUrl(url);
     if (fetchId != null) {
@@ -3814,6 +3877,7 @@ class CastState extends ChangeNotifier {
     _note('اتبعت "${q.title}" لـ ${ex.targetName} — اللي شغال زي ما هو');
     notifyListeners();
     _watchExtra(ex, fetchId);
+    return true;
   }
 
   /// الشاشة التانية طلبت الملف فعلًا؟ لو مطلبتوش خلال ثواني نعيد أمر
@@ -3868,6 +3932,10 @@ class CastState extends ChangeNotifier {
 
   /// الشاشة التانية تكمّل من مكان ما وقف الفيديو آخر مرة (زي الأساسي)
   Future<void> _extraResume(ExtraCast ex) async {
+    if (ex.resumeTarget == 0) {
+      await ResumeStore.put(ex.resumeKey, Duration.zero, ex.dur);
+      return;
+    }
     if (ex.resumeTarget < 30) return;
     ex.resumeTries++;
     try {
@@ -3876,7 +3944,7 @@ class CastState extends ChangeNotifier {
       } else if (ex.dlna != null) {
         await DlnaClient(ex.dlna!).seek(Duration(seconds: ex.resumeTarget));
       }
-      if (ex.resumeTries == 1) _note('كمّلت "${ex.title}" على ${ex.targetName} من ${fmtHms(Duration(seconds: ex.resumeTarget))} (زي آخر مرة)');
+      if (ex.resumeTries == 1) _note('كمّلت "${ex.title}" على ${ex.targetName} من ${fmtHms(Duration(seconds: ex.resumeTarget))}');
     } catch (e) {
       AppLog.add('CAST', 'شاشة تانية resume seek ✗ $e');
     }
@@ -3941,10 +4009,11 @@ class CastState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> add(QueueItem q, {bool playNow = true}) async {
+  Future<bool> add(QueueItem q, {bool playNow = true}) async {
     queue.add(q);
     notifyListeners();
-    if (playNow) await playIndex(queue.length - 1);
+    if (playNow) return playIndex(queue.length - 1);
+    return true;
   }
 
   // ---- أزرار التحكم (نفس الأزرار للطريقتين) ----
@@ -3967,7 +4036,7 @@ class CastState extends ChangeNotifier {
     _recovering = true;
     try {
       _note('الكاست وقف على الريسيفر — بعيد إرسال الفيلم وهيكمّل من ${fmtHms(at)}…');
-      await playIndex(i);
+      await playIndex(i, askResume: false, resumeTarget: at.inSeconds);
       for (var k = 0; k < 8; k++) {
         await Future.delayed(const Duration(seconds: 1));
         await poll();
@@ -4803,9 +4872,9 @@ class _BrowserPageState extends State<BrowserPage> {
     await web.runJavaScript("document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}})").catchError((_) {});
     final name = title.replaceAll(RegExp(r'\s*-\s*YouTube\s*$'), '');
     try {
-      await CastState.I.add(QueueItem('${name.isEmpty ? 'YouTube' : name} (${pick.label})', pick.url,
+      final sent = await CastState.I.add(QueueItem('${name.isEmpty ? 'YouTube' : name} (${pick.label})', pick.url,
           mime: pick.mime, headers: {'User-Agent': kChromeUa, 'Referer': 'https://www.youtube.com/', 'Origin': 'https://www.youtube.com'}));
-      if (mounted) toast(context, 'اتبعت للشاشة — ${pick.label}');
+      if (mounted) toast(context, sent ? 'اتبعت للشاشة — ${pick.label}' : 'لغيت الإرسال');
     } catch (e) {
       if (mounted) toast(context, '$e');
     }
@@ -4928,8 +4997,8 @@ class _BrowserPageState extends State<BrowserPage> {
   Future<void> cast(String u) async {
     final name = title.isNotEmpty ? title : (Uri.parse(u).pathSegments.lastOrNull ?? 'فيديو');
     try {
-      await CastState.I.add(QueueItem(name, u, headers: {if (url.startsWith('http')) 'Referer': url, 'User-Agent': kChromeUa}));
-      if (mounted) toast(context, 'اتبعت للشاشة');
+      final sent = await CastState.I.add(QueueItem(name, u, headers: {if (url.startsWith('http')) 'Referer': url, 'User-Agent': kChromeUa}));
+      if (mounted) toast(context, sent ? 'اتبعت للشاشة' : 'لغيت الإرسال');
     } catch (e) {
       if (mounted) toast(context, '$e');
     }
@@ -5246,8 +5315,8 @@ class _IptvPageState extends State<IptvPage> {
                 subtitle: Text(shown[i].group, style: const TextStyle(fontSize: 11)),
                 onTap: () async {
                   try {
-                    await CastState.I.add(QueueItem(shown[i].name, shown[i].url));
-                    if (context.mounted) toast(context, 'بيتشغل على الشاشة');
+                    final sent = await CastState.I.add(QueueItem(shown[i].name, shown[i].url));
+                    if (context.mounted) toast(context, sent ? 'بيتشغل على الشاشة' : 'لغيت الإرسال');
                   } catch (e) {
                     if (context.mounted) toast(context, '$e');
                   }
@@ -16700,8 +16769,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
   Future<void> _castFile(File f) async {
     final name = f.path.split('/').last;
     try {
-      await CastState.I.add(QueueItem(name, f.path, file: f));
-      if (mounted) toast(context, 'اتبعت للشاشة');
+      final sent = await CastState.I.add(QueueItem(name, f.path, file: f));
+      if (mounted) toast(context, sent ? 'اتبعت للشاشة' : 'لغيت الإرسال');
     } catch (e) {
       if (mounted) toast(context, '$e');
     }
@@ -29727,9 +29796,13 @@ Future<void> pcCastToReceiver(BuildContext context, PcClient pc, String path, St
     }
     try {
       say('ببعت لـ ${t.name}…');
-      await cs.castExtra(
+      final sent = await cs.castExtra(
         QueueItem(name, pc.streamUrl(path), secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true),
         dlna: t.dlna, stb: t.stb);
+      if (!sent) {
+        say('لغيت الإرسال');
+        return;
+      }
     } catch (e) {
       say('مقدرتش أعرض على ${t.name}: ${castErrorAr(e)}');
       return;
@@ -29740,21 +29813,26 @@ Future<void> pcCastToReceiver(BuildContext context, PcClient pc, String path, St
     say('اتبعت لـ ${t.name} — التحكم من تبويب الكاست');
     return;
   }
+  var sent = false;
   try {
     if (cs.current == null && cs.gm == null) await cs.discover(); // اختار الريسيفر لو لسه متختارش
     if (pcIsImage(name)) {
       say('بجهّز الصورة من الكمبيوتر…');
       final f = await _pcCastTempFile(pc, path, name);
       cs.queue.removeWhere((q) => q.file?.path == f.path);
-      await cs.add(QueueItem(name, f.path, file: f, noHistory: true));
+      sent = await cs.add(QueueItem(name, f.path, file: f, noHistory: true));
     } else {
       final url = pc.streamUrl(path);
       cs.queue.removeWhere((q) => q.file == null && q.url == url);
-      await cs.add(QueueItem(name, url, secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true));
+      sent = await cs.add(QueueItem(name, url, secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true));
     }
   } catch (e) {
     say('مقدرتش أعرض على الريسيفر: ${castErrorAr(e)}');
     return; // نفضل في الصفحة علشان يقدر يجرب تاني أو يتصل بالريسيفر الأول
+  }
+  if (!sent) {
+    say('لغيت الإرسال');
+    return;
   }
   // اتبعت: نقفل صفحة الموبايل ونروح لتبويب الكاست (التحكم وملحوظة الحالة هناك)
   nav.pop();
