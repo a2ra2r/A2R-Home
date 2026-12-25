@@ -3014,15 +3014,15 @@ class CastState extends ChangeNotifier {
   String? _targetIp() => way == CastWay.gm ? gm?.host : current?.ip;
 
   /// الرابط اللي الشاشة هتفتحه (مباشر أو عبر الموبايل)
-  Future<String> _urlFor(QueueItem q, [File? castFile, String? targetIp]) async {
+  Future<String> _urlFor(QueueItem q, [File? castFile, String? targetIp, String? urlName]) async {
     final ip = await phoneIpFor(targetIp ?? _targetIp());
     if (q.file != null) {
       if (ip == null) throw StateError('الموبايل لازم يكون على نفس الواي فاي بتاع الشاشة');
-      return MediaServer.I.share(castFile ?? q.file!, ip);
+      return MediaServer.I.share(castFile ?? q.file!, ip, nameOverride: urlName);
     }
     if (q.viaPhone) {
       if (ip == null) throw StateError('الموبايل لازم يكون على نفس الواي فاي بتاع الشاشة');
-      return MediaServer.I.proxy(q.url, {'User-Agent': kChromeUa, ...q.allHeaders}, ip, mime: q.mime ?? await probeMime(q.url, q.allHeaders), name: q.title);
+      return MediaServer.I.proxy(q.url, {'User-Agent': kChromeUa, ...q.allHeaders}, ip, mime: q.mime ?? await probeMime(q.url, q.allHeaders), name: urlName ?? q.title);
     }
     return q.url;
   }
@@ -3318,17 +3318,33 @@ class CastState extends ChangeNotifier {
     // الشاشة التانية بتاخد الرابط عبر الموبايل دايمًا (ملف كمبيوتر/موبايل/رابط بهيدرز)
     final qq = QueueItem(q.title, q.url, subtitle: q.subtitle, file: q.file, headers: q.headers,
         secretHeaders: q.secretHeaders, viaPhone: q.file == null, mime: q.mime, noHistory: true);
-    final url = await _urlFor(qq, castFile, targetIp);
+    // الريسيفر التاني (G-MScreen) في سجل 25/12 قبل أمر التشغيل بس مطلبش الملف
+    // خالص ولا مرة: اسم الرابط كان اسم الفيلم بمسافات ونقط. الريسيفرات دي
+    // بتتلكك في صيغة الرابط، فبنبعتله اسم بسيط ثابت بالامتداد بس.
+    // (شاشة DLNA بتاخد الاسم الحقيقي زي ما هو — شغالة بيه.)
+    final ext = extOf(q.title) ?? extOf(q.url) ?? 'mp4';
+    final urlName = stb != null ? 'video.$ext' : null;
+    final url = await _urlFor(qq, castFile, targetIp, urlName);
     final ex = ExtraCast(q.title, stb?.name ?? dlna!.name, targetIp)
       ..url = url
       ..media = gmMediaTypeFor(mime)
       ..dlna = dlna;
+    // علشان نعرف الريسيفر طلب الملف فعلًا ولا لأ (مش ادعاء نجاح وخلاص)
+    final fetchId = MediaServer.idOfUrl(url);
+    if (fetchId != null) {
+      MediaServer.I.fetched.remove(fetchId);
+      MediaServer.I.headed.remove(fetchId);
+    }
     if (stb != null) {
       // اتصال مستقل بالريسيفر التاني: ما يبقاش هو الاتصال الأساسي ولا يزاحم الأول
       final g = GmClient(stb.ip, secondary: true);
       await g.connect();
       ex.gm = g;
       try {
+        // الاتصال لسه فاتح حالًا: نسأل عن حالة الكاست الأول (تهيئة زي ما
+        // التطبيق الرسمي بيعمل لما يفتح شاشة الكاست) قبل أمر التشغيل
+        final info = await g.castInfo();
+        AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: حالة الكاست قبل الإرسال ${info?.stateName ?? 'مش معروف'}');
         await g.castSend(ex.media, 0, url);
       } catch (_) {
         await g.disconnect();
@@ -3341,6 +3357,55 @@ class CastState extends ChangeNotifier {
     _keepAcquire(q.title);
     _note('اتبعت "${q.title}" لـ ${ex.targetName} — اللي شغال زي ما هو');
     notifyListeners();
+    _watchExtra(ex, fetchId);
+  }
+
+  /// الشاشة التانية طلبت الملف فعلًا؟ لو مطلبتوش خلال ثواني نعيد أمر
+  /// التشغيل (وقف ثم تشغيل) مرة، ولو برضه مطلبتوش نقول كده صراحة
+  /// وننضّف بدل ما الكارت يفضل «شغال» وهو مش شغال.
+  void _watchExtra(ExtraCast ex, String? fetchId) {
+    if (fetchId == null) return;
+    Future(() async {
+      bool asked() => MediaServer.I.fetched.contains(fetchId);
+      for (var k = 0; k < 24; k++) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        if (!extras.contains(ex)) return; // اتوقف يدويًا
+        if (asked()) {
+          AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: طلبت الملف وبدأت ✓');
+          return;
+        }
+      }
+      if (!extras.contains(ex)) return;
+      AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: مطلبتش الملف — بعيد أمر التشغيل');
+      _note('${ex.targetName} لسه مطلبش الملف — بعيد المحاولة…');
+      try {
+        if (ex.gm != null) {
+          await ex.gm!.castSend(ex.media, 3, ex.url);
+          await Future.delayed(const Duration(milliseconds: 800));
+          final info = await ex.gm!.castInfo();
+          AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: الحالة قبل الإعادة ${info?.stateName ?? 'مش معروف'}');
+          await ex.gm!.castSend(ex.media, 0, ex.url);
+        } else if (ex.dlna != null) {
+          await DlnaClient(ex.dlna!).load(ex.url, ex.title);
+        }
+      } catch (e) {
+        AppLog.add('CAST', 'شاشة تانية إعادة الإرسال ✗ $e');
+      }
+      for (var k = 0; k < 24; k++) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        if (!extras.contains(ex)) return;
+        if (asked()) {
+          AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: طلبت الملف بعد الإعادة ✓');
+          _note('اشتغل على ${ex.targetName} ✓');
+          return;
+        }
+      }
+      if (!extras.contains(ex)) return;
+      AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: مطلبتش الملف بعد الإعادة كمان');
+      final i = extras.indexOf(ex);
+      if (i >= 0) await stopExtra(i);
+      _note('${ex.targetName} مطلبش الملف — ما اشتغلش عليه. جرّب تبعتهوله وهو الريسيفر الأساسي، أو ابعت السجل');
+    });
   }
 
   Future<void> stopExtra(int i) async {
@@ -20591,11 +20656,11 @@ class MediaServer {
     return Uri.encodeComponent(n.length > 60 ? n.substring(n.length - 60) : n);
   }
 
-  Future<String> share(File f, String phoneIp, {String? subtitleUrl}) async {
+  Future<String> share(File f, String phoneIp, {String? subtitleUrl, String? nameOverride}) async {
     final b = await _base(phoneIp);
     final id = _id('f:${f.path}', () => _Shared(file: f, mime: mimeOf(f.path), subtitleUrl: subtitleUrl));
     if (subtitleUrl != null) _items[id]!.subtitleUrl = subtitleUrl;
-    return '$b/f/$id/${_name(f.path)}';
+    return '$b/f/$id/${nameOverride == null ? _name(f.path) : _name(nameOverride)}';
   }
 
   /// صورة بطريقة إرسال معيّنة — رابط جديد لكل تجربة علشان نعرف التجربة دي بالذات اتطلبت ولا لأ
