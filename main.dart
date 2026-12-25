@@ -2870,6 +2870,13 @@ class CastState extends ChangeNotifier {
   // (إشعار + قفل يقظة + قفل واي فاي) طول ما في كاست شغال من الموبايل.
   int _keepRefs = 0;
   bool _mainKeep = false;
+  // الكاست وقع من على الريسيفر (401 على استعلام الحالة بعد ما كان شغال):
+  // زرار التشغيل وفتح التطبيق يعيدوا إرسال الفيلم ويكمّلوا من مكان الوقوف
+  int _pollFails = 0;
+  bool _castLost = false;
+  bool _recovering = false;
+  bool _autoRecovered = false;
+  DateTime _lastPollOk = DateTime.now();
   Timer? _pollT;
   bool _pollingBg = false;
   bool get castKeepAlive => _keepRefs > 0;
@@ -3045,6 +3052,9 @@ class CastState extends ChangeNotifier {
     }
     final my = ++_seq;
     playing = i;
+    _pollFails = 0;
+    _castLost = false;
+    _lastPollOk = DateTime.now();
     resumedFrom = null;
     pos = dur = Duration.zero;
     state = '';
@@ -3356,10 +3366,64 @@ class CastState extends ChangeNotifier {
   }
 
   // ---- أزرار التحكم (نفس الأزرار للطريقتين) ----
-  Future<void> play() async => way == CastWay.gm ? gm?.castSend(_gmMedia, 1, _gmUrl) : client?.play();
+  Future<void> play() async {
+    // الريسيفر فقد الفيلم (وقف بعد تجميد التطبيق): Play لوحده مش هيعمل حاجة،
+    // نعيد إرسال الفيلم ونكمّل من مكان الوقوف
+    if (_castLost) return recoverIfLost();
+    if (way == CastWay.gm) {
+      await gm?.castSend(_gmMedia, 1, _gmUrl);
+    } else {
+      await client?.play();
+    }
+  }
+
+  /// إعادة إرسال اللي كان شغال والتكملة من مكان الوقوف
+  Future<void> recoverIfLost() async {
+    if (_recovering || busy || playing < 0 || playing >= queue.length) return;
+    final at = pos;
+    final i = playing;
+    _recovering = true;
+    try {
+      _note('الكاست وقف على الريسيفر — بعيد إرسال الفيلم وهيكمّل من ${fmtHms(at)}…');
+      await playIndex(i);
+      for (var k = 0; k < 8; k++) {
+        await Future.delayed(const Duration(seconds: 1));
+        await poll();
+        if (state == 'PLAYING') break;
+      }
+      if (at > const Duration(seconds: 10)) {
+        try {
+          await seek(at);
+        } catch (e) {
+          AppLog.add('CAST', 'recover seek ✗ $e');
+        }
+      }
+      _castLost = false;
+      _pollFails = 0;
+      _note('رجع الكاست وكمّل من ${fmtHms(at)} ✓');
+    } catch (e) {
+      AppLog.add('CAST', 'recover ✗ $e');
+      _note('مقدرتش أرجّع الكاست: ${castErrorAr(e)} — دوس تشغيل تاني');
+      _castLost = true;
+    } finally {
+      _recovering = false;
+      notifyListeners();
+    }
+  }
+
+  /// رجوع للتطبيق والكاست كان شغال: لو الريسيفر فقد الفيلم نرجّعه لوحدنا
+  Future<void> onAppResumed() async {
+    if (playing < 0 || busy || _recovering) return;
+    if (state != 'PLAYING' && !_castLost) return;
+    await poll();
+    if (_pollFails > 0) _castLost = true;
+    if (_castLost && state == 'PLAYING') await recoverIfLost();
+  }
   Future<void> pause() async => way == CastWay.gm ? gm?.castSend(_gmMedia, 2, _gmUrl) : client?.pause();
   Future<void> stop() async {
     _seq++;
+    _castLost = false;
+    _pollFails = 0;
     _mainKeepStop();
     if (way == CastWay.gm) {
       await gm?.castSend(_gmMedia, 3, _gmUrl);
@@ -3391,7 +3455,11 @@ class CastState extends ChangeNotifier {
         final g = gm;
         if (g == null) return;
         final s = await g.castInfo();
-        if (s == null) return;
+        if (s == null) {
+          _pollFailed();
+          return;
+        }
+        _pollOk();
         final ended = state == 'PLAYING' && (s.state == 2 || s.mediaType == -1) && dur.inSeconds > 0 && (dur - pos).inSeconds < 8;
         pos = Duration(milliseconds: s.currentMs);
         dur = Duration(milliseconds: s.totalMs);
@@ -3405,6 +3473,7 @@ class CastState extends ChangeNotifier {
       final c = client;
       if (c == null) return;
       final s = await c.status();
+      _pollOk();
       final ended = state == 'PLAYING' && s.state == 'STOPPED' && dur.inSeconds > 0 && (dur - pos).inSeconds < 8;
       pos = s.pos;
       dur = s.dur;
@@ -3413,7 +3482,36 @@ class CastState extends ChangeNotifier {
       _saveResume();
       notifyListeners();
       if (ended) await _onEnded();
-    } catch (_) {}
+    } catch (_) {
+      _pollFailed();
+    }
+  }
+
+  void _pollOk() {
+    _pollFails = 0;
+    _castLost = false;
+    _autoRecovered = false;
+    _lastPollOk = DateTime.now();
+  }
+
+  void _pollFailed() {
+    if (playing < 0 || pos <= Duration.zero) return;
+    if (state != 'PLAYING' && state != 'PAUSED_PLAYBACK' && state != 'TRANSITIONING') return;
+    _pollFails++;
+    if (_pollFails < 2 || _castLost) return;
+    _castLost = true;
+    final gap = DateTime.now().difference(_lastPollOk);
+    AppLog.add('CAST', 'الكاست وقع من على الريسيفر (استعلام الحالة بيفشل، آخر رد سليم من ${gap.inSeconds} ثانية)');
+    // فجوة طويلة = التطبيق كان متجمّد في الخلفية والريسيفر وقف: نرجّع الكاست لوحدنا.
+    // فشل سريع والتطبيق صاحي ممكن يكون إيقاف من ريموت الريسيفر — ما نزاحموش،
+    // زرار التشغيل أو فتح التطبيق يرجّعوه.
+    if (gap > const Duration(seconds: 30) && state == 'PLAYING' && !_autoRecovered) {
+      _autoRecovered = true;
+      unawaited(recoverIfLost());
+    } else {
+      _note('الكاست وقف على الريسيفر — دوس تشغيل وهيكمّل من مكانه');
+    }
+    notifyListeners();
   }
 }
 
@@ -4733,6 +4831,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
     if (s == AppLifecycleState.paused) _wasConnected = connected || _wasConnected;
+    if (s == AppLifecycleState.resumed) unawaited(CastState.I.onAppResumed());
     if (s == AppLifecycleState.resumed && StbPrefs.autoReconnect && !busy && !connected && Store.receiverIp != null && (_wasConnected || gm != null)) {
       AppLog.add('STB', 'رجوع للتطبيق → بعيد الاتصال بالريسيفر');
       connect(Store.receiverIp!).then((_) {
@@ -20252,7 +20351,9 @@ class DlnaClient {
 
   Future<String> _call(String service, String url, String action, Map<String, String> args) async {
     final body = soapEnvelope(service, action, args);
-    AppLog.add('CAST', '→ ${dev.name} $action $url\n${_cut(body, 1800)}');
+    // استعلامات الحالة كل ثانيتين: ما تتكتبش في السجل (كانت مالية السجل آلاف السطور)
+    final quiet = action == 'GetPositionInfo' || action == 'GetTransportInfo';
+    if (!quiet) AppLog.add('CAST', '→ ${dev.name} $action $url\n${_cut(body, 1800)}');
     final r = await http
         .post(Uri.parse(url),
             headers: {
@@ -20263,7 +20364,9 @@ class DlnaClient {
             body: utf8.encode(body))
         .timeout(const Duration(seconds: 10));
     final txt = utf8.decode(r.bodyBytes, allowMalformed: true);
-    AppLog.add('CAST', '← $action ${r.statusCode} ${_cut(txt, 700)}');
+    if (!quiet || r.statusCode != 200) {
+      AppLog.add('CAST', '← $action ${r.statusCode}${quiet ? '' : ' ${_cut(txt, 700)}'}');
+    }
     if (r.statusCode != 200) throw SoapFault.parse(action, r.statusCode, txt);
     return txt;
   }
@@ -21345,6 +21448,7 @@ class GmClient extends ChangeNotifier {
     _s = s;
     s.setOption(SocketOption.tcpNoDelay, true);
     _loginWait = Completer<List<int>>();
+    s.done.catchError((_) {}); // خطأ القفل بيتلقط في onError تحت، من غير ما يطلع «خطأ مش متوقع»
     _sub = s.listen(_onData, onError: (e) {
       AppLog.add('STB', 'socket error $e');
       _lost();
@@ -26269,8 +26373,14 @@ class PhoneFilesServer {
     s.listen(_onUdp, onError: (e) {
       if (!_udpErrLogged) {
         _udpErrLogged = true; // مرة واحدة بس — الإعلان كل 5 ثواني ممكن يكرر نفس الغلطة (مفيش واي فاي مثلًا)
-        AppLog.add('PF', 'udp error $e');
+        AppLog.add('PF', 'udp error $e — بقفل السوكت وهيتعاد ربطه لوحده');
       }
+      // بعد تجميد التطبيق السوكت بيبقى ميت (Send failed): نقفله علشان
+      // النبضة تعيد ربطه من جديد بدل ما يفضل ميت على طول
+      if (identical(_udp, s)) _udp = null;
+      try {
+        s?.close();
+      } catch (_) {}
     });
     AppLog.add('PF', 'discovery udp on $kPfUdpPort');
     rev.value++;
