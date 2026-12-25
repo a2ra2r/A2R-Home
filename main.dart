@@ -2831,6 +2831,16 @@ enum CastWay { dlna, gm }
 
 const String kChromeUa = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36';
 
+/// كاست إضافي على شاشة تانية غير اللي شغالة دلوقتي (فيديو مختلف في نفس الوقت)
+class ExtraCast {
+  final String title, targetName, targetIp;
+  GmClient? gm;
+  DlnaDevice? dlna;
+  String url = '';
+  int media = 0;
+  ExtraCast(this.title, this.targetName, this.targetIp);
+}
+
 class CastState extends ChangeNotifier {
   CastState._();
   static final CastState I = CastState._();
@@ -2854,6 +2864,47 @@ class CastState extends ChangeNotifier {
   int _gmMedia = 0;
   String _gmUrl = '';
   int _seq = 0;
+  // الكاست اللي بيعدّي على الموبايل (ملف كمبيوتر/موبايل) لازم Home يفضل صاحي:
+  // من غير خدمة أمامية أندرويد بيجمّد التطبيق بعد شوية والريسيفر يقف،
+  // وفتح Home تاني كان بيصحّيه فيكمّل. بنعيد استخدام خدمة نقل الملفات نفسها
+  // (إشعار + قفل يقظة + قفل واي فاي) طول ما في كاست شغال من الموبايل.
+  int _keepRefs = 0;
+  bool _mainKeep = false;
+  Timer? _pollT;
+  bool _pollingBg = false;
+  bool get castKeepAlive => _keepRefs > 0;
+  void _keepAcquire(String title) {
+    _keepRefs++;
+    if (_keepRefs == 1) {
+      unawaited(TransferKeepAlive.start('الكاست شغال: $title'));
+      _pollT ??= Timer.periodic(const Duration(seconds: 5), (_) async {
+        if (_pollingBg || busy) return;
+        _pollingBg = true;
+        try { await poll(); } finally { _pollingBg = false; }
+      });
+    }
+  }
+  void _keepRelease() {
+    if (_keepRefs > 0) _keepRefs--;
+    if (_keepRefs == 0) {
+      _pollT?.cancel();
+      _pollT = null;
+      unawaited(TransferKeepAlive.stop());
+    }
+  }
+  void _mainKeepStart(QueueItem q) {
+    if (_mainKeep) return;
+    if (q.file == null && !q.viaPhone) return; // رابط مباشر: الريسيفر بيجيبه بنفسه
+    _mainKeep = true;
+    _keepAcquire(q.title);
+  }
+  void _mainKeepStop() {
+    if (!_mainKeep) return;
+    _mainKeep = false;
+    _keepRelease();
+  }
+  // شاشات تانية شغالة في نفس الوقت بفيديو مختلف (ريسيفر تاني/شاشة DLNA)
+  final List<ExtraCast> extras = [];
   /// كمّلنا الفيديو من الثانية دي (علشان زرار «من الأول»)
   int? resumedFrom;
   DateTime _lastSave = DateTime(2000);
@@ -2956,8 +3007,8 @@ class CastState extends ChangeNotifier {
   String? _targetIp() => way == CastWay.gm ? gm?.host : current?.ip;
 
   /// الرابط اللي الشاشة هتفتحه (مباشر أو عبر الموبايل)
-  Future<String> _urlFor(QueueItem q, [File? castFile]) async {
-    final ip = await phoneIpFor(_targetIp());
+  Future<String> _urlFor(QueueItem q, [File? castFile, String? targetIp]) async {
+    final ip = await phoneIpFor(targetIp ?? _targetIp());
     if (q.file != null) {
       if (ip == null) throw StateError('الموبايل لازم يكون على نفس الواي فاي بتاع الشاشة');
       return MediaServer.I.share(castFile ?? q.file!, ip);
@@ -3026,6 +3077,7 @@ class CastState extends ChangeNotifier {
       } else {
         await client!.load(url, q.title, subtitle: q.subtitle, mime: mime);
       }
+      _mainKeepStart(q);
       _note('اتبعت للشاشة — مستني يبدأ…');
       if (!q.noHistory) unawaited(CastHistory.add(q));
       _watchStart(my, i);
@@ -3041,6 +3093,7 @@ class CastState extends ChangeNotifier {
       if (way == CastWay.dlna && gmPossible && my == _seq) {
         _note('الـDLNA فشل — بدّل لـ G-MScreen من «متقدم» لو حبيت');
       }
+      _mainKeepStop();
       _note('مقدرتش أشغّل: ${castErrorAr(e)}');
       rethrow;
     } finally {
@@ -3102,7 +3155,11 @@ class CastState extends ChangeNotifier {
       } catch (_) {}
       return;
     }
-    if (next != null) await playIndex(next);
+    if (next != null) {
+      await playIndex(next);
+    } else {
+      _mainKeepStop();
+    }
   }
 
   /// عرض صورة واحدة (للعرض العادي وللـ Slideshow)
@@ -3236,6 +3293,62 @@ class CastState extends ChangeNotifier {
     });
   }
 
+  /// ابعت فيديو/صوت لشاشة تانية (ريسيفر تاني بطريقة G-MScreen أو شاشة DLNA)
+  /// من غير ما اللي شغال دلوقتي يقف أو يتبدّل.
+  Future<void> castExtra(QueueItem q, {DlnaDevice? dlna, StbSaved? stb}) async {
+    final targetIp = stb?.ip ?? dlna?.ip;
+    if (targetIp == null || targetIp.isEmpty) throw StateError('اختار الشاشة التانية الأول');
+    if (q.file != null && isImagePath(q.file!.path)) throw StateError('الصورة للشاشة التانية لسه مش مدعومة — الفيديو والصوت بس');
+    if (extras.any((e) => e.targetIp == targetIp)) await stopExtra(extras.indexWhere((e) => e.targetIp == targetIp));
+    var castFile = q.file;
+    if (q.file != null && mimeOf(q.file!.path).startsWith('video')) {
+      castFile = await prepareCastVideo(q.file!, _note, downscale: downscaleVideo, rotate: rotateVideo);
+    }
+    final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.allHeaders);
+    // الشاشة التانية بتاخد الرابط عبر الموبايل دايمًا (ملف كمبيوتر/موبايل/رابط بهيدرز)
+    final qq = QueueItem(q.title, q.url, subtitle: q.subtitle, file: q.file, headers: q.headers,
+        secretHeaders: q.secretHeaders, viaPhone: q.file == null, mime: q.mime, noHistory: true);
+    final url = await _urlFor(qq, castFile, targetIp);
+    final ex = ExtraCast(q.title, stb?.name ?? dlna!.name, targetIp)
+      ..url = url
+      ..media = gmMediaTypeFor(mime)
+      ..dlna = dlna;
+    if (stb != null) {
+      // اتصال مستقل بالريسيفر التاني: ما يبقاش هو الاتصال الأساسي ولا يزاحم الأول
+      final g = GmClient(stb.ip, secondary: true);
+      await g.connect();
+      ex.gm = g;
+      try {
+        await g.castSend(ex.media, 0, url);
+      } catch (_) {
+        await g.disconnect();
+        rethrow;
+      }
+    } else {
+      await DlnaClient(dlna!).load(url, q.title, subtitle: q.subtitle, mime: mime);
+    }
+    extras.add(ex);
+    _keepAcquire(q.title);
+    _note('اتبعت "${q.title}" لـ ${ex.targetName} — اللي شغال زي ما هو');
+    notifyListeners();
+  }
+
+  Future<void> stopExtra(int i) async {
+    if (i < 0 || i >= extras.length) return;
+    final ex = extras.removeAt(i);
+    try {
+      if (ex.gm != null) {
+        await ex.gm!.castSend(ex.media, 3, ex.url);
+        await ex.gm!.disconnect();
+      } else if (ex.dlna != null) {
+        await DlnaClient(ex.dlna!).stop();
+      }
+    } catch (_) {}
+    _keepRelease();
+    _note('وقفت العرض على ${ex.targetName}');
+    notifyListeners();
+  }
+
   Future<void> add(QueueItem q, {bool playNow = true}) async {
     queue.add(q);
     notifyListeners();
@@ -3247,6 +3360,7 @@ class CastState extends ChangeNotifier {
   Future<void> pause() async => way == CastWay.gm ? gm?.castSend(_gmMedia, 2, _gmUrl) : client?.pause();
   Future<void> stop() async {
     _seq++;
+    _mainKeepStop();
     if (way == CastWay.gm) {
       await gm?.castSend(_gmMedia, 3, _gmUrl);
     } else {
@@ -3282,6 +3396,7 @@ class CastState extends ChangeNotifier {
         pos = Duration(milliseconds: s.currentMs);
         dur = Duration(milliseconds: s.totalMs);
         state = s.mediaType == -1 ? 'NO_MEDIA_PRESENT' : s.stateName;
+        if (state == 'STOPPED' || state == 'NO_MEDIA_PRESENT') _mainKeepStop();
         _saveResume();
         notifyListeners();
         if (ended) await _onEnded();
@@ -3294,6 +3409,7 @@ class CastState extends ChangeNotifier {
       pos = s.pos;
       dur = s.dur;
       state = s.state;
+      if (state == 'STOPPED' || state == 'NO_MEDIA_PRESENT') _mainKeepStop();
       _saveResume();
       notifyListeners();
       if (ended) await _onEnded();
@@ -3565,6 +3681,23 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
           ),
         ),
         if (cs.playing >= 0 && cs.playing < cs.queue.length) _remote(),
+        if (cs.extras.isNotEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const Text('شاشات تانية شغالة', style: TextStyle(fontWeight: FontWeight.bold)),
+                for (var i = 0; i < cs.extras.length; i++)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.cast_connected_rounded, color: kGold),
+                    title: Text(cs.extras[i].title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text('على ${cs.extras[i].targetName}'),
+                    trailing: IconButton(icon: const Icon(Icons.stop_rounded), tooltip: 'وقف الشاشة دي', onPressed: () => _run(() => cs.stopExtra(i))),
+                  ),
+              ]),
+            ),
+          ),
         if (cs.queue.isNotEmpty) CastExtrasBar(cs: cs),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
@@ -3613,7 +3746,17 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                         toast(context, q.viaPhone ? 'هيتشغل عبر الموبايل (للروابط اللي محتاجة دخول/هيدرز)' : 'هيتشغل الرابط مباشرة');
                         setState(() {});
                       },
-                trailing: IconButton(
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  IconButton(
+                    icon: const Icon(Icons.cast_rounded, size: 20),
+                    tooltip: 'ابعت لشاشة تانية',
+                    onPressed: () async {
+                      final t = await pickExtraCastTarget(context);
+                      if (t == null) return;
+                      await _run(() => cs.castExtra(cs.queue[i], dlna: t.dlna, stb: t.stb));
+                    },
+                  ),
+                  IconButton(
                   icon: const Icon(Icons.close),
                   onPressed: () {
                     cs.queue.removeAt(i);
@@ -3621,7 +3764,8 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                     if (cs.playing > i) cs.playing--;
                     setState(() {});
                   },
-                ),
+                  ),
+                ]),
               ),
           ],
         ),
@@ -4592,7 +4736,8 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     if (s == AppLifecycleState.resumed && StbPrefs.autoReconnect && !busy && !connected && Store.receiverIp != null && (_wasConnected || gm != null)) {
       AppLog.add('STB', 'رجوع للتطبيق → بعيد الاتصال بالريسيفر');
       connect(Store.receiverIp!).then((_) {
-        if (connected && mounted) toast(context, 'رجعت اتصلت بالريسيفر ✓');
+        // وقت الكاست الاتصال بيرجع لوحده في صمت — الإشعار تحت كان بيضايق أحمد
+        if (connected && mounted && !CastState.I.castKeepAlive) toast(context, 'رجعت اتصلت بالريسيفر ✓');
       });
     }
   }
@@ -21102,7 +21247,9 @@ class K {
 
 class GmClient extends ChangeNotifier {
   String host;
-  GmClient(this.host);
+  /// اتصال كاست لريسيفر تاني: ما يبقاش الاتصال الأساسي (active) ولا يزاحم تبويب الريسيفر
+  final bool secondary;
+  GmClient(this.host, {this.secondary = false});
   /// chedit9: بيتنده بعد كل صفحة (100 قناة) وقت قراية القايمة — علشان القمر المختار يظهر أول ما قنواته توصل
   void Function(List<StbChannel> soFar)? onListPage;
   /// الاتصال المفتوح حاليًا من تبويب الريسيفر (الريسيفر بيقبل موبايل واحد بس، فالكاست بيستخدم نفس الاتصال)
@@ -21232,8 +21379,10 @@ class GmClient extends ChangeNotifier {
         return null;
       });
     });
-    GmClient.active = this;
-    Live.receiver.value = true;
+    if (!secondary) {
+      GmClient.active = this;
+      Live.receiver.value = true;
+    }
     notifyListeners();
     return i;
   }
@@ -28306,11 +28455,72 @@ String pcDur(Duration d) {
 /// فيديو/صوت بيتبث كمبيوتر ← موبايل (بروكسي) ← ريسيفر من غير نسخ، والتوكن في هيدر البروكسي بس
 /// (الريسيفر بياخد رابط الموبايل المؤقت، مبيشوفش التوكن). الصورة بتنزل نسخة مؤقتة على الموبايل
 /// وبتروح بنفس سلّم/تحويل صور الموبايل اللي الريسيفر بيقبلها.
+/// اختيار شاشة تانية غير اللي شغالة (ريسيفر محفوظ تاني أو شاشة DLNA تانية).
+/// null = لغى. لو مفيش شاشة تانية بيقول كده صراحة.
+Future<({DlnaDevice? dlna, StbSaved? stb})?> pickExtraCastTarget(BuildContext context) async {
+  final cs = CastState.I;
+  if (cs.devices.isEmpty) await cs.discover();
+  if (!context.mounted) return null;
+  final curIp = cs.gm?.host ?? cs.current?.ip;
+  final stbs = StbBook.all.where((x) => x.ip.isNotEmpty && x.ip != curIp).toList();
+  final stbIps = stbs.map((x) => x.ip).toSet();
+  final screens = cs.devices.where((d) => d.ip != curIp && !stbIps.contains(d.ip)).toList();
+  if (stbs.isEmpty && screens.isEmpty) {
+    toast(context, 'مفيش شاشة تانية ظاهرة — اتصل بالريسيفر التاني مرة من تبويب الريسيفر علشان يتحفظ، أو دوّر على الشاشات من تبويب الكاست');
+    return null;
+  }
+  return showDialog<({DlnaDevice? dlna, StbSaved? stb})>(
+    context: context,
+    builder: (d) => SimpleDialog(title: const Text('ابعت لشاشة تانية (اللي شغال يفضل زي ما هو)'), children: [
+      for (final x in stbs)
+        SimpleDialogOption(
+          onPressed: () => Navigator.pop(d, (dlna: null, stb: x)),
+          child: ListTile(leading: const Icon(Icons.satellite_alt_rounded, color: kGold), title: Text(x.name), subtitle: Text(x.ip, textDirection: TextDirection.ltr)),
+        ),
+      for (final x in screens)
+        SimpleDialogOption(
+          onPressed: () => Navigator.pop(d, (dlna: x, stb: null)),
+          child: ListTile(leading: const Icon(Icons.tv_rounded, color: kGold), title: Text(x.name), subtitle: Text(x.ip, textDirection: TextDirection.ltr)),
+        ),
+    ]),
+  );
+}
+
 Future<void> pcCastToReceiver(BuildContext context, PcClient pc, String path, String name) async {
   final messenger = ScaffoldMessenger.of(context);
   final nav = Navigator.of(context);
   void say(String m) => messenger.showSnackBar(SnackBar(content: Text(m)));
   final cs = CastState.I;
+  // في حاجة شغالة؟ يختار: يبدّلها على نفس الريسيفر، ولا يبعت لشاشة تانية بفيديو مختلف
+  final playingNow = cs.playing >= 0 && cs.playing < cs.queue.length && (cs.state == 'PLAYING' || cs.state == 'PAUSED_PLAYBACK' || cs.castKeepAlive);
+  if (playingNow && !pcIsImage(name)) {
+    final how = await showDialog<int>(
+      context: context,
+      builder: (d) => SimpleDialog(title: const Text('في فيديو شغال على الريسيفر'), children: [
+        SimpleDialogOption(onPressed: () => Navigator.pop(d, 1), child: const Text('ابعت لشاشة تانية — اللي شغال يفضل زي ما هو')),
+        SimpleDialogOption(onPressed: () => Navigator.pop(d, 0), child: const Text('بدّل اللي شغال على نفس الريسيفر')),
+      ]),
+    );
+    if (how == null) return;
+    if (how == 1) {
+      final t = await pickExtraCastTarget(context);
+      if (t == null) return;
+      try {
+        say('ببعت للشاشة التانية…');
+        await cs.castExtra(
+          QueueItem(name, pc.streamUrl(path), secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true),
+          dlna: t.dlna, stb: t.stb);
+      } catch (e) {
+        say('مقدرتش أعرض على الشاشة التانية: ${castErrorAr(e)}');
+        return;
+      }
+      nav.pop();
+      kGoTab.value = null;
+      kGoTab.value = 1;
+      say('اتبعت للشاشة التانية — التحكم من تبويب الكاست');
+      return;
+    }
+  }
   try {
     if (cs.current == null && cs.gm == null) await cs.discover(); // اختار الريسيفر لو لسه متختارش
     if (pcIsImage(name)) {
