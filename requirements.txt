@@ -1,0 +1,5 @@
+pyinstaller==6.22.3
+pyside6-essentials==6.12.0
+mss==10.0.0
+pillow==11.1.0
+vgamepad==0.2.0
