@@ -2838,6 +2838,13 @@ class ExtraCast {
   DlnaDevice? dlna;
   String url = '';
   int media = 0;
+  // مكان الوقوف: بيتحفظ ويتكمّل منه زي الكاست الأساسي بالظبط
+  String resumeKey = '';
+  Duration pos = Duration.zero, dur = Duration.zero;
+  String state = '';
+  int resumeTarget = 0, resumeTries = 0;
+  DateTime startedAt = DateTime.now();
+  DateTime lastSave = DateTime(2000);
   ExtraCast(this.title, this.targetName, this.targetIp);
 }
 
@@ -2887,7 +2894,7 @@ class CastState extends ChangeNotifier {
       _pollT ??= Timer.periodic(const Duration(seconds: 5), (_) async {
         if (_pollingBg || busy) return;
         _pollingBg = true;
-        try { await poll(); } finally { _pollingBg = false; }
+        try { await poll(); await pollExtras(); } finally { _pollingBg = false; }
       });
     }
   }
@@ -2916,11 +2923,41 @@ class CastState extends ChangeNotifier {
   int? resumedFrom;
   DateTime _lastSave = DateTime(2000);
 
-  void _saveResume() {
-    if (playing < 0 || playing >= queue.length || state != 'PLAYING') return;
-    if (DateTime.now().difference(_lastSave).inSeconds < 10) return;
+  void _saveResume({bool force = false}) {
+    if (playing < 0 || playing >= queue.length) return;
+    if (state != 'PLAYING' && state != 'PAUSED_PLAYBACK') return;
+    // أول ثواني من التشغيل الموضع صغير: ما نكتبش فوق مكان الوقوف المحفوظ
+    // قبل ما نكمّل منه (ده كان بيمسحه فالفيديو يبدأ من الأول كل مرة)
+    if (pos.inSeconds < 30) return;
+    if (!force && DateTime.now().difference(_lastSave).inSeconds < 5) return;
     _lastSave = DateTime.now();
-    ResumeStore.put(ResumeStore.keyOf(queue[playing]), pos, dur);
+    unawaited(ResumeStore.put(ResumeStore.keyOf(queue[playing]), pos, dur));
+  }
+
+  /// إشعار الخدمة الأمامية يبيّن الفيديو شغال في الدقيقة كام وشريط تقدمه،
+  /// بدل اسم الفيديو بس. لو في نقل ملف شغال في نفس الوقت منزاحموش.
+  void _updateKeepNotification() {
+    if (_keepRefs == 0 || TransferKeepAlive.refs > _keepRefs) return;
+    String title;
+    Duration at, total;
+    bool paused;
+    if (_mainKeep && playing >= 0 && playing < queue.length) {
+      title = queue[playing].title;
+      at = pos;
+      total = dur;
+      paused = state == 'PAUSED_PLAYBACK';
+    } else if (extras.isNotEmpty) {
+      final ex = extras.first;
+      title = ex.title;
+      at = ex.pos;
+      total = ex.dur;
+      paused = ex.state == 'PAUSED_PLAYBACK';
+    } else {
+      return;
+    }
+    final time = total > Duration.zero ? '${fmtHms(at)} / ${fmtHms(total)}' : fmtHms(at);
+    final frac = total.inSeconds > 0 ? at.inSeconds / total.inSeconds : 0.0;
+    TransferKeepAlive.update('${paused ? 'الكاست واقف مؤقتًا' : 'الكاست شغال'}: \u2066$title\u2069\n$time', frac);
   }
 
   Future<void> fromStart() async {
@@ -2934,12 +2971,29 @@ class CastState extends ChangeNotifier {
     if (i < 0 || i >= queue.length) return;
     final saved = ResumeStore.get(ResumeStore.keyOf(queue[i]));
     if (saved == null || saved < 30) return;
-    try {
-      await seek(Duration(seconds: saved));
+    // الريسيفر ممكن يرفض التقديم وهو لسه بيجهّز: نعيد المحاولة ونتأكد
+    // من الموضع الفعلي بدل ما نقول كمّلنا وهو لسه في الأول
+    for (var k = 0; k < 5; k++) {
+      if (i != playing) return;
+      if (pos.inSeconds >= saved - 20) {
+        resumedFrom = saved;
+        _note('كمّلت من ${fmtHms(Duration(seconds: saved))} (زي آخر مرة) — «من الأول» لو عايز تبدأ من الأول');
+        return;
+      }
+      try {
+        await seek(Duration(seconds: saved), optimistic: false);
+      } catch (e) {
+        AppLog.add('CAST', 'resume seek ✗ $e');
+      }
+      await Future.delayed(const Duration(seconds: 2));
+      await poll();
+    }
+    if (pos.inSeconds >= saved - 20) {
       resumedFrom = saved;
       _note('كمّلت من ${fmtHms(Duration(seconds: saved))} (زي آخر مرة) — «من الأول» لو عايز تبدأ من الأول');
-    } catch (e) {
-      AppLog.add('CAST', 'resume seek ✗ $e');
+    } else {
+      AppLog.add('CAST', 'resume: الريسيفر ما قبلش التقديم لـ ${fmtHms(Duration(seconds: saved))} (الموضع ${fmtHms(pos)})');
+      _note('معرفتش أكمّل من مكان ما وقفت (${fmtHms(Duration(seconds: saved))}) — الريسيفر ما قبلش التقديم، قدّم بنفسك من الشريط');
     }
   }
 
@@ -3328,7 +3382,9 @@ class CastState extends ChangeNotifier {
     final ex = ExtraCast(q.title, stb?.name ?? dlna!.name, targetIp)
       ..url = url
       ..media = gmMediaTypeFor(mime)
-      ..dlna = dlna;
+      ..dlna = dlna
+      ..resumeKey = ResumeStore.keyOf(q)
+      ..resumeTarget = ResumeStore.get(ResumeStore.keyOf(q)) ?? 0;
     // علشان نعرف الريسيفر طلب الملف فعلًا ولا لأ (مش ادعاء نجاح وخلاص)
     final fetchId = MediaServer.idOfUrl(url);
     if (fetchId != null) {
@@ -3372,6 +3428,7 @@ class CastState extends ChangeNotifier {
         if (!extras.contains(ex)) return; // اتوقف يدويًا
         if (asked()) {
           AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: طلبت الملف وبدأت ✓');
+          await _extraResume(ex);
           return;
         }
       }
@@ -3397,6 +3454,7 @@ class CastState extends ChangeNotifier {
         if (asked()) {
           AppLog.add('CAST', 'شاشة تانية ${ex.targetName}: طلبت الملف بعد الإعادة ✓');
           _note('اشتغل على ${ex.targetName} ✓');
+          await _extraResume(ex);
           return;
         }
       }
@@ -3408,9 +3466,68 @@ class CastState extends ChangeNotifier {
     });
   }
 
+  /// الشاشة التانية تكمّل من مكان ما وقف الفيديو آخر مرة (زي الأساسي)
+  Future<void> _extraResume(ExtraCast ex) async {
+    if (ex.resumeTarget < 30) return;
+    ex.resumeTries++;
+    try {
+      if (ex.gm != null) {
+        await ex.gm!.castSend(ex.media, 4, ex.url, seekMs: ex.resumeTarget * 1000);
+      } else if (ex.dlna != null) {
+        await DlnaClient(ex.dlna!).seek(Duration(seconds: ex.resumeTarget));
+      }
+      if (ex.resumeTries == 1) _note('كمّلت "${ex.title}" على ${ex.targetName} من ${fmtHms(Duration(seconds: ex.resumeTarget))} (زي آخر مرة)');
+    } catch (e) {
+      AppLog.add('CAST', 'شاشة تانية resume seek ✗ $e');
+    }
+  }
+
+  /// متابعة الشاشات التانية: الموضع للإشعار + حفظ مكان الوقوف + إعادة
+  /// التقديم لو الريسيفر رفضه وهو بيجهّز
+  Future<void> pollExtras() async {
+    for (final ex in List.of(extras)) {
+      try {
+        if (ex.gm != null) {
+          final s = await ex.gm!.castInfo();
+          if (s == null) continue;
+          ex.pos = Duration(milliseconds: s.currentMs);
+          ex.dur = Duration(milliseconds: s.totalMs);
+          ex.state = s.mediaType == -1 ? 'NO_MEDIA_PRESENT' : s.stateName;
+        } else if (ex.dlna != null) {
+          final s = await DlnaClient(ex.dlna!).status();
+          ex.pos = s.pos;
+          ex.dur = s.dur;
+          ex.state = s.state;
+        } else {
+          continue;
+        }
+      } catch (_) {
+        continue;
+      }
+      if ((ex.state == 'PLAYING' || ex.state == 'PAUSED_PLAYBACK') &&
+          ex.pos.inSeconds >= 30 &&
+          DateTime.now().difference(ex.lastSave).inSeconds >= 5) {
+        ex.lastSave = DateTime.now();
+        unawaited(ResumeStore.put(ex.resumeKey, ex.pos, ex.dur));
+      }
+      if (ex.resumeTarget >= 30 &&
+          ex.resumeTries < 3 &&
+          DateTime.now().difference(ex.startedAt).inSeconds < 90 &&
+          ex.state == 'PLAYING' &&
+          ex.pos.inSeconds < ex.resumeTarget - 20) {
+        await _extraResume(ex);
+      }
+    }
+    if (extras.isNotEmpty) {
+      _updateKeepNotification();
+      notifyListeners();
+    }
+  }
+
   Future<void> stopExtra(int i) async {
     if (i < 0 || i >= extras.length) return;
     final ex = extras.removeAt(i);
+    if (ex.pos.inSeconds >= 30) unawaited(ResumeStore.put(ex.resumeKey, ex.pos, ex.dur));
     try {
       if (ex.gm != null) {
         await ex.gm!.castSend(ex.media, 3, ex.url);
@@ -3484,8 +3601,19 @@ class CastState extends ChangeNotifier {
     if (_pollFails > 0) _castLost = true;
     if (_castLost && state == 'PLAYING') await recoverIfLost();
   }
-  Future<void> pause() async => way == CastWay.gm ? gm?.castSend(_gmMedia, 2, _gmUrl) : client?.pause();
+  Future<void> pause() async {
+    _saveResume(force: true);
+    if (way == CastWay.gm) {
+      await gm?.castSend(_gmMedia, 2, _gmUrl);
+    } else {
+      await client?.pause();
+    }
+    state = 'PAUSED_PLAYBACK';
+    _updateKeepNotification();
+    notifyListeners();
+  }
   Future<void> stop() async {
+    _saveResume(force: true);
     _seq++;
     _castLost = false;
     _pollFails = 0;
@@ -3499,7 +3627,7 @@ class CastState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> seek(Duration d) async {
+  Future<void> seek(Duration d, {bool optimistic = true}) async {
     if (d < Duration.zero) d = Duration.zero;
     if (way == CastWay.gm) {
       if (_gmMedia == 1) return; // الصور مفيهاش تقديم
@@ -3507,6 +3635,10 @@ class CastState extends ChangeNotifier {
     } else {
       await client?.seek(d);
     }
+    if (optimistic) pos = d;
+    _saveResume(force: true);
+    _updateKeepNotification();
+    notifyListeners();
   }
 
   Future<void> setVolume(int v) async {
@@ -3531,6 +3663,7 @@ class CastState extends ChangeNotifier {
         state = s.mediaType == -1 ? 'NO_MEDIA_PRESENT' : s.stateName;
         if (state == 'STOPPED' || state == 'NO_MEDIA_PRESENT') _mainKeepStop();
         _saveResume();
+        _updateKeepNotification();
         notifyListeners();
         if (ended) await _onEnded();
         return;
@@ -3545,6 +3678,7 @@ class CastState extends ChangeNotifier {
       state = s.state;
       if (state == 'STOPPED' || state == 'NO_MEDIA_PRESENT') _mainKeepStop();
       _saveResume();
+      _updateKeepNotification();
       notifyListeners();
       if (ended) await _onEnded();
     } catch (_) {
@@ -3617,6 +3751,7 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
       _polling = true;
       try {
         await cs.poll();
+        await cs.pollExtras();
       } finally {
         _polling = false;
       }
@@ -3855,7 +3990,7 @@ class _CastPageState extends State<CastPage> with AutomaticKeepAliveClientMixin 
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.cast_connected_rounded, color: kGold),
                     title: Text(cs.extras[i].title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    subtitle: Text('على ${cs.extras[i].targetName}'),
+                    subtitle: Text('على ${cs.extras[i].targetName}${cs.extras[i].dur > Duration.zero ? ' • ${fmtHms(cs.extras[i].pos)} / ${fmtHms(cs.extras[i].dur)}' : cs.extras[i].pos > Duration.zero ? ' • ${fmtHms(cs.extras[i].pos)}' : ''}'),
                     trailing: IconButton(icon: const Icon(Icons.stop_rounded), tooltip: 'وقف الشاشة دي', onPressed: () => _run(() => cs.stopExtra(i))),
                   ),
               ]),
@@ -24752,9 +24887,12 @@ class ResumeStore {
   }
 }
 
-/// نحفظ بس لو الفيديو أطول من دقيقتين، وعدّى 30 ثانية، ومش فاضل أقل من 30 ثانية (يعني خلص)
+/// نحفظ لو عدّى 30 ثانية ومش فاضل أقل من 30 ثانية (يعني خلص).
+/// المدة مش معروفة (الريسيفر مردّش بيها) مش سبب نمسح مكان الوقوف:
+/// نحفظ الموضع زي ما هو. الصفر صريح من «من الأول» = مسح.
 int? resumeValue(Duration pos, Duration dur) {
-  if (dur.inSeconds < 120 || pos.inSeconds < 30 || dur.inSeconds - pos.inSeconds < 30) return null;
+  if (pos.inSeconds < 30) return null;
+  if (dur.inSeconds > 0 && dur.inSeconds - pos.inSeconds < 30) return null;
   return pos.inSeconds;
 }
 
@@ -25203,6 +25341,7 @@ bool pcSameName(String a, String b) => a.trim().toLowerCase() == b.trim().toLowe
 class TransferKeepAlive {
   static const _ch = MethodChannel('a2r/native');
   static int _refs = 0;
+  static int get refs => _refs;
   static DateTime _lastUpd = DateTime.fromMillisecondsSinceEpoch(0);
 
   static Future<void> start(String text) async {
@@ -28990,6 +29129,16 @@ class _PcStreamPageState extends State<PcStreamPage> {
   bool _buffering = true, _playing = false;
   Duration _pos = Duration.zero, _dur = Duration.zero;
   final List<StreamSubscription<dynamic>> _subs = [];
+  bool _resumed = false;
+  DateTime _lastSave = DateTime(2000);
+  String get _resumeKey => 'pcfile:${widget.path}';
+
+  void _savePos({bool force = false}) {
+    if (_pos.inSeconds < 30) return;
+    if (!force && DateTime.now().difference(_lastSave).inSeconds < 5) return;
+    _lastSave = DateTime.now();
+    unawaited(ResumeStore.put(_resumeKey, _pos, _dur));
+  }
 
   @override
   void initState() {
@@ -29011,9 +29160,20 @@ class _PcStreamPageState extends State<PcStreamPage> {
       }));
       _subs.add(p.stream.position.listen((v) {
         if (mounted) setState(() => _pos = v);
+        _savePos();
       }));
-      _subs.add(p.stream.duration.listen((v) {
+      _subs.add(p.stream.duration.listen((v) async {
         if (mounted) setState(() => _dur = v);
+        // فتحنا نفس الفيديو تاني: نكمّل من مكان ما وقف آخر مرة
+        if (!_resumed && v.inSeconds > 0) {
+          _resumed = true;
+          final saved = ResumeStore.get(_resumeKey);
+          if (saved != null && saved >= 30 && saved < v.inSeconds - 30) {
+            try {
+              await p.seek(Duration(seconds: saved));
+            } catch (_) {}
+          }
+        }
       }));
       _subs.add(p.stream.error.listen((e) {
         if (mounted && _pos == Duration.zero) setState(() => _err = 'المشغّل مقدرش يشغّل الملف ده ($e) — جرّب تنسخه للموبايل وتفتحه بتطبيق تاني');
@@ -29026,6 +29186,7 @@ class _PcStreamPageState extends State<PcStreamPage> {
 
   @override
   void dispose() {
+    _savePos(force: true);
     for (final s in _subs) {
       s.cancel();
     }
