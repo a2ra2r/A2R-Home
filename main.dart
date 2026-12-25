@@ -59,6 +59,7 @@ Future<void> main() async {
   });
   runApp(const A2RHome());
   PcInbox.init(); // v2.0: استقبال الملفات من A2R PC
+  PhoneFilesServer.init(); // PF1: الكمبيوتر يوصل لملفات التلفون (قراية بس، طول ما التطبيق مفتوح)
 }
 
 const Color kGold = Color(0xFFE6B24A);
@@ -158,6 +159,7 @@ class A2RHome extends StatelessWidget {
       supportedLocales: const [Locale('ar', 'EG')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       builder: (c, w) => Directionality(textDirection: TextDirection.rtl, child: AppLockGate(child: w!)),
+      navigatorKey: kNavKey, // PF1: حوار موافقة الكمبيوتر على ملفات التلفون
       theme: a2rTheme(),
       home: const Shell(),
     );
@@ -2814,9 +2816,14 @@ class QueueItem {
   final String? subtitle;
   final File? file; // لو من الموبايل
   final Map<String, String> headers; // Referer/User-Agent (للنت)
+  // هيدرز سرية (توكن الكمبيوتر): بتروح لبروكسي الموبايل بس، ومبتتحفظش في السجل ولا القوايم
+  final Map<String, String> secretHeaders;
   bool viaPhone; // يعدّي على سيرفر الموبايل (proxy)
   final String? mime; // لو معروف (روابط يوتيوب مفيهاش امتداد)
-  QueueItem(this.title, this.url, {this.subtitle, this.file, this.headers = const {}, this.viaPhone = false, this.mime});
+  final bool noHistory; // ملف كمبيوتر: مبيتعادش من السجل من غير توكن، فميتحفظش فيه أصلًا
+  QueueItem(this.title, this.url,
+      {this.subtitle, this.file, this.headers = const {}, this.secretHeaders = const {}, this.viaPhone = false, this.mime, this.noHistory = false});
+  Map<String, String> get allHeaders => {...headers, ...secretHeaders};
 }
 
 /// طريقة العرض على الشاشة
@@ -2957,7 +2964,7 @@ class CastState extends ChangeNotifier {
     }
     if (q.viaPhone) {
       if (ip == null) throw StateError('الموبايل لازم يكون على نفس الواي فاي بتاع الشاشة');
-      return MediaServer.I.proxy(q.url, {'User-Agent': kChromeUa, ...q.headers}, ip, mime: q.mime ?? await probeMime(q.url, q.headers));
+      return MediaServer.I.proxy(q.url, {'User-Agent': kChromeUa, ...q.allHeaders}, ip, mime: q.mime ?? await probeMime(q.url, q.allHeaders), name: q.title);
     }
     return q.url;
   }
@@ -3009,7 +3016,7 @@ class CastState extends ChangeNotifier {
         castFile = await prepareCastVideo(q.file!, _note, downscale: downscaleVideo, rotate: rotateVideo);
         if (my != _seq) return;
       }
-      final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.headers);
+      final mime = castFile != null ? mimeOf(castFile.path) : q.mime ?? await probeMime(q.url, q.allHeaders);
       final url = await _urlFor(q, castFile);
       _note('بشغّل "${q.title}" ${way == CastWay.gm ? 'بطريقة G-MScreen' : 'على ${current!.name}'}${q.viaPhone ? ' عبر الموبايل' : ''}…');
       if (way == CastWay.gm) {
@@ -3020,7 +3027,7 @@ class CastState extends ChangeNotifier {
         await client!.load(url, q.title, subtitle: q.subtitle, mime: mime);
       }
       _note('اتبعت للشاشة — مستني يبدأ…');
-      unawaited(CastHistory.add(q));
+      if (!q.noHistory) unawaited(CastHistory.add(q));
       _watchStart(my, i);
     } catch (e) {
       AppLog.add('CAST', 'play ✗ $e');
@@ -20285,8 +20292,8 @@ String rewriteM3u8(String text, Uri base, String Function(String absUrl) mk) {
 class _Shared {
   final File? file;
   final String? remote;
-  final Map<String, String> headers;
-  final String mime;
+  Map<String, String> headers; // بتتحدث لو نفس الرابط اتبعت تاني بهيدرز جديدة (توكن كمبيوتر اتغير مثلًا)
+  String mime;
   String? subtitleUrl;
   /// للصور (v5): طريقة الإرسال اللي بتحدد هيدرز الرد
   final ImgVariant? img;
@@ -20352,10 +20359,16 @@ class MediaServer {
     return imgUrlFor(b, id, _name(f.path), v.url);
   }
 
-  Future<String> proxy(String url, Map<String, String> headers, String phoneIp, {String? mime}) async {
+  Future<String> proxy(String url, Map<String, String> headers, String phoneIp, {String? mime, String? name}) async {
     final b = await _base(phoneIp);
     final id = _id('p:$url', () => _Shared(remote: url, headers: Map.of(headers), mime: mime ?? mimeOf(url)));
-    return '$b/p/$id/${_name(url)}';
+    // نفس الرابط اتبعت قبل كده؟ الهيدرز/النوع الجداد يكسبوا (توكن الكمبيوتر ممكن يكون اتغير بعد ربط جديد)
+    _items[id]!.headers = Map.of(headers);
+    if (mime != null) _items[id]!.mime = mime;
+    // رابط ملف الكمبيوتر آخره «file» من غير امتداد — اسم الملف الحقيقي أحسن للريسيفر
+    final derived = _name(url);
+    final useName = (name != null && name.isNotEmpty && !hasKnownExt(derived) && hasKnownExt(name)) ? _name(name) : derived;
+    return '$b/p/$id/$useName';
   }
 
   Future<HttpServer> _start() async {
@@ -24396,7 +24409,13 @@ class ResumeStore {
     }
   }
 
-  static String keyOf(QueueItem q) => q.file?.path ?? q.url.split('?').first;
+  static String keyOf(QueueItem q) {
+    if (q.file != null) return q.file!.path;
+    // ملفات الكمبيوتر: الرابط واحد لكل الملفات والمسار في الاستعلام — من غيره الاستكمال يتلخبط بين ملف والتاني
+    final p = Uri.tryParse(q.url)?.queryParameters['path'];
+    if (p != null && p.isNotEmpty) return 'pcfile:$p';
+    return q.url.split('?').first;
+  }
   static int? get(String k) => _m[k];
 
   static Future<void> put(String k, Duration pos, Duration dur) async {
@@ -25903,6 +25922,786 @@ class PcSaved {
   static Future<void> clear() => Store.p.remove('pc_saved');
 }
 
+// ======== ملفات التلفون من الكمبيوتر (PF1) ========
+// الكمبيوتر (A2R PC) يقدر يتصفح ملفات التلفون ويقراها بس، على واي فاي البيت وA2R Home مفتوح.
+// اكتشاف UDP 47811 (نفس بورت Link): بنرد على «A2R-LINK?» وبنعلن broadcast كل 5 ثواني طول ما السيرفر شغال.
+// سيرفر HTTP على 47812: POST /pf/ask للموافقة، GET /pf/files للقايمة، GET /pf/file للقراية (Range/HEAD).
+// قراية بس: مفيش كتابة ولا مسح من الكمبيوتر. أول مرة لازم موافقة من شاشة التلفون،
+// والتوكن بيتلغي من كارت «ملفات التلفون من الكمبيوتر» في تبويب الكمبيوتر.
+const int kPfHttpPort = 47812;
+const int kPfUdpPort = 47811; // نفس بورت اكتشاف Link — بنربط بـ reuse علشان لو Link على نفس التلفون
+
+/// مفتاح التنقل العام: علشان حوار موافقة الكمبيوتر يظهر من أي شاشة والتطبيق مفتوح
+/// (وهو جوه AppLockGate، فلو التطبيق مقفول بالرقم السري الحوار مبيبانش إلا بعد الفتح)
+final GlobalKey<NavigatorState> kNavKey = GlobalKey<NavigatorState>();
+
+/// عنوان خاص على الشبكة المحلية؟ (LAN بس — أي طلب من بره بيترفض)
+bool pfIsPrivateIp(String ip) =>
+    ip.startsWith('192.168.') || ip.startsWith('10.') || RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(ip);
+
+const Map<String, String> kPfMime = {
+  'pdf': 'application/pdf',
+  'zip': 'application/zip',
+  'rar': 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed',
+  'tar': 'application/x-tar',
+  'gz': 'application/gzip',
+  'txt': 'text/plain; charset=utf-8',
+  'md': 'text/plain; charset=utf-8',
+  'csv': 'text/csv; charset=utf-8',
+  'json': 'application/json',
+  'apk': 'application/vnd.android.package-archive',
+  'doc': 'application/msword',
+  'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'xls': 'application/vnd.ms-excel',
+  'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'ppt': 'application/vnd.ms-powerpoint',
+  'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'epub': 'application/epub+zip',
+  'svg': 'image/svg+xml',
+  'iso': 'application/octet-stream',
+  'opus': 'audio/opus',
+  'wma': 'audio/x-ms-wma',
+};
+
+/// نوع الملف اللي بيتبعت للكمبيوتر (mimeOf بتاعة الكاست بترجع video/mp4 لأي حاجة متعرفهاش — هنا لأ)
+String pfMimeOf(String name) => kExtMime[extOf(name)] ?? kPfMime[extOf(name)] ?? 'application/octet-stream';
+
+/// Content-Disposition باسم الملف زي ما هو (عربي كمان) + بديل ASCII للبرامج القديمة
+String pfDisposition(String name) {
+  final ascii = name.replaceAll(RegExp(r'[^\x20-\x7E]'), '_').replaceAll('"', '_').replaceAll('\\', '_');
+  return "attachment; filename=\"$ascii\"; filename*=UTF-8''${Uri.encodeComponent(name)}";
+}
+
+class PhoneFilesServer {
+  PhoneFilesServer._();
+  static final ValueNotifier<int> rev = ValueNotifier(0); // الواجهة بتتحدث مع الموافقة/الإلغاء/حالة السيرفر
+  static HttpServer? _http;
+  static RawDatagramSocket? _udp;
+  static bool _inited = false;
+  static bool _udpLock = false;
+  static bool _httpFailLogged = false, _udpFailLogged = false, _udpErrLogged = false;
+  static int _tick = 0;
+  static final List<({String id, String name})> _queue = []; // طلبات موافقة مستنية دورها (حوار واحد في المرة)
+  static String? _askingId;
+  static final Map<String, DateTime> _rejected = {}; // رفض قريب: منزعجش المستخدم بحوار تاني على طول
+  static const Duration _rejectCooldown = Duration(minutes: 2);
+  static bool? _allFilesCache;
+  static DateTime _allFilesAt = DateTime(2000);
+  static final Map<String, ({int? free, int? total, DateTime at})> _dfCache = {};
+
+  static bool get httpUp => _http != null;
+  static bool get udpUp => _udp != null;
+
+  /// id ثابت للتلفون ده (بيتولد مرة ويتحفظ في Store)
+  static String get deviceId {
+    var id = Store.p.getString('pf_device_id') ?? '';
+    if (id.isEmpty) {
+      final r = Random.secure();
+      id = 'home-${List.generate(16, (_) => '0123456789abcdef'[r.nextInt(16)]).join()}';
+      Store.p.setString('pf_device_id', id);
+    }
+    return id;
+  }
+
+  static Map<String, dynamic> _announce() => {
+        'a2r': 'home',
+        'name': PcClient.deviceName,
+        'id': deviceId,
+        'port': kPfHttpPort,
+        'pf': 1,
+        'caps': 'phonefiles',
+      };
+
+  // ---- الموافق لهم: id الكمبيوتر → {name, token, at, delivered} ----
+  static Map<String, Map<String, dynamic>> get approved {
+    try {
+      final m = jsonDecode(Store.p.getString('pf_approved_v1') ?? '{}') as Map;
+      return {for (final e in m.entries) '${e.key}': Map<String, dynamic>.from(e.value as Map)};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> _saveApproved(Map<String, Map<String, dynamic>> m) async {
+    await Store.p.setString('pf_approved_v1', jsonEncode(m));
+    rev.value++;
+  }
+
+  /// إلغاء موافقة كمبيوتر: التوكن بيتمسح فطلباته بعد كده بتترفض بـ need_approval
+  static Future<void> revoke(String id) async {
+    await _saveApproved(approved..remove(id));
+    AppLog.add('PF', 'revoked $id');
+  }
+
+  static bool _tokenOk(String? t) {
+    if (t == null || t.isEmpty) return false;
+    for (final e in approved.values) {
+      if (_sameSecret(t, '${e['token'] ?? ''}')) return true;
+    }
+    return false;
+  }
+
+  static bool _sameSecret(String a, String b) {
+    if (a.length != b.length || a.isEmpty) return false;
+    var d = 0;
+    for (var i = 0; i < a.length; i++) {
+      d |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return d == 0;
+  }
+
+  static void init() {
+    if (_inited) return;
+    _inited = true;
+    unawaited(() async {
+      PcClient.deviceName = await Native4.deviceModel();
+      await _startHttp();
+      await _startUdp();
+      unawaited(_announceNow());
+      Timer.periodic(const Duration(seconds: 5), (_) => unawaited(_tick5())); // إعلان + إعادة محاولة الربط، طول عمر التطبيق
+    }());
+  }
+
+  static Future<void> _tick5() async {
+    _tick++;
+    if (_http == null) await _startHttp(); // البورت كان مشغول؟ نجرب تاني من غير ما نقع
+    if (_udp == null && _tick % 6 == 0) await _startUdp(); // كل 30 ثانية
+    await _announceNow();
+  }
+
+  static Future<void> _startHttp() async {
+    if (_http != null) return;
+    try {
+      final s = await HttpServer.bind(InternetAddress.anyIPv4, kPfHttpPort);
+      s.autoCompress = false;
+      s.idleTimeout = const Duration(seconds: 60);
+      s.defaultResponseHeaders.clear();
+      _http = s;
+      _httpFailLogged = false;
+      s.listen((q) => unawaited(_handle(q)), onError: (e) => AppLog.add('PF', 'http error $e'));
+      AppLog.add('PF', 'phone-files server on $kPfHttpPort');
+      rev.value++;
+    } catch (e) {
+      if (!_httpFailLogged) {
+        _httpFailLogged = true;
+        AppLog.add('PF', 'http bind $kPfHttpPort failed: $e — هنحاول تاني لوحدنا');
+        rev.value++;
+      }
+    }
+  }
+
+  static Future<void> _startUdp() async {
+    if (_udp != null) return;
+    RawDatagramSocket? s;
+    try {
+      // Link ممكن يكون على نفس التلفون وبيسمع نفس البورت: reuse علشان الاتنين يسمعوا
+      s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, kPfUdpPort, reuseAddress: true, reusePort: true);
+    } catch (_) {
+      try {
+        s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, kPfUdpPort, reuseAddress: true);
+      } catch (e) {
+        // البورت مشغول: السيرفر يفضل شغال، والكمبيوتر يقدر يوصل بالعنوان اليدوي
+        if (!_udpFailLogged) {
+          _udpFailLogged = true;
+          AppLog.add('PF', 'udp bind $kPfUdpPort failed (Link على نفس التلفون؟): $e — الوصول بالعنوان اليدوي شغال');
+          rev.value++;
+        }
+        return;
+      }
+    }
+    _udpFailLogged = false;
+    s.broadcastEnabled = true;
+    _udp = s;
+    if (!_udpLock) {
+      _udpLock = true;
+      await Native.multicastLock(true);
+    }
+    s.listen(_onUdp, onError: (e) {
+      if (!_udpErrLogged) {
+        _udpErrLogged = true; // مرة واحدة بس — الإعلان كل 5 ثواني ممكن يكرر نفس الغلطة (مفيش واي فاي مثلًا)
+        AppLog.add('PF', 'udp error $e');
+      }
+    });
+    AppLog.add('PF', 'discovery udp on $kPfUdpPort');
+    rev.value++;
+  }
+
+  static void _onUdp(RawSocketEvent e) {
+    if (e != RawSocketEvent.read) return;
+    final d = _udp?.receive();
+    if (d == null) return;
+    _udpErrLogged = false;
+    if (!pfIsPrivateIp(d.address.address)) return; // LAN بس
+    final msg = utf8.decode(d.data, allowMalformed: true).trim();
+    if (msg != 'A2R-LINK?') return; // إعلاناتنا وإعلانات Link بتتعدى
+    if (_http == null) return; // منعلنش عن سيرفر مش شغال
+    try {
+      _udp?.send(utf8.encode(jsonEncode(_announce())), d.address, d.port);
+    } catch (_) {}
+  }
+
+  static Future<void> _announceNow() async {
+    final s = _udp;
+    if (s == null || _http == null) return; // الإعلان طول ما السيرفر شغال بس
+    final msg = utf8.encode(jsonEncode(_announce()));
+    final targets = <String>{'255.255.255.255'};
+    try {
+      for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+        for (final a in i.addresses) {
+          if (pfIsPrivateIp(a.address)) {
+            final p = a.address.split('.');
+            targets.add('${p[0]}.${p[1]}.${p[2]}.255');
+          }
+        }
+      }
+    } catch (_) {}
+    for (final t in targets) {
+      try {
+        s.send(msg, InternetAddress(t), kPfUdpPort);
+      } catch (_) {}
+    }
+  }
+
+  // ---- HTTP ----
+  static Future<void> _handle(HttpRequest q) async {
+    final res = q.response;
+    try {
+      final from = q.connectionInfo?.remoteAddress.address ?? '';
+      if (!pfIsPrivateIp(from)) {
+        return await _json(res, 403, {'error': 'not_lan'});
+      }
+      final p = q.uri.path;
+      if (p == '/pf/hello' && (q.method == 'GET' || q.method == 'HEAD')) {
+        return await _json(res, 200, _announce(), head: q.method == 'HEAD');
+      }
+      if (p == '/pf/ask' && q.method == 'POST') return await _ask(q);
+      if (p == '/pf/files' && q.method == 'GET') return await _files(q);
+      if (p == '/pf/file' && (q.method == 'GET' || q.method == 'HEAD')) return await _file(q);
+      if (p.startsWith('/pf/')) return await _json(res, 405, {'error': 'method'});
+      return await _json(res, 404, {'error': 'no_route'});
+    } catch (e) {
+      AppLog.add('PF', 'handle error $e');
+      try {
+        await _json(res, 500, {'error': 'server'});
+      } catch (_) {
+        try {
+          await res.close();
+        } catch (_) {}
+      }
+    }
+  }
+
+  static Future<void> _json(HttpResponse res, int code, Map<String, dynamic> m, {bool head = false}) async {
+    final b = utf8.encode(jsonEncode(m));
+    res.statusCode = code;
+    res.headers.set('Content-Type', 'application/json; charset=utf-8');
+    res.headers.set('Cache-Control', 'no-store');
+    res.contentLength = b.length;
+    if (!head) res.add(b);
+    await res.close();
+  }
+
+  /// طلب موافقة من كمبيوتر: {id, name} → asking / approved+token (مرة واحدة) / rejected
+  static Future<void> _ask(HttpRequest q) async {
+    final res = q.response;
+    final buf = BytesBuilder(copy: false);
+    await for (final c in q) {
+      buf.add(c);
+      if (buf.length > 16384) return await _json(res, 400, {'error': 'bad_request'});
+    }
+    Map<String, dynamic> m;
+    try {
+      m = Map<String, dynamic>.from(jsonDecode(utf8.decode(buf.takeBytes())) as Map);
+    } catch (_) {
+      return await _json(res, 400, {'error': 'bad_request'});
+    }
+    final id = '${m['id'] ?? ''}'.trim();
+    var name = '${m['name'] ?? ''}'.trim();
+    if (!RegExp(r'^[A-Za-z0-9._-]{4,128}$').hasMatch(id)) {
+      return await _json(res, 400, {'error': 'bad_request'});
+    }
+    if (name.isEmpty) name = 'كمبيوتر';
+    if (name.length > 80) name = name.substring(0, 80);
+
+    final ap = approved;
+    final cur = ap[id];
+    if (cur != null && cur['delivered'] != true) {
+      // التوكن بيتبعت مرة واحدة بس بعد الموافقة
+      cur['delivered'] = true;
+      ap[id] = cur;
+      await _saveApproved(ap);
+      AppLog.add('PF', 'token delivered to $name ($id)');
+      return await _json(res, 200, {'state': 'approved', 'token': '${cur['token']}'});
+    }
+    final rej = _rejected[id];
+    if (rej != null && DateTime.now().difference(rej) < _rejectCooldown) {
+      return await _json(res, 200, {'state': 'rejected'});
+    }
+    // موافق له قبل كده والتوكن اتسلم وضاع من الكمبيوتر؟ يطلب موافقة من جديد (والتوكن بيتغير)
+    if (_askingId != id && !_queue.any((e) => e.id == id)) {
+      _queue.add((id: id, name: name));
+      AppLog.add('PF', 'ask from $name ($id)');
+      unawaited(Native.notify('طلب وصول لملفات التلفون', '«$name» عايز يوصل لملفات التلفون — افتح A2R Home ووافق أو ارفض'));
+      _pumpDialog();
+    }
+    return await _json(res, 200, {'state': 'asking'});
+  }
+
+  static void _pumpDialog() {
+    if (_askingId != null || _queue.isEmpty) return;
+    BuildContext? ctx;
+    try {
+      ctx = kNavKey.currentContext;
+    } catch (_) {
+      ctx = null; // الواجهة لسه مش جاهزة أصلًا — الطلب يفضل مستني ورد «asking» يطلع عادي
+    }
+    if (ctx == null) {
+      Timer(const Duration(seconds: 2), _pumpDialog); // نجرب بعد شوية
+      return;
+    }
+    final dialogCtx = ctx;
+    final req = _queue.removeAt(0);
+    _askingId = req.id;
+    unawaited(() async {
+      bool? ok;
+      try {
+        ok = await showDialog<bool>(
+          context: dialogCtx,
+          barrierDismissible: false,
+          builder: (d) => AlertDialog(
+            title: Text(req.name),
+            content: const Text(
+              'الكمبيوتر عايز يوصل لملفات التلفون ويقراها.\n\n'
+              'قراية بس: يقدر يتصفح وينسخ منه، مفيش تعديل ولا مسح على التلفون. '
+              'بيشتغل على واي فاي البيت وA2R Home مفتوح بس، وتقدر تلغي الموافقة أي وقت من تبويب الكمبيوتر.',
+              style: TextStyle(height: 1.6),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('رفض')),
+              FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('موافق دايمًا')),
+            ],
+          ),
+        );
+      } catch (e) {
+        AppLog.add('PF', 'ask dialog error $e');
+      }
+      _askingId = null;
+      if (ok == true) {
+        final r = Random.secure();
+        final token = List.generate(32, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+        final ap = approved;
+        ap[req.id] = {'name': req.name, 'token': token, 'at': DateTime.now().millisecondsSinceEpoch, 'delivered': false};
+        await _saveApproved(ap);
+        _rejected.remove(req.id);
+        AppLog.add('PF', 'approved ${req.name} (${req.id})');
+      } else {
+        _rejected[req.id] = DateTime.now();
+        AppLog.add('PF', 'rejected ${req.name} (${req.id})');
+      }
+      _pumpDialog();
+    }());
+  }
+
+  // ---- التخزين ----
+  static List<({String label, String path})> _roots() {
+    final out = <({String label, String path})>[(label: 'الذاكرة الداخلية', path: '/storage/emulated/0')];
+    try {
+      final sds = <String>[];
+      for (final e in Directory('/storage').listSync(followLinks: false)) {
+        final n = e.path.split('/').last;
+        if (n == 'emulated' || n == 'self') continue;
+        if (!RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(n)) continue;
+        if (e is Directory) sds.add(e.path);
+      }
+      sds.sort();
+      for (final p in sds) {
+        out.add((label: sds.length == 1 ? 'كارت الذاكرة' : 'كارت الذاكرة (${p.split('/').last})', path: p));
+      }
+    } catch (_) {} // من غير صلاحية /storage ممكن ما تتقريش — الداخلية بس
+    return out;
+  }
+
+  /// صلاحية «الوصول لكل الملفات»؟ من Dart مفيش فحص مباشر —
+  /// بنجرب قراية فولدر معروف بره التطبيق، والنجاح/الفشل هو المؤشر
+  static Future<bool> allFiles({bool fresh = false}) async {
+    if (!fresh && _allFilesCache != null && DateTime.now().difference(_allFilesAt).inSeconds < 10) {
+      return _allFilesCache!;
+    }
+    var ok = false;
+    for (final p in const ['/storage/emulated/0/Download', '/storage/emulated/0/DCIM', '/storage/emulated/0']) {
+      if (await _canList(p)) {
+        ok = true;
+        break;
+      }
+    }
+    _allFilesCache = ok;
+    _allFilesAt = DateTime.now();
+    return ok;
+  }
+
+  static Future<bool> _canList(String p) async {
+    try {
+      await Directory(p).list(followLinks: false).take(1).toList().timeout(const Duration(seconds: 2));
+      return true;
+    } catch (_) {
+      return false; // ممنوع أو مش موجود — من غير ما نقع
+    }
+  }
+
+  /// الفاضي/الكلي لجذر تخزين (df بتاعة النظام؛ لو معرفناش null والكمبيوتر بيعديها)
+  static Future<({int? free, int? total})> _space(String path) async {
+    final c = _dfCache[path];
+    if (c != null && DateTime.now().difference(c.at).inSeconds < 60) return (free: c.free, total: c.total);
+    int? free, total;
+    try {
+      final r = await Process.run('df', ['-k', path]).timeout(const Duration(seconds: 3));
+      final lines = '${r.stdout}'.trim().split('\n');
+      if (lines.length >= 2) {
+        final f = lines.last.trim().split(RegExp(r'\s+'));
+        // Filesystem 1K-blocks Used Available Use% Mounted
+        if (f.length >= 4) {
+          total = (int.tryParse(f[1]) ?? 0) * 1024;
+          free = (int.tryParse(f[3]) ?? 0) * 1024;
+          if (total <= 0) {
+            total = null;
+            free = null;
+          }
+        }
+      }
+    } catch (_) {}
+    _dfCache[path] = (free: free, total: total, at: DateTime.now());
+    return (free: free, total: total);
+  }
+
+  static String _norm(String p) {
+    var s = p.trim();
+    while (s.length > 1 && s.endsWith('/')) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
+
+  /// المسار الحقيقي بعد فك الروابط و.. — لازم يكون جوه جذر تخزين ومش بيانات تطبيق خاصة.
+  /// null = ممنوع أو مش موجود. (القراية نفسها بتحصل بالمسار المطلوب، والحقيقي للفحص بس)
+  static ({String canon, String root, String rootCanon})? _insideRoot(String path) {
+    final p = _norm(path);
+    if (!p.startsWith('/') || p.contains('\u0000')) return null;
+    String canon;
+    try {
+      canon = _norm(File(p).resolveSymbolicLinksSync());
+    } catch (_) {
+      return null;
+    }
+    for (final r in _roots()) {
+      String rc;
+      try {
+        rc = _norm(Directory(r.path).resolveSymbolicLinksSync());
+      } catch (_) {
+        rc = r.path;
+      }
+      if (canon != rc && !canon.startsWith('$rc/')) continue;
+      // بيانات التطبيقات الخاصة (Android/data و Android/obb) بره اللعبة حتى لو الصلاحية موجودة
+      final rel = canon == rc ? '' : canon.substring(rc.length + 1).toLowerCase();
+      if (rel == 'android/data' || rel.startsWith('android/data/') || rel == 'android/obb' || rel.startsWith('android/obb/')) {
+        return null;
+      }
+      return (canon: canon, root: r.path, rootCanon: rc);
+    }
+    return null;
+  }
+
+  static Future<void> _files(HttpRequest q) async {
+    final res = q.response;
+    if (!_tokenOk(q.headers.value('x-a2r-pf-token'))) {
+      return await _json(res, 401, {'error': 'need_approval'});
+    }
+    final raw = q.uri.queryParameters['path'];
+    final all = await allFiles();
+    if (raw == null || raw.trim().isEmpty) {
+      final items = <Map<String, dynamic>>[];
+      for (final r in _roots()) {
+        final sp = await _space(r.path);
+        items.add({'n': r.label, 'd': true, 'root': true, 'path': r.path, 'free': sp.free, 'total': sp.total});
+      }
+      final places = <Map<String, dynamic>>[
+        for (final pl in const [
+          ('التنزيلات', '/storage/emulated/0/Download'),
+          ('الكاميرا', '/storage/emulated/0/DCIM'),
+          ('الصور', '/storage/emulated/0/Pictures'),
+          ('المستندات', '/storage/emulated/0/Documents'),
+          ('الموسيقى', '/storage/emulated/0/Music'),
+          ('الفيديو', '/storage/emulated/0/Movies'),
+          ('واتساب', '/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media'),
+        ])
+          if (Directory(pl.$2).existsSync()) {'label': pl.$1, 'path': pl.$2},
+      ];
+      return await _json(res, 200, {'path': '', 'up': null, 'roots': true, 'allFiles': all, 'places': places, 'items': items});
+    }
+    final path = _norm(raw);
+    final inside = _insideRoot(path);
+    if (inside == null) {
+      final exists = FileSystemEntity.typeSync(path, followLinks: false) != FileSystemEntityType.notFound;
+      return await _json(res, exists ? 403 : 404, {'error': exists ? 'forbidden' : 'not_found'});
+    }
+    if (FileSystemEntity.typeSync(path) != FileSystemEntityType.directory) {
+      return await _json(res, 400, {'error': 'not_dir'});
+    }
+    final parentRel = inside.canon == inside.rootCanon ? '' : inside.canon.substring(inside.rootCanon.length + 1).toLowerCase();
+    final items = <Map<String, dynamic>>[];
+    var partial = false;
+    try {
+      await for (final e in Directory(path).list(followLinks: false)) {
+        final n = e.path.split('/').last;
+        if (n.isEmpty) continue;
+        // بيانات التطبيقات الخاصة متبانش في القايمة أصلًا
+        if (parentRel == 'android' && (n.toLowerCase() == 'data' || n.toLowerCase() == 'obb')) continue;
+        FileStat st;
+        try {
+          st = FileStat.statSync(e.path);
+        } catch (_) {
+          continue;
+        }
+        if (st.type == FileSystemEntityType.notFound) continue;
+        final isDir = st.type == FileSystemEntityType.directory;
+        items.add({'n': n, 'd': isDir, 's': isDir ? 0 : st.size, 'm': st.modified.millisecondsSinceEpoch});
+      }
+    } catch (_) {
+      partial = true; // ممنوع أو اتقطع في النص: اللي اتجمع بس، من غير ما نقع
+    }
+    items.sort((a, b) {
+      final da = a['d'] == true, db = b['d'] == true;
+      if (da != db) return da ? -1 : 1; // فولدرات الأول
+      final c = '${a['n']}'.toLowerCase().compareTo('${b['n']}'.toLowerCase());
+      return c != 0 ? c : '${a['n']}'.compareTo('${b['n']}');
+    });
+    // اللي فوقه: جذر التخزين → قايمة الجذور ('')، غير كده الفولدر اللي فوقه
+    final String up;
+    if (path == inside.root || inside.canon == inside.rootCanon) {
+      up = '';
+    } else {
+      final i = path.lastIndexOf('/');
+      final parent = i > 0 ? path.substring(0, i) : '';
+      up = (parent == '/storage' || parent == '/storage/emulated' || parent.isEmpty) ? '' : parent;
+    }
+    return await _json(res, 200, {
+      'path': path,
+      'up': up,
+      'roots': false,
+      'allFiles': partial ? false : all,
+      if (partial) 'partial': true,
+      'items': items,
+    });
+  }
+
+  static Future<void> _file(HttpRequest q) async {
+    final res = q.response;
+    if (!_tokenOk(q.headers.value('x-a2r-pf-token'))) {
+      return await _json(res, 401, {'error': 'need_approval'});
+    }
+    final path = _norm(q.uri.queryParameters['path'] ?? '');
+    if (_insideRoot(path) == null) {
+      final exists = FileSystemEntity.typeSync(path, followLinks: false) != FileSystemEntityType.notFound;
+      return await _json(res, exists ? 403 : 404, {'error': exists ? 'forbidden' : 'not_found'});
+    }
+    final st = FileStat.statSync(path);
+    if (st.type != FileSystemEntityType.file) {
+      return await _json(res, 400, {'error': 'not_file'});
+    }
+    final len = st.size;
+    final name = path.split('/').last;
+    res.headers.set('Content-Type', pfMimeOf(name));
+    res.headers.set('Accept-Ranges', 'bytes');
+    res.headers.set('Content-Disposition', pfDisposition(name));
+    res.headers.set('Last-Modified', HttpDate.format(st.modified.toUtc()));
+    res.bufferOutput = false; // بث على طول، الملفات الكبيرة متتخزنش في الذاكرة
+    final rangeH = q.headers.value('range');
+    // Range متعدد مش مدعوم: بنتجاهله ونبعت الملف كله (مسموح في HTTP) بدل رد ناقص
+    final multi = rangeH != null && rangeH.contains(',');
+    final range = (rangeH == null || multi) ? null : parseRange(rangeH, len);
+    if (rangeH != null && !multi && range == null) {
+      res.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      res.headers.set('Content-Range', 'bytes */$len');
+      res.contentLength = 0;
+      await res.close();
+      return;
+    }
+    try {
+      if (range != null) {
+        res.statusCode = HttpStatus.partialContent;
+        res.headers.set('Content-Range', 'bytes ${range.$1}-${range.$2}/$len');
+        res.contentLength = range.$2 - range.$1 + 1;
+        if (q.method != 'HEAD') await res.addStream(File(path).openRead(range.$1, range.$2 + 1));
+      } else {
+        res.contentLength = len;
+        if (q.method != 'HEAD' && len > 0) await res.addStream(File(path).openRead());
+      }
+      await res.close();
+    } catch (_) {
+      // الكمبيوتر قفل الاتصال في النص — عادي، من غير لوج مزعج
+      try {
+        await res.close();
+      } catch (_) {}
+    }
+  }
+}
+
+/// فتح إعدادات أندرويد «الوصول لكل الملفات» — لو معرفناش نفتحها، إرشاد نصي واضح
+Future<void> pfOpenAllFilesSettings(BuildContext context) async {
+  var ok = false;
+  try {
+    ok = await launchUrl(
+      Uri.parse('intent:#Intent;action=android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION;end'),
+      mode: LaunchMode.externalApplication,
+    );
+  } catch (_) {}
+  if (ok || !context.mounted) return;
+  await showDialog<void>(
+    context: context,
+    builder: (d) => AlertDialog(
+      title: const Text('الوصول لكل الملفات'),
+      content: const Text(
+        'معرفتش أفتح الإعدادات على طول. افتحها بإيدك:\n\n'
+        '1) إعدادات التلفون ← التطبيقات ← A2R Home\n'
+        '2) «الوصول الخاص» أو «الأذونات» (الاسم بيختلف من تلفون للتاني)\n'
+        '3) «الوصول لكل الملفات» ← اسمح\n\n'
+        'وبعدين ارجع هنا ودوس «اتأكد تاني».',
+        style: TextStyle(height: 1.6),
+      ),
+      actions: [FilledButton(onPressed: () => Navigator.pop(d), child: const Text('تمام'))],
+    ),
+  );
+}
+
+/// كارت «ملفات التلفون من الكمبيوتر» في تبويب الكمبيوتر: الحالة + الصلاحية + إلغاء الموافقات
+class PhoneFilesCard extends StatefulWidget {
+  const PhoneFilesCard({super.key});
+  @override
+  State<PhoneFilesCard> createState() => _PhoneFilesCardState();
+}
+
+class _PhoneFilesCardState extends State<PhoneFilesCard> {
+  bool? _all; // صلاحية الوصول لكل الملفات (null = لسه بنتأكد)
+  String _ip = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    final all = await PhoneFilesServer.allFiles(fresh: true);
+    var ip = '';
+    try {
+      final ips = <String>[];
+      for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+        for (final a in i.addresses) {
+          if (pfIsPrivateIp(a.address)) ips.add(a.address);
+        }
+      }
+      ip = ips.where((a) => a.startsWith('192.168.')).firstOrNull ?? ips.firstOrNull ?? '';
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _all = all;
+        _ip = ip;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: PhoneFilesServer.rev,
+      builder: (context, _) {
+        final up = PhoneFilesServer.httpUp;
+        final ap = PhoneFilesServer.approved.entries.toList()
+          ..sort((a, b) => ((b.value['at'] as num?) ?? 0).compareTo((a.value['at'] as num?) ?? 0));
+        return FoldCard(
+          id: 'phonefiles',
+          title: 'ملفات التلفون من الكمبيوتر',
+          icon: Icons.phone_android_rounded,
+          subtitle: up
+              ? 'شغالة طول ما التطبيق مفتوح${_ip.isEmpty ? '' : ' • العنوان اليدوي: $_ip:$kPfHttpPort'}'
+              : 'مش شغالة دلوقتي — بتحاول لوحدها',
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text(
+              'الكمبيوتر يقدر يتصفح ملفات التلفون ويقراها وينسخ منها (قراية بس، مفيش تعديل ولا مسح) '
+              'على واي فاي البيت وA2R Home مفتوح. أول مرة هيطلب موافقتك هنا على التلفون.',
+              style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6),
+            ),
+            if (up && !PhoneFilesServer.udpUp) ...[
+              const SizedBox(height: 8),
+              Text(
+                'الاكتشاف التلقائي مش شغال دلوقتي (Link على نفس التلفون واخد البورت؟) — '
+                'اكتب العنوان اليدوي في الكمبيوتر${_ip.isEmpty ? '' : ': $_ip:$kPfHttpPort'}.',
+                style: const TextStyle(fontSize: 12.5, color: kGold, height: 1.6),
+              ),
+            ],
+            const SizedBox(height: 10),
+            if (_all == null)
+              const Text('بنتأكد من صلاحية الوصول لكل الملفات…', style: TextStyle(fontSize: 12.5, color: kMuted))
+            else if (_all == true)
+              const Row(children: [
+                Icon(Icons.check_circle_rounded, color: kOk, size: 18),
+                SizedBox(width: 6),
+                Expanded(child: Text('الوصول لكل الملفات شغال — الكمبيوتر هيشوف كل الفولدرات', style: TextStyle(fontSize: 12.5, color: kMuted))),
+              ])
+            else
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(color: const Color(0x22E0A000), borderRadius: BorderRadius.circular(14)),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const Text('صلاحية «الوصول لكل الملفات» مش شغالة', style: TextStyle(fontWeight: FontWeight.w700, color: kGold)),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'من غيرها الكمبيوتر هيشوف قايمة ناقصة أو فاضية. شغّلها: إعدادات التلفون ← التطبيقات ← A2R Home '
+                    '← «الوصول الخاص» أو «الأذونات» ← «الوصول لكل الملفات» ← اسمح.',
+                    style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(spacing: 8, runSpacing: 8, children: [
+                    FilledButton.icon(
+                      onPressed: () => pfOpenAllFilesSettings(context),
+                      icon: const Icon(Icons.folder_open_rounded),
+                      label: const Text('افتح إعدادات الوصول لكل الملفات'),
+                    ),
+                    OutlinedButton.icon(onPressed: _refresh, icon: const Icon(Icons.refresh_rounded), label: const Text('اتأكد تاني')),
+                  ]),
+                ]),
+              ),
+            const SizedBox(height: 12),
+            const Text('الكمبيوترات الموافق لها', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+            if (ap.isEmpty)
+              const Padding(
+                padding: EdgeInsets.only(top: 6),
+                child: Text('مفيش كمبيوتر موافق له لسه — أول ما كمبيوتر يطلب هيظهر طلب الموافقة هنا على التلفون.',
+                    style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6)),
+              )
+            else
+              for (final e in ap)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.desktop_windows_rounded, color: kGold),
+                  title: Text('${e.value['name'] ?? e.key}'),
+                  subtitle: Text('وافقت له ${fmtAgo(((e.value['at'] as num?) ?? 0).toInt())}', style: const TextStyle(fontSize: 12, color: kMuted)),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      if (await confirm(context, 'تلغي موافقة «${e.value['name'] ?? e.key}»؟ الكمبيوتر ده مش هيقدر يوصل لملفات التلفون تاني إلا لو وافقت من جديد.')) {
+                        await PhoneFilesServer.revoke(e.key);
+                      }
+                    },
+                    child: const Text('إلغاء', style: TextStyle(color: kBad)),
+                  ),
+                ),
+          ]),
+        );
+      },
+    );
+  }
+}
+
 class PcPage extends StatefulWidget {
   const PcPage({super.key});
   @override
@@ -26111,6 +26910,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
           ),
         ),
       const PcInboxBar(), // v2.0: اللي جاي من الكمبيوتر
+      const PhoneFilesCard(), // PF1: ملفات التلفون من الكمبيوتر (حالة/صلاحية/إلغاء موافقة)
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: SegmentedButton<int>(
@@ -26169,6 +26969,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
             onTap: () => pairWith(p.host),
           ),
         ),
+      const PhoneFilesCard(), // PF1: ملفات التلفون من الكمبيوتر (حالة/صلاحية/إلغاء موافقة)
     ]);
   }
 }
@@ -27485,6 +28286,98 @@ String pcDur(Duration d) {
   return h > 0 ? '$h:${m.toString().padLeft(2, '0')}:${sec.toString().padLeft(2, '0')}' : '$m:${sec.toString().padLeft(2, '0')}';
 }
 
+
+/// «على الريسيفر» لملف مفتوح من الكمبيوتر:
+/// فيديو/صوت بيتبث كمبيوتر ← موبايل (بروكسي) ← ريسيفر من غير نسخ، والتوكن في هيدر البروكسي بس
+/// (الريسيفر بياخد رابط الموبايل المؤقت، مبيشوفش التوكن). الصورة بتنزل نسخة مؤقتة على الموبايل
+/// وبتروح بنفس سلّم/تحويل صور الموبايل اللي الريسيفر بيقبلها.
+Future<void> pcCastToReceiver(BuildContext context, PcClient pc, String path, String name) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final nav = Navigator.of(context);
+  void say(String m) => messenger.showSnackBar(SnackBar(content: Text(m)));
+  final cs = CastState.I;
+  try {
+    if (cs.current == null && cs.gm == null) await cs.discover(); // اختار الريسيفر لو لسه متختارش
+    if (pcIsImage(name)) {
+      say('بجهّز الصورة من الكمبيوتر…');
+      final f = await _pcCastTempFile(pc, path, name);
+      cs.queue.removeWhere((q) => q.file?.path == f.path);
+      await cs.add(QueueItem(name, f.path, file: f, noHistory: true));
+    } else {
+      final url = pc.streamUrl(path);
+      cs.queue.removeWhere((q) => q.file == null && q.url == url);
+      await cs.add(QueueItem(name, url, secretHeaders: pc.streamHeaders, viaPhone: true, mime: pfMimeOf(name), noHistory: true));
+    }
+  } catch (e) {
+    say('مقدرتش أعرض على الريسيفر: ${castErrorAr(e)}');
+    return; // نفضل في الصفحة علشان يقدر يجرب تاني أو يتصل بالريسيفر الأول
+  }
+  // اتبعت: نقفل صفحة الموبايل ونروح لتبويب الكاست (التحكم وملحوظة الحالة هناك)
+  nav.pop();
+  kGoTab.value = null;
+  kGoTab.value = 1;
+  say('اتبعت للريسيفر — التحكم من تبويب الكاست');
+}
+
+/// تنزيل صورة الكمبيوتر لملف مؤقت (بث على القرص، مش في الذاكرة) علشان سلّم صور الريسيفر
+Future<File> _pcCastTempFile(PcClient pc, String path, String name) async {
+  final dir = Directory('${(await getTemporaryDirectory()).path}/cast_pc');
+  await dir.create(recursive: true);
+  final ext = pcExtOf(name);
+  final f = File('${dir.path}/pc_${md5Hex('$path|$name').substring(0, 16)}${ext.isEmpty ? '' : '.$ext'}');
+  final hc = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+  try {
+    final rq = await hc.getUrl(Uri.parse(pc.streamUrl(path))).timeout(const Duration(seconds: 10));
+    pc.streamHeaders.forEach(rq.headers.set);
+    final rs = await rq.close().timeout(const Duration(seconds: 15));
+    if (rs.statusCode == 401) {
+      await rs.drain<void>();
+      throw const PcAuthError();
+    }
+    if (rs.statusCode != 200) {
+      await rs.drain<void>();
+      throw StateError('الكمبيوتر رد ${rs.statusCode} — مقدرتش أجيب الصورة');
+    }
+    final sink = f.openWrite();
+    try {
+      await sink.addStream(rs.timeout(const Duration(seconds: 30)));
+    } finally {
+      await sink.close();
+    }
+  } finally {
+    hc.close(force: true);
+  }
+  if (!await f.exists() || await f.length() == 0) throw StateError('الصورة وصلت فاضية من الكمبيوتر');
+  return f;
+}
+
+/// زرار «على الريسيفر» في صفحات ملفات الكمبيوتر
+class PcCastButton extends StatefulWidget {
+  final PcClient pc;
+  final String path, name;
+  const PcCastButton({super.key, required this.pc, required this.path, required this.name});
+  @override
+  State<PcCastButton> createState() => _PcCastButtonState();
+}
+
+class _PcCastButtonState extends State<PcCastButton> {
+  bool _busy = false;
+  @override
+  Widget build(BuildContext context) => TextButton.icon(
+        onPressed: _busy
+            ? null
+            : () async {
+                setState(() => _busy = true);
+                await pcCastToReceiver(context, widget.pc, widget.path, widget.name);
+                if (mounted) setState(() => _busy = false);
+              },
+        icon: _busy
+            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: kGold))
+            : const Icon(Icons.cast_rounded, color: kGold),
+        label: const Text('على الريسيفر', style: TextStyle(color: kGold, fontWeight: FontWeight.w700)),
+      );
+}
+
 /// تشغيل فيديو/صوت من الكمبيوتر على الموبايل بثًّا على طول (من غير نسخ) —
 /// السرعة على قد الواي فاي: الفيديو العادي بيبدأ في ثواني، و4K عالي ممكن يقطّع لو الشبكة ضعيفة.
 class PcStreamPage extends StatefulWidget {
@@ -27550,7 +28443,11 @@ class _PcStreamPageState extends State<PcStreamPage> {
     final isVideo = pcIsVideo(widget.name);
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(backgroundColor: Colors.black, title: Text(widget.name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 14))),
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        title: Text(widget.name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 14)),
+        actions: [PcCastButton(pc: widget.pc, path: widget.path, name: widget.name)],
+      ),
       body: Column(children: [
         Expanded(
           child: Center(
@@ -27608,7 +28505,11 @@ class PcImagePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
         backgroundColor: Colors.black,
-        appBar: AppBar(backgroundColor: Colors.black, title: Text(name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 14))),
+        appBar: AppBar(
+          backgroundColor: Colors.black,
+          title: Text(name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 14)),
+          actions: [PcCastButton(pc: pc, path: path, name: name)],
+        ),
         body: Center(
           child: InteractiveViewer(
             maxScale: 6,
@@ -27913,10 +28814,27 @@ class _PcFilesViewState extends State<PcFilesView> {
           ),
         ),
       if (oldPc)
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          child: Text('نسخة A2R PC على الكمبيوتر قديمة: شايف فولدر التنزيلات بس. حدّثها من Releases علشان توصل لكل البارتيشنات وتشغّل على طول.',
-              style: TextStyle(fontSize: 12, color: kGold)),
+        Card(
+          margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+          color: const Color(0x22E0A000),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('نسخة A2R PC على الكمبيوتر قديمة — شايف فولدر التنزيلات بس', style: TextStyle(fontWeight: FontWeight.w700, color: kGold)),
+              const SizedBox(height: 6),
+              const Text(
+                '1) افتح شباك A2R PC على الكمبيوتر ودوس «تحديث» لو ظاهر، أو نزّل أحدث نسخة من Releases وركّبها.\n'
+                '2) بعد ما التحديث يخلّص والبرنامج يفتح تاني، ارجع هنا ودوس «البارتيشنات».',
+                style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6),
+              ),
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                onPressed: loading ? null : () => load(),
+                icon: const Icon(Icons.storage_rounded),
+                label: const Text('البارتيشنات'),
+              ),
+            ]),
+          ),
         ),
       if (progress.isNotEmpty) Padding(padding: const EdgeInsets.all(4), child: Text(progress, style: const TextStyle(fontSize: 12, color: kGold))),
       if (progFrac != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2), child: LinearProgressIndicator(value: progFrac!.clamp(0.0, 1.0), minHeight: 5)),

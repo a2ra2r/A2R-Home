@@ -12,6 +12,9 @@
   بيتفعّل لوحده أول مرة.
 - نقل Link: الكمبيوتر بيظهر في رادار A2R Link (موبايلات البيت) — استقبال وإرسال ملفات وفولدرات كاملة بطلب واحد وقبول واحد
   (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
+- ملفات التلفونات (تاب رابع، PF1): الكمبيوتر يتصفح ملفات أي تلفون عليه Home (47812) أو Link (47810) بعد موافقة
+  من التلفون أول مرة (التوكن محفوظ في pf.json)، وينسخ منها لـ Downloads\A2R بيكمل من مكانه لو اتقطع.
+- التحديث بينزّل لوحده في الخلفية أول ما يلاقي نسخة جديدة، والتركيب بدوسة «ركّبه» بس.
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
@@ -2126,6 +2129,7 @@ X2_XV = 2
 X2_CAPS = "multi,cancel,resume,folder,trust,queue,pad,pad4,padinput"
 LINK_UDP = 47811
 LINK_HTTP = 47810
+HOME_HTTP = 47812  # A2R Home (ملفات التلفون PF1)
 X2_MAX_FILES = 2000
 # حد حجم الملف 1 تيرا (كان 8 جيجا — أيزو 8.43 جيجا كان بيترفض في الـ offer قبل ما يظهر
 # شباك القبول أصلًا، والموبايل يقول «اتقطع» عند 0 بايت). الحد العملي هو مساحة القرص.
@@ -3093,23 +3097,53 @@ class X2Job:
             self.state = "failed"
 
 
+def _pf_capable(j):
+    """التلفون بيعلن PF1؟ pf صريحة (1/true/"pf1") أو caps فيها pf — أشكال الإعلان
+    ممكن تختلف بين Home وLink، فبنقبل أي شكل واضح منهم."""
+    pf = j.get("pf")
+    if pf is True or (isinstance(pf, (int, float)) and pf >= 1):
+        return True
+    if isinstance(pf, str) and pf.strip().lower() in ("1", "true", "yes", "pf", "pf1"):
+        return True
+    if isinstance(pf, dict) and pf:
+        return True
+    caps = j.get("caps")
+    if isinstance(caps, str):
+        toks = [t.strip().lower() for t in re.split(r"[,;| ]+", caps) if t.strip()]
+        return any(t in ("pf", "pf1", "phonefiles", "phone-files") for t in toks)
+    if isinstance(caps, (list, tuple)):
+        return any(str(t).strip().lower() in ("pf", "pf1", "phonefiles", "phone-files") for t in caps)
+    if isinstance(caps, dict):
+        return bool(caps.get("pf") or caps.get("pf1"))
+    return False
+
+
 def x2_peer(j, host, my_id):
-    """رد UDP/hello → جهاز يستقبل (A2R Link أو كمبيوتر تاني عليه A2R PC الجديد)"""
+    """رد UDP/hello → جهاز (A2R Link أو A2R Home أو كمبيوتر تاني عليه A2R PC الجديد).
+    Home/Link اللي من غير pf بيظهروا برضه (علشان الشباك يقول «حدّث التطبيق») بس pf=False."""
     if not isinstance(j, dict):
         return None
     a = j.get("a2r")
-    if a not in ("link", "pc"):
+    if a not in ("link", "home", "pc"):
         return None
     pid = str(j.get("id") or "")
     if not pid or pid == my_id:
         return None
-    if a == "pc" and int(j.get("xv") or 0) < 2:
-        return None
     try:
-        port = int(j.get("port") or (LINK_HTTP if a == "link" else HTTP_PORT))
+        xv = int(j.get("xv") or 0)
     except (TypeError, ValueError):
-        port = LINK_HTTP
-    return {"id": pid, "name": str(j.get("name") or "جهاز")[:40], "host": host, "port": port, "xv": int(j.get("xv") or 0), "kind": a}
+        xv = 0
+    if a == "pc" and xv < 2:
+        return None
+    default_port = {"link": LINK_HTTP, "home": HOME_HTTP}.get(a, HTTP_PORT)
+    try:
+        port = int(j.get("port") or default_port)
+    except (TypeError, ValueError):
+        port = default_port
+    if not 1 <= port <= 65535:
+        port = default_port
+    return {"id": pid, "name": str(j.get("name") or "جهاز")[:40], "host": host, "port": port,
+            "xv": xv, "kind": a, "pf": _pf_capable(j), "caps": j.get("caps")}
 
 
 # ---------- الحالة (ID ثابت + «اقبل دايمًا» + سجل) — في APP_DIR
@@ -3296,7 +3330,7 @@ def x2_udp_loop():
 
 
 def x2_scan(wait=1.5):
-    """بيدوّر على موبايلات عليها A2R Link (وأجهزة A2R PC تانية) على نفس الشبكة"""
+    """بيدوّر على موبايلات عليها A2R Link أو A2R Home (وأجهزة A2R PC تانية) على نفس الشبكة"""
     out = {}
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -3355,6 +3389,460 @@ def x2_hello_ip(ip):
         except Exception:
             pass
     return None
+
+
+# ---------------------------------------------------------------- ملفات التلفونات (PF1)
+# الكمبيوتر يتصفح ملفات أي تلفون عليه A2R Home (47812) أو A2R Link (47810) وينسخ منها:
+#   POST /pf/ask {id, name} كل ثانيتين لحد 120 ثانية → asking / approved+token / rejected
+#   GET  /pf/files[?path=]  (هيدر X-A2R-PF-Token) → من غير path: جذور واختصارات وallFiles،
+#        وبـpath: فولدرات وملفات {n,d,s,m}
+#   GET  /pf/file?path=     (نفس الهيدر + Range) → النسخ بيكمل من .part في Downloads\A2R
+# التوكن بيتحفظ في APP_DIR/pf.json مربوط بـid التلفون؛ 401 بيمسحه وبيطلب موافقة من جديد.
+# كل ده منطق صافي من غير Qt (بيتجرّب بسيرفر وهمي) — الشباك بيناديه على ثريدات.
+import http.client as _http_client
+
+PF_FILE = os.path.join(APP_DIR, "pf.json")
+PF_ASK_S = 120.0
+PF_ASK_EVERY = 2.0
+_pf_lock = threading.Lock()
+
+
+class PfError(Exception):
+    """خطأ برسالة عربي جاهزة للشباك. kind: net|auth|rejected|cancelled|perm|space|old|proto"""
+    def __init__(self, msg, kind="net"):
+        super().__init__(msg)
+        self.kind = kind
+
+
+# ---------- التوكن المحفوظ (pf.json — مربوط بـid التلفون، مش بالاسم ولا الـIP)
+def _pf_load():
+    try:
+        with open(PF_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _pf_save(d):
+    try:
+        os.makedirs(os.path.dirname(PF_FILE) or APP_DIR, exist_ok=True)
+        tmp = PF_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, PF_FILE)
+    except Exception:
+        pass
+
+
+def pf_token_for(pid):
+    e = _pf_load().get(str(pid or ""))
+    if isinstance(e, dict):
+        return str(e.get("token") or "")
+    return str(e or "")
+
+
+def pf_save_token(pid, token, name=""):
+    if not pid or not token:
+        return
+    with _pf_lock:
+        d = _pf_load()
+        d[str(pid)] = {"token": str(token), "name": str(name or "")[:40], "t": int(time.time())}
+        _pf_save(d)
+
+
+def pf_clear_token(pid):
+    with _pf_lock:
+        d = _pf_load()
+        if d.pop(str(pid or ""), None) is not None:
+            _pf_save(d)
+
+
+# ---------- HTTP صغير للتلفون (شبكة البيت بس)
+def _pf_request(peer, method, path, token="", body=None, range_start=None, timeout=15):
+    """بيرجع (conn, resp) واللي بينادي يقفل conn. الأخطاء PfError بالعربي."""
+    host = str((peer or {}).get("host") or "")
+    try:
+        port = int((peer or {}).get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not 1 <= port <= 65535 or not is_lan(host):
+        raise PfError("عنوان التلفون مش على شبكة البيت — اتأكد إنه على نفس الواي فاي.", "net")
+    headers = {"Accept": "application/json", "User-Agent": "A2R-PC/" + VERSION}
+    if token:
+        headers["X-A2R-PF-Token"] = token
+    if range_start:
+        headers["Range"] = "bytes=%d-" % int(range_start)
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(data))
+    conn = _http_client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request(method, path, body=data, headers=headers)
+        return conn, conn.getresponse()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise PfError("التلفون مش بيرد — اتأكد إنه على نفس الواي فاي وإن التطبيق فاتح عليه.", "net")
+
+
+def _pf_json(peer, method, path, token="", body=None, timeout=15):
+    """طلب JSON → (status, dict). 401/403/404 بيترجموا في اللي بينادي حسب السياق."""
+    conn, resp = _pf_request(peer, method, path, token=token, body=body, timeout=timeout)
+    try:
+        raw = resp.read(4 * 1024 * 1024)
+        status = resp.status
+    except Exception:
+        raise PfError("التلفون قطع الاتصال وهو بيرد — جرّب تاني.", "net")
+    finally:
+        conn.close()
+    try:
+        j = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:
+        j = {}
+    return status, j if isinstance(j, dict) else {"items": j}
+
+
+def _pf_auth_or_raise(peer, status, what="التلفون"):
+    """401 = التوكن مات: نمسح المحفوظ ونطلب موافقة من جديد. بيرجع True لو عدى."""
+    if status == 401:
+        pf_clear_token((peer or {}).get("id"))
+        raise PfError("الموافقة اللي كانت محفوظة مبقتش شغالة — هنطلب موافقة من التلفون من جديد.", "auth")
+    if status == 403:
+        raise PfError("%s رفض الوصول — يمكن الصلاحية اتشالت من التلفون، فعّلها من التطبيق وجرّب تاني." % what, "perm")
+    if status == 404:
+        raise PfError("اللي طلبته مش موجود على التلفون (يمكن اتنقل أو اتمسح) — حدّث القايمة وجرّب تاني.", "proto")
+    if status >= 400:
+        raise PfError("التلفون رد بخطأ (%d) — جرّب تاني، ولو فضل كده حدّث التطبيق على التلفون." % status, "proto")
+    return True
+
+
+def pf_hello_ip(ip):
+    """عنوان يدوي لملفات التلفونات: بنجرب 47810 و47812 على /hello و/pf/hello.
+    بنفضّل اللي بيعلن pf، ولو مفيش بنرجّع أول تلفون رد (علشان يظهر «حدّث التطبيق»)."""
+    ip = str(ip or "").strip()
+    if not ip or not is_lan(ip):
+        return None
+    found = None
+    for port in (LINK_HTTP, HOME_HTTP):
+        kind = "link" if port == LINK_HTTP else "home"
+        here = None
+        for path in ("/hello", "/pf/hello"):
+            try:
+                conn = _http_client.HTTPConnection(ip, port, timeout=3)
+                conn.request("GET", path, headers={"User-Agent": "A2R-PC/" + VERSION})
+                resp = conn.getresponse()
+                raw = resp.read(256 * 1024)
+                conn.close()
+                if resp.status >= 400:
+                    continue
+                j = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                continue
+            if not isinstance(j, dict):
+                continue
+            p = x2_peer(j, ip, X2.my_id())
+            if p is None and path == "/pf/hello" and (j.get("id") or here):
+                # /pf/hello ممكن يرد من غير a2r — النوع معروف من البورت
+                jj = dict(j)
+                jj.setdefault("a2r", kind)
+                if here:
+                    jj.setdefault("id", here["id"])
+                    jj.setdefault("name", here["name"])
+                jj.setdefault("port", port)
+                if "pf" not in jj and "caps" not in jj:
+                    jj["pf"] = 1  # رد على /pf/hello أصلًا = بيدعم PF1
+                p = x2_peer(jj, ip, X2.my_id())
+            if p and p["kind"] in ("link", "home"):
+                if not j.get("port"):
+                    p["port"] = port  # رد من البورت ده أصلًا
+                if here and p["id"] == here["id"]:
+                    here["pf"] = here["pf"] or p["pf"]
+                    here["caps"] = p.get("caps") or here.get("caps")
+                else:
+                    here = p
+                if here["pf"]:
+                    return here
+        if here and found is None:
+            found = here
+    return found
+
+
+# ---------- الموافقة: POST /pf/ask كل ثانيتين لحد 120 ثانية
+def pf_ask_once(peer, my_id=None, my_name=None):
+    """مرة واحدة → {state: asking|approved|rejected, token}"""
+    body = {"id": my_id or X2.my_id(), "name": my_name or socket.gethostname()}
+    status, j = _pf_json(peer, "POST", "/pf/ask", body=body, timeout=5)
+    if status == 404:
+        raise PfError("نسخة التطبيق على التلفون قديمة ومفيهاش ملفات التلفونات — حدّث التطبيق على التلفون.", "old")
+    if status in (401, 403):
+        return {"state": "rejected", "token": ""}
+    if status >= 400:
+        raise PfError("التلفون رد بخطأ (%d) على طلب الموافقة — جرّب تاني." % status, "proto")
+    state = str(j.get("state") or j.get("status") or j.get("result") or "").strip().lower()
+    token = str(j.get("token") or j.get("pf_token") or "")
+    if state in ("approved", "accepted", "allowed", "ok", "granted") or (token and j.get("ok") is True):
+        if not token:
+            raise PfError("التلفون وافق بس مبعتش توكن — حدّث التطبيق على التلفون وجرّب تاني.", "proto")
+        return {"state": "approved", "token": token}
+    if state in ("rejected", "denied", "refused", "blocked") or j.get("ok") is False and state not in ("asking", "pending", "waiting"):
+        return {"state": "rejected", "token": ""}
+    return {"state": "asking", "token": ""}
+
+
+def pf_ask(peer, cancel=None, on_state=None, timeout_s=PF_ASK_S, every=PF_ASK_EVERY):
+    """بيكرر /pf/ask كل ثانيتين لحد الموافقة/الرفض/الإلغاء/120 ثانية.
+    on_state(state, msg) للشباك («وافق من التلفون…»). النجاح: التوكن يتحفظ ويرجع."""
+    cancel = cancel or threading.Event()
+    deadline = time.time() + timeout_s
+    last_err = ""
+    while True:
+        if cancel.is_set():
+            raise PfError("اتلغى طلب الموافقة.", "cancelled")
+        try:
+            r = pf_ask_once(peer)
+            last_err = ""
+        except PfError as e:
+            if e.kind in ("old", "proto"):
+                raise
+            r, last_err = {"state": "asking", "token": ""}, str(e)  # مش بيرد: نكمّل لحد آخر الوقت
+        if r["state"] == "approved":
+            pf_save_token(peer.get("id"), r["token"], peer.get("name"))
+            if on_state:
+                on_state("approved", "التلفون وافق ✓")
+            return r["token"]
+        if r["state"] == "rejected":
+            raise PfError("التلفون رفض طلب الوصول لملفاته — لو ده غلط، دوس على التلفون تاني ووافق من عليه.", "rejected")
+        if time.time() >= deadline:
+            raise PfError(last_err or "خلص وقت الموافقة ومحدش وافق من التلفون — جرّب تاني ووافق من التلفون.", "net")
+        if on_state:
+            on_state("asking", last_err or "وافق من التلفون…")
+        if cancel.wait(max(0.05, min(every, deadline - time.time()))):
+            raise PfError("اتلغى طلب الموافقة.", "cancelled")
+
+
+# ---------- التصفح: GET /pf/files
+def _pf_entry(e, parent="", default_dir=False):
+    if isinstance(e, str):
+        e = {"n": e.rsplit("/", 1)[-1] or e, "p": e, "d": True}
+    if not isinstance(e, dict):
+        return None
+    path = str(e.get("p") or e.get("path") or e.get("full") or "")
+    name = str(e.get("n") or e.get("name") or e.get("title") or (path.rstrip("/").rsplit("/", 1)[-1] if path else ""))
+    if not name and not path:
+        return None
+    if not path:
+        path = (parent.rstrip("/") + "/" + name) if parent else name
+    d = e.get("d", e.get("dir", e.get("isDir", e.get("folder", default_dir))))
+    try:
+        _sz = e.get("s", e.get("size"))
+        size = None if _sz is None else max(0, int(_sz))
+    except (TypeError, ValueError):
+        size = None
+    try:
+        mtime = int(e.get("m", e.get("mtime", e.get("modified", 0))) or 0)
+    except (TypeError, ValueError):
+        mtime = 0
+    return {"n": name or path, "p": path, "d": bool(d), "s": size, "m": mtime}
+
+
+def pf_files(peer, path=None, token=None):
+    """من غير path: جذور التخزين والاختصارات وallFiles. بـpath: اللي جوه الفولدر.
+    بيرجع {path, allFiles, roots, shortcuts, items} — items جاهزة للعرض على طول."""
+    tok = pf_token_for(peer.get("id")) if token is None else token
+    if not tok:
+        raise PfError("محتاج موافقة من التلفون الأول.", "auth")
+    q = "/pf/files" if not path else "/pf/files?path=" + quote(str(path), safe="")
+    status, j = _pf_json(peer, "GET", q, token=tok, timeout=30)
+    _pf_auth_or_raise(peer, status)
+    parent = str(j.get("path") or path or "")
+    def entries(key, default_dir):
+        raw = j.get(key)
+        if not isinstance(raw, list):
+            return []
+        return [x for x in (_pf_entry(e, parent, default_dir) for e in raw) if x]
+    roots = entries("roots", True) or entries("storages", True)
+    shortcuts = entries("shortcuts", True) or entries("quick", True)
+    items = []
+    for key in ("items", "entries", "files", "list", "children"):
+        items = entries(key, False)
+        if items:
+            break
+    if not path:
+        for e in roots:
+            e["root"] = True
+        for e in shortcuts:
+            e["shortcut"] = True
+        seen = {e["p"] for e in roots + shortcuts}
+        items = roots + shortcuts + [e for e in items if e["p"] not in seen]
+    all_files = j.get("allFiles", j.get("all_files", j.get("hasAllFiles")))
+    return {"path": parent, "allFiles": None if all_files is None else bool(all_files),
+            "roots": roots, "shortcuts": shortcuts, "items": items}
+
+
+def pf_parent(path):
+    """اللي فوقه: /a/b/c → /a/b، و/a → '' (الجذور)."""
+    p = str(path or "").rstrip("/")
+    if "/" not in p:
+        return ""
+    return p.rsplit("/", 1)[0]
+
+
+# ---------- النسخ: GET /pf/file مع Range واستكمال من .part
+def _pf_dest(dest_dir, name, size):
+    """مكان الحفظ: ملف موجود بنفس الاسم والحجم = هو نفسه (already)؛ حجم مختلف =
+    اسم برقم «name (1).ext»؛ و.part موجودة = نكمّل عليها. بيرجع (path, already)."""
+    stem, ext = os.path.splitext(name)
+    cands = [os.path.join(dest_dir, name)] + [
+        os.path.join(dest_dir, "%s (%d)%s" % (stem, i, ext)) for i in range(1, 100)]
+    if size is not None:
+        for p in cands:
+            try:
+                if os.path.isfile(p) and os.path.getsize(p) == size:
+                    return p, True
+            except OSError:
+                pass
+    for p in cands:  # استكمال قبل ما نفتح اسم جديد
+        if not os.path.exists(p) and os.path.exists(p + ".part"):
+            return p, False
+    for p in cands:
+        if not os.path.exists(p):
+            return p, False
+    return cands[-1], False
+
+
+def pf_download(peer, remote_path, name=None, size=None, dest_dir=None, token=None,
+                cancel=None, on_progress=None):
+    """ينسخ ملف من التلفون لـ Downloads\\A2R (RECV_DIR) بيكمل من .part لو اتقطع.
+    on_progress(got, total, speed, eta). بيرجع {path, size, resumed, already}.
+    الإلغاء/القطع بيسيب .part علشان النسخ الجاي يكمّل من مكانه."""
+    cancel = cancel or threading.Event()
+    dest_dir = dest_dir or RECV_DIR
+    safe = x2_name(name or str(remote_path or "").rstrip("/").rsplit("/", 1)[-1])
+    try:
+        size = None if size is None else max(0, int(size))
+    except (TypeError, ValueError):
+        size = None
+    os.makedirs(dest_dir, exist_ok=True)
+    final, already = _pf_dest(dest_dir, safe, size)
+    if already:
+        return {"path": final, "size": size, "resumed": 0, "already": True}
+    part = final + ".part"
+    have = os.path.getsize(part) if os.path.exists(part) else 0
+    if size is not None and have > size:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        have = 0
+    if size is not None and have == size and (size > 0 or os.path.exists(part)):
+        os.replace(part, final)  # كان كامل واتقطع قبل ما يتسمى باسمه النهائي
+        return {"path": final, "size": size, "resumed": have, "already": False}
+    if size is not None:
+        free = free_space(dest_dir)
+        if free is not None and size - have > free:
+            raise PfError("مفيش مساحة كفاية على الكمبيوتر: الملف %s والفاضي %s — فضّي مساحة وجرّب تاني."
+                          % (fmt_size(size - have), fmt_size(free)), "space")
+    tok = pf_token_for(peer.get("id")) if token is None else token
+    if not tok:
+        raise PfError("محتاج موافقة من التلفون الأول.", "auth")
+    resumed = have
+    for attempt in (0, 1):  # محاولة تانية واحدة لو الـRange اترفض (416) أو البداية غلط
+        if cancel.is_set():
+            raise PfError("اتلغى النسخ — اللي وصل محفوظ وهيكمل من مكانه لو نسخت تاني.", "cancelled")
+        q = "/pf/file?path=" + quote(str(remote_path), safe="")
+        conn, resp = _pf_request(peer, "GET", q, token=tok, range_start=have or None, timeout=30)
+        try:
+            status = resp.status
+            if status == 416 and have and attempt == 0:
+                resp.read()
+                conn.close()
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                have = resumed = 0
+                continue
+            _pf_auth_or_raise(peer, status)
+            total = size
+            cr = resp.getheader("Content-Range") or ""
+            m = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", cr)
+            if status == 206 and m:
+                if int(m.group(1)) != have:
+                    if attempt == 0 and have:
+                        resp.read()
+                        conn.close()
+                        have = resumed = 0
+                        continue
+                    raise PfError("التلفون بعت من مكان غلط — جرّب النسخ تاني وهيكمل من مكانه.", "proto")
+                if m.group(3) != "*":
+                    total = int(m.group(3))
+            elif have and status == 200:
+                have = resumed = 0  # التلفون تجاهل الـRange: نبدأ من الأول
+            if total is None:
+                try:
+                    total = have + int(resp.getheader("Content-Length") or 0) or None
+                except (TypeError, ValueError):
+                    total = None
+            if total is not None:
+                free = free_space(dest_dir)
+                if free is not None and total - have > free:
+                    raise PfError("مفيش مساحة كفاية على الكمبيوتر: اللي فاضل %s والفاضي %s — فضّي مساحة وجرّب تاني."
+                                  % (fmt_size(total - have), fmt_size(free)), "space")
+            got, lt, lg, speed = have, time.time(), have, 0.0
+            try:
+                with open(part, "ab" if have else "wb") as f:
+                    while True:
+                        if cancel.is_set():
+                            raise PfError("اتلغى النسخ — اللي وصل محفوظ وهيكمل من مكانه لو نسخت تاني.", "cancelled")
+                        try:
+                            chunk = resp.read(256 * 1024)
+                        except Exception:
+                            raise PfError("الاتصال اتقطع وانت بتنسخ — اللي وصل محفوظ، انسخ تاني وهيكمل من مكانه.", "net")
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        got += len(chunk)
+                        now = time.time()
+                        if on_progress and now - lt >= 0.25:
+                            inst = (got - lg) / max(0.01, now - lt)
+                            speed = inst if speed <= 0 else speed * 0.6 + inst * 0.4
+                            eta = int((total - got) / speed) if total and speed > 1 else -1
+                            on_progress(got, total or 0, speed, eta)
+                            lt, lg = now, got
+            except OSError as e:
+                if e.errno == errno.ENOSPC:
+                    raise PfError("القرص اتملى وانت بتنسخ — فضّي مساحة وانسخ تاني وهيكمل من مكانه.", "space")
+                raise PfError("مقدرتش أكتب على الكمبيوتر (%s) — اتأكد من المساحة والصلاحية وجرّب تاني." % e, "space")
+            if on_progress:
+                on_progress(got, total or got, speed, 0)
+            if total is not None and got != total:
+                raise PfError("النسخ مكمّلش (%s من %s) — اللي وصل محفوظ، انسخ تاني وهيكمل من مكانه."
+                              % (fmt_size(got), fmt_size(total)), "net")
+            # الحجم اتأكد: نسميه باسمه النهائي من غير ما نكتب فوق ملف مختلف ظهر في النص
+            if os.path.exists(final):
+                if total is not None and os.path.getsize(final) == total:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    return {"path": final, "size": total, "resumed": resumed, "already": True}
+                final, _a = _pf_dest(dest_dir, safe, total)
+                if os.path.exists(final):
+                    final = unique_path(dest_dir, safe)
+            os.replace(part, final)
+            return {"path": final, "size": total if total is not None else got,
+                    "resumed": resumed, "already": False}
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    raise PfError("مقدرتش أنسخ الملف من التلفون — جرّب تاني.", "net")
 
 
 # ---------------------------------------------------------------- v2.0: ابعت للموبايل (صندوق صادر — الموبايل هو اللي بيسحب)
@@ -4816,6 +5304,7 @@ class Updater:
     err = ""
     msg = ""            # نتيجة آخر فحص — بتظهر دايمًا في الشباك
     ready_path = ""
+    ready_version = ""  # النسخة اللي نزلت خلاص وجاهزة (علشان ما تنزلش تاني كل فحص)
     _told = ""
 
     @classmethod
@@ -4829,6 +5318,7 @@ class Updater:
         with cls.lock:
             if cls.state in ("checking", "downloading"):
                 return cls.avail
+            prev_state = cls.state  # ready/failed ما يضيعوش بمجرد فحص جديد
             cls.state = "checking"
             cls.msg = "بيفحص التحديث…"
         try:
@@ -4842,8 +5332,9 @@ class Updater:
         except Exception:
             found = None
             err = "مش عارف يوصل لGitHub — اتأكد إن فيه نت وحاول تاني"
+        auto_dl = False
         with cls.lock:
-            cls.state = "idle" if cls.state == "checking" else cls.state
+            cls.state = prev_state if cls.state == "checking" else cls.state
             if err:
                 cls.msg = err
                 log("فحص التحديث: " + err)
@@ -4851,14 +5342,26 @@ class Updater:
                 cls.msg = "في نسخة جديدة: A2R PC v" + found["version"]
             else:
                 cls.avail = None
+                cls.state = "idle"
                 cls.msg = "إنت على أحدث نسخة (v%s) ✓" % VERSION
                 log("فحص التحديث: أحدث نسخة v" + VERSION)
             if found:
                 cls.avail = found
+                if cls.state == "ready" and cls.ready_version == found["version"] and cls.ready_path and os.path.exists(cls.ready_path):
+                    cls.msg = "التحديث v%s جاهز، دوس ركّبه" % found["version"]
+                elif cls.state != "downloading":
+                    cls.state = "idle"  # جاهز القديم ما يتلخبطش مع النسخة الجديدة
+                    # بينزّل لوحده في الخلفية أول ما يلاقي نسخة جديدة (التركيب بس
+                    # هو اللي بدوسة — ما يركّبش لوحده أبدًا) علشان محدش يفضل على
+                    # نسخة قديمة شايفة زرار التنزيل بس.
+                    auto_dl = True
+                    cls.msg = "في نسخة جديدة v%s — بتنزّل لوحدها في الخلفية…" % found["version"]
                 if cls._told != found["version"]:
                     cls._told = found["version"]
-                    State.toasts.put(("في تحديث جديد", "A2R PC v%s — افتح الشباك ونزّله" % found["version"]))
-                    log("في تحديث جديد: v" + found["version"])
+                    State.toasts.put(("في تحديث جديد", "A2R PC v%s — بتنزّل لوحدها في الخلفية، ولما تجهز دوس ركّبه" % found["version"]))
+                    log("في تحديث جديد: v" + found["version"] + " — بيتنزّل لوحده في الخلفية")
+        if auto_dl:
+            threading.Thread(target=cls.download, daemon=True, name="a2r-update-dl").start()
         return found
 
     @classmethod
@@ -4876,6 +5379,9 @@ class Updater:
         with cls.lock:
             if not cls.avail or cls.state == "downloading":
                 return
+            if (cls.state == "ready" and cls.ready_version == cls.avail["version"]
+                    and cls.ready_path and os.path.exists(cls.ready_path)):
+                return  # نزلت خلاص وجاهزة — ما تنزلش تاني
             info = dict(cls.avail)
             cls.state, cls.err, cls.got, cls.speed = "downloading", "", 0, 0.0
         dst = os.path.join(UPDATE_DIR, "A2R-PC-%s.%s" % (info["version"], info.get("kind") or "exe"))
@@ -4925,9 +5431,9 @@ class Updater:
                 raise IOError("اللي نزل مش ملف تحديث سليم — اتمسح")
             os.replace(part, dst)
             with cls.lock:
-                cls.state, cls.ready_path, cls.got = "ready", dst, info["size"]
+                cls.state, cls.ready_path, cls.ready_version, cls.got = "ready", dst, info["version"], info["size"]
             log("التحديث v%s نزل وجاهز للتركيب" % info["version"])
-            State.toasts.put(("التحديث جاهز", "v%s — افتح الشباك ودوس «ركّبه»" % info["version"]))
+            State.toasts.put(("التحديث جاهز", "v%s جاهز، دوس ركّبه" % info["version"]))
         except Exception as e:
             with cls.lock:
                 cls.state, cls.err = "failed", str(e)[:160]
@@ -5146,7 +5652,7 @@ def app_icon(QtGui, QtCore):
 
 
 def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
-    """الشباك الجديد (شكل 2): حالة الاتصال فوق + 3 تابات + دايرة السحب + آخر الملفات كمربعات"""
+    """الشباك الجديد (شكل 2): حالة الاتصال فوق + 4 تابات + دايرة السحب + آخر الملفات كمربعات"""
     Qt = QtCore.Qt
     icon = app_icon(QtGui, QtCore)
     settings = load_settings()
@@ -5571,7 +6077,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 return
             now = time.time()
             for p in r:
-                self.found[p["id"]] = (p, now)
+                if p.get("kind") in ("link", "pc"):  # Home للتصفح بس، مش للإرسال هنا
+                    self.found[p["id"]] = (p, now)
             self._fill()
 
         def _fill(self):
@@ -5593,6 +6100,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
         def _by_ip(self):
             ip = self.ip.text().strip()
             p = x2_hello_ip(ip)
+            if p and p.get("kind") not in ("link", "pc"):
+                p = None
             if not p:
                 QtWidgets.QMessageBox.information(self, "A2R PC", "مفيش A2R Link بيرد على %s — اتأكد من الرقم وإن التطبيق فاتح." % ip)
                 return
@@ -5668,7 +6177,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_bar.setFixedWidth(140)
             self.upd_bar.setVisible(False)
             ul.addWidget(self.upd_bar)
-            self.upd_b = QtWidgets.QPushButton("نزّله")
+            self.upd_b = QtWidgets.QPushButton("نزّله دلوقتي")
             self.upd_b.setObjectName("gold")
             self.upd_b.setCursor(Qt.PointingHandCursor)
             self.upd_b.clicked.connect(self.upd_action)
@@ -5684,7 +6193,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             tl.setSpacing(6)
             self.stack = QtWidgets.QStackedWidget()
             self.group = QtWidgets.QButtonGroup(self)
-            for i, name in enumerate(("ابعت للموبايل", "الربط والأجهزة", "الإعدادات")):
+            for i, name in enumerate(("ابعت للموبايل", "الربط والأجهزة", "الإعدادات", "ملفات التلفونات")):
                 b = QtWidgets.QPushButton(name)
                 b.setObjectName("tab")
                 b.setCheckable(True)
@@ -5693,11 +6202,13 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 tl.addWidget(b)
             self.group.button(0).setChecked(True)
             self.group.idClicked.connect(self.stack.setCurrentIndex)
+            self.group.idClicked.connect(lambda i: self.pf_tab_opened() if i == 3 else None)
             root.addWidget(tabs)
             root.addWidget(self.stack, 1)
             self.stack.addWidget(self._send_tab())
             self.stack.addWidget(self._scroll(self._pair_tab()))
             self.stack.addWidget(self._scroll(self._settings_tab()))
+            self.stack.addWidget(self._phone_tab())
             self.refresh(force=True)
 
         def _scroll(self, w):
@@ -5828,6 +6339,455 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             if o and QtWidgets.QMessageBox.question(self, "A2R PC", "توقف الاستقبال من «%s»؟" % o.frm) == QtWidgets.QMessageBox.Yes:
                 X2.recv.cancel(o.id, "me")
 
+        # ================= تاب 4: ملفات التلفونات (PF1 — Home/Link)
+        def _phone_tab(self):
+            w = QtWidgets.QWidget()
+            v = QtWidgets.QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(10)
+            self.pf_found = {}       # id -> (peer, آخر مرة ظهر)
+            self.pf_peer = None      # التلفون المفتوح دلوقتي
+            self.pf_path = None      # None = الجذور
+            self.pf_roots = set()    # مسارات الجذور (اللي فوقها = الجذور)
+            self.pf_all = None       # allFiles من التلفون
+            self.pf_q = queue.Queue()  # نتايج الثريدات للشباك
+            self.pf_gen = 0          # بيزيد مع كل تصفح/تلفون علشان النتايج القديمة تترمي
+            self.pf_scanning = False
+            self.pf_scanned = False
+            self.pf_ask_cancel = None
+            self.pf_dl_cancel = None
+            self.pf_dl = None        # {name, got, total, speed, eta} وهو بينسخ
+            hdr = QtWidgets.QHBoxLayout()
+            h = QtWidgets.QLabel("التلفونات اللي عليها Home أو Link على نفس الواي فاي")
+            h.setObjectName("h2")
+            hdr.addWidget(h, 1)
+            self.pf_open_b = QtWidgets.QPushButton("افتح ملفات التلفون")
+            self.pf_open_b.setObjectName("gold")
+            self.pf_open_b.setCursor(Qt.PointingHandCursor)
+            self.pf_open_b.clicked.connect(lambda: self.pf_open_selected())
+            hdr.addWidget(self.pf_open_b)
+            scan = QtWidgets.QPushButton("دوّر")
+            scan.setObjectName("ghost")
+            scan.setCursor(Qt.PointingHandCursor)
+            scan.clicked.connect(lambda: self.pf_scan())
+            hdr.addWidget(scan)
+            v.addLayout(hdr)
+            self.pf_phones = QtWidgets.QListWidget()
+            self.pf_phones.setMaximumHeight(104)
+            self.pf_phones.itemClicked.connect(lambda it: self.pf_phone_clicked(it))
+            self.pf_phones.itemDoubleClicked.connect(lambda it: self.pf_phone_clicked(it, force=True))
+            v.addWidget(self.pf_phones)
+            mr = QtWidgets.QHBoxLayout()
+            self.pf_ip = QtWidgets.QLineEdit()
+            self.pf_ip.setPlaceholderText("التلفون مش ظاهر؟ اكتب رقمه على الشبكة (مثلاً 192.168.1.20)")
+            self.pf_ip.setLayoutDirection(Qt.LeftToRight)
+            self.pf_ip.returnPressed.connect(self.pf_by_ip)
+            mr.addWidget(self.pf_ip, 1)
+            mb = QtWidgets.QPushButton("وصّل بالعنوان")
+            mb.setObjectName("ghost")
+            mb.setCursor(Qt.PointingHandCursor)
+            mb.clicked.connect(self.pf_by_ip)
+            mr.addWidget(mb)
+            v.addLayout(mr)
+            self.pf_msg = QtWidgets.QLabel("دوس «دوّر» وبعدين دوس على التلفون — هيطلب موافقة من التلفون أول مرة بس.")
+            self.pf_msg.setObjectName("muted")
+            self.pf_msg.setWordWrap(True)
+            v.addWidget(self.pf_msg)
+            # الموافقة باينة في الشباك مع إلغاء طول ما احنا مستنيين التلفون
+            self.pf_ask_box = QtWidgets.QFrame()
+            self.pf_ask_box.setObjectName("card")
+            al = QtWidgets.QHBoxLayout(self.pf_ask_box)
+            al.setContentsMargins(14, 8, 14, 8)
+            self.pf_ask_l = QtWidgets.QLabel("وافق من التلفون…")
+            self.pf_ask_l.setStyleSheet("font-size:15px; font-weight:700; color:#F0C35A;")
+            al.addWidget(self.pf_ask_l, 1)
+            ac = QtWidgets.QPushButton("إلغاء")
+            ac.setObjectName("danger")
+            ac.setCursor(Qt.PointingHandCursor)
+            ac.clicked.connect(lambda: self.pf_ask_cancel and self.pf_ask_cancel.set())
+            al.addWidget(ac)
+            self.pf_ask_box.setVisible(False)
+            v.addWidget(self.pf_ask_box)
+            self.pf_warn = QtWidgets.QLabel("التلفون لسه ما اداش صلاحية كل الملفات — اللي ظاهر جزئي، فعّلها من التلفون")
+            self.pf_warn.setWordWrap(True)
+            self.pf_warn.setStyleSheet("color:#F0C35A; font-weight:700;")
+            self.pf_warn.setVisible(False)
+            v.addWidget(self.pf_warn)
+            pr = QtWidgets.QHBoxLayout()
+            up = QtWidgets.QPushButton("اللي فوقه")
+            up.setObjectName("ghost")
+            up.setCursor(Qt.PointingHandCursor)
+            up.clicked.connect(self.pf_up)
+            pr.addWidget(up)
+            roots = QtWidgets.QPushButton("الجذور")
+            roots.setObjectName("ghost")
+            roots.setCursor(Qt.PointingHandCursor)
+            roots.clicked.connect(lambda: self.pf_browse(None))
+            pr.addWidget(roots)
+            ref = QtWidgets.QPushButton("تحديث")
+            ref.setObjectName("ghost")
+            ref.setCursor(Qt.PointingHandCursor)
+            ref.clicked.connect(lambda: self.pf_browse(self.pf_path))
+            pr.addWidget(ref)
+            self.pf_path_l = QtWidgets.QLabel("")
+            self.pf_path_l.setObjectName("muted")
+            self.pf_path_l.setLayoutDirection(Qt.LeftToRight)
+            self.pf_path_l.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            pr.addWidget(self.pf_path_l, 1)
+            v.addLayout(pr)
+            self.pf_files = QtWidgets.QListWidget()
+            self.pf_files.itemDoubleClicked.connect(self.pf_file_double)
+            v.addWidget(self.pf_files, 1)
+            br = QtWidgets.QHBoxLayout()
+            cb = QtWidgets.QPushButton("انسخ للكمبيوتر")
+            cb.setObjectName("ghost")
+            cb.setCursor(Qt.PointingHandCursor)
+            cb.clicked.connect(lambda: self.pf_copy(False))
+            br.addWidget(cb)
+            cob = QtWidgets.QPushButton("انسخ وافتح")
+            cob.setObjectName("gold")
+            cob.setCursor(Qt.PointingHandCursor)
+            cob.clicked.connect(lambda: self.pf_copy(True))
+            br.addWidget(cob)
+            br.addStretch(1)
+            ob = QtWidgets.QPushButton("افتح فولدر اللي جاي من التلفون")
+            ob.setObjectName("link")
+            ob.setCursor(Qt.PointingHandCursor)
+            ob.clicked.connect(open_recv)
+            br.addWidget(ob)
+            v.addLayout(br)
+            dr = QtWidgets.QHBoxLayout()
+            self.pf_dl_l = QtWidgets.QLabel("")
+            self.pf_dl_l.setObjectName("muted")
+            self.pf_dl_l.setWordWrap(True)
+            dr.addWidget(self.pf_dl_l, 1)
+            self.pf_dl_x = QtWidgets.QPushButton("إلغاء النسخ")
+            self.pf_dl_x.setObjectName("danger")
+            self.pf_dl_x.setCursor(Qt.PointingHandCursor)
+            self.pf_dl_x.setVisible(False)
+            self.pf_dl_x.clicked.connect(lambda: self.pf_dl_cancel and self.pf_dl_cancel.set())
+            dr.addWidget(self.pf_dl_x)
+            v.addLayout(dr)
+            self.pf_bar = QtWidgets.QProgressBar()
+            self.pf_bar.setTextVisible(False)
+            self.pf_bar.setRange(0, 1000)
+            self.pf_bar.setVisible(False)
+            v.addWidget(self.pf_bar)
+            return w
+
+        def pf_tab_opened(self):
+            if not self.pf_scanned:
+                self.pf_scan()
+
+        def pf_scan(self):
+            if self.pf_scanning:
+                return
+            self.pf_scanning = True
+            self.pf_scanned = True
+            self.pf_msg.setText("بيدوّر على التلفونات على الواي فاي…")
+
+            def work():
+                try:
+                    res = [p for p in x2_scan(1.5) if p.get("kind") in ("home", "link")]
+                except Exception:
+                    res = []
+                self.pf_q.put(("scan", res))
+            threading.Thread(target=work, daemon=True, name="a2r-pf-scan").start()
+
+        def pf_by_ip(self):
+            ip = self.pf_ip.text().strip()
+            if not ip:
+                return
+            self.pf_msg.setText("بيجرّب يوصل لـ %s…" % ip)
+
+            def work():
+                try:
+                    p = pf_hello_ip(ip)
+                except Exception:
+                    p = None
+                self.pf_q.put(("by_ip", ip, p))
+            threading.Thread(target=work, daemon=True, name="a2r-pf-ip").start()
+
+        def pf_phones_fill(self):
+            now = time.time()
+            live = [p for p, t in self.pf_found.values() if now - t < 30 or t > now]
+            live.sort(key=lambda p: (0 if p.get("pf") else 1, p["name"]))
+            cur = self.pf_peer["id"] if self.pf_peer else None
+            self.pf_phones.blockSignals(True)
+            self.pf_phones.clear()
+            for p in live:
+                kind = "Home" if p["kind"] == "home" else "Link"
+                txt = "📱 %s  •  %s  •  %s" % (p["name"], kind, p["host"])
+                if not p.get("pf"):
+                    txt += "  — حدّث التطبيق على التلفون"
+                it = QtWidgets.QListWidgetItem(txt)
+                it.setData(Qt.UserRole, p)
+                self.pf_phones.addItem(it)
+                if p["id"] == cur:
+                    self.pf_phones.setCurrentItem(it)
+            if live and not self.pf_phones.currentItem():
+                self.pf_phones.setCurrentRow(0)
+            self.pf_phones.blockSignals(False)
+            return live
+
+        def pf_phone_clicked(self, it, force=False):
+            p = it.data(Qt.UserRole) if it else None
+            if p:
+                self.pf_open_peer(p)
+
+        def pf_open_selected(self):
+            it = self.pf_phones.currentItem()
+            if not it:
+                self.pf_msg.setText("مفيش تلفون ظاهر — دوس «دوّر» واتأكد إن التلفون على نفس الواي فاي والتطبيق فاتح.")
+                return
+            self.pf_open_peer(it.data(Qt.UserRole))
+
+        def pf_open_peer(self, peer):
+            if not peer:
+                return
+            self.pf_peer = peer
+            self.pf_path = None
+            self.pf_gen += 1
+            self.pf_files.clear()
+            self.pf_path_l.setText("")
+            self.pf_warn.setVisible(False)
+            self.pf_phones_fill()
+            if not peer.get("pf"):
+                self.pf_msg.setText("«%s» ظاهر بس نسخة التطبيق عليه قديمة — حدّث التطبيق على التلفون علشان تقدر تتصفح ملفاته." % peer["name"])
+                return
+            if pf_token_for(peer["id"]):
+                self.pf_browse(None)
+            else:
+                self.pf_ask_then(lambda: self.pf_browse(None))
+
+        def pf_ask_then(self, after):
+            """يطلب موافقة من التلفون (باينة في الشباك مع إلغاء) وبعدين ينفذ after على الشباك."""
+            peer = self.pf_peer
+            if not peer or self.pf_ask_cancel is not None:
+                return
+            cancel = threading.Event()
+            self.pf_ask_cancel = cancel
+            self.pf_ask_l.setText("وافق من التلفون «%s»…" % peer["name"])
+            self.pf_ask_box.setVisible(True)
+            self.pf_msg.setText("طلبنا موافقة من «%s» — وافق من التلفون علشان نشوف ملفاته." % peer["name"])
+
+            def work():
+                try:
+                    pf_ask(peer, cancel=cancel,
+                           on_state=lambda st, msg: self.pf_q.put(("ask_state", msg)))
+                    self.pf_q.put(("ask_ok", peer["id"], after))
+                except PfError as e:
+                    self.pf_q.put(("ask_err", str(e)))
+                except Exception as e:
+                    self.pf_q.put(("ask_err", "حصلت مشكلة في طلب الموافقة: %s" % e))
+            threading.Thread(target=work, daemon=True, name="a2r-pf-ask").start()
+
+        def pf_browse(self, path):
+            peer = self.pf_peer
+            if not peer:
+                self.pf_msg.setText("اختار تلفون الأول من القايمة اللي فوق.")
+                return
+            if not peer.get("pf"):
+                self.pf_msg.setText("حدّث التطبيق على التلفون الأول علشان تقدر تتصفح ملفاته.")
+                return
+            if not pf_token_for(peer["id"]):
+                self.pf_ask_then(lambda: self.pf_browse(path))
+                return
+            self.pf_gen += 1
+            gen = self.pf_gen
+            self.pf_path = path
+            self.pf_msg.setText("بيجيب ملفات «%s»…" % peer["name"])
+
+            def work():
+                try:
+                    res = pf_files(peer, path)
+                    self.pf_q.put(("files", gen, peer, path, res, ""))
+                except PfError as e:
+                    self.pf_q.put(("files", gen, peer, path, None, (e.kind, str(e))))
+                except Exception as e:
+                    self.pf_q.put(("files", gen, peer, path, None, ("net", "مقدرناش نجيب الملفات: %s" % e)))
+            threading.Thread(target=work, daemon=True, name="a2r-pf-files").start()
+
+        def pf_up(self):
+            if not self.pf_path or self.pf_path in self.pf_roots:
+                self.pf_browse(None)
+            else:
+                parent = pf_parent(self.pf_path)
+                self.pf_browse(parent if parent and parent != "/" else None)
+
+        def pf_files_fill(self, res, path):
+            self.pf_all = res.get("allFiles")
+            self.pf_warn.setVisible(self.pf_all is False)
+            if not path:
+                self.pf_roots = {e["p"] for e in res.get("roots") or []}
+            self.pf_path_l.setText(path or "الجذور والاختصارات")
+            self.pf_path_l.setToolTip(path or "")
+            items = list(res.get("items") or [])
+            if path:
+                items.sort(key=lambda e: (0 if e["d"] else 1, e["n"].casefold()))
+            self.pf_files.clear()
+            for e in items:
+                if e.get("root"):
+                    txt = "💾 " + e["n"]
+                elif e.get("shortcut"):
+                    txt = "⭐ " + e["n"]
+                elif e["d"]:
+                    txt = "📁 " + e["n"]
+                else:
+                    txt = "📄 %s  •  %s" % (e["n"], fmt_size(e["s"]))
+                    if e.get("m"):
+                        ms = e["m"] / 1000.0 if e["m"] > 10 ** 11 else float(e["m"])
+                        try:
+                            txt += "  •  " + time.strftime("%d/%m/%Y %H:%M", time.localtime(ms))
+                        except Exception:
+                            pass
+                it = QtWidgets.QListWidgetItem(txt)
+                it.setData(Qt.UserRole, e)
+                it.setToolTip(e["p"])
+                self.pf_files.addItem(it)
+            if items:
+                self.pf_msg.setText("ملفات «%s» — دبل كليك على فولدر يفتحه، وعلى ملف ينسخه ويفتحه." % self.pf_peer["name"])
+            else:
+                self.pf_msg.setText("مفيش حاجة ظاهرة هنا — يمكن الفولدر فاضي أو الصلاحية لسه ما اتفعلتش من التلفون.")
+
+        def pf_file_double(self, it):
+            e = it.data(Qt.UserRole) if it else None
+            if not e:
+                return
+            if e["d"]:
+                self.pf_browse(e["p"])
+            else:
+                self.pf_copy(True, entry=e)
+
+        def pf_copy(self, open_after, entry=None):
+            peer = self.pf_peer
+            if not peer:
+                self.pf_msg.setText("اختار تلفون الأول من القايمة اللي فوق.")
+                return
+            e = entry
+            if e is None:
+                it = self.pf_files.currentItem()
+                e = it.data(Qt.UserRole) if it else None
+            if not e:
+                self.pf_msg.setText("اختار ملف من القايمة الأول.")
+                return
+            if e["d"]:
+                self.pf_msg.setText("ده فولدر — افتحه واختار ملف من جواه علشان تنسخه.")
+                return
+            if self.pf_dl is not None:
+                self.pf_msg.setText("في نسخ شغال دلوقتي — استنى يخلص أو الغيه الأول.")
+                return
+            if not pf_token_for(peer["id"]):
+                self.pf_ask_then(lambda: self.pf_copy(open_after, entry=e))
+                return
+            cancel = threading.Event()
+            self.pf_dl_cancel = cancel
+            self.pf_dl = {"name": e["n"], "got": 0, "total": e.get("s") or 0, "speed": 0.0, "eta": -1}
+            self.pf_dl_x.setVisible(True)
+            self.pf_bar.setVisible(True)
+            self.pf_bar.setValue(0)
+            self.pf_dl_l.setText("بينسخ «%s» من «%s»…" % (e["n"], peer["name"]))
+
+            def prog(got, total, speed, eta):
+                if self.pf_dl is not None:
+                    self.pf_dl.update(got=got, total=total, speed=speed, eta=eta)
+
+            def work():
+                try:
+                    res = pf_download(peer, e["p"], name=e["n"], size=e.get("s"),
+                                      cancel=cancel, on_progress=prog)
+                    self.pf_q.put(("dl_ok", peer, e, res, open_after))
+                except PfError as ex:
+                    self.pf_q.put(("dl_err", peer, e, (ex.kind, str(ex)), open_after))
+                except Exception as ex:
+                    self.pf_q.put(("dl_err", peer, e, ("net", "النسخ فشل: %s" % ex), open_after))
+            threading.Thread(target=work, daemon=True, name="a2r-pf-dl").start()
+
+        def pf_poll(self):
+            """نتايج ثريدات ملفات التلفونات + شريط تقدّم النسخ — بتتنادى من refresh."""
+            if not hasattr(self, "pf_q"):
+                return
+            try:
+                while True:
+                    m = self.pf_q.get_nowait()
+                    kind = m[0]
+                    if kind == "scan":
+                        self.pf_scanning = False
+                        now = time.time()
+                        for p in m[1]:
+                            self.pf_found[p["id"]] = (p, now)
+                            if self.pf_peer and self.pf_peer["id"] == p["id"]:
+                                self.pf_peer = p
+                        live = self.pf_phones_fill()
+                        if live:
+                            self.pf_msg.setText("لقينا %d تلفون — دوس على التلفون علشان تفتح ملفاته (أول مرة هيطلب موافقة منه)." % len(live))
+                        else:
+                            self.pf_msg.setText("مفيش تلفون بيرد — اتأكد إن التلفون على نفس الواي فاي وإن Home أو Link فاتح، أو اكتب رقمه تحت.")
+                    elif kind == "by_ip":
+                        _k, ip, p = m
+                        if p:
+                            self.pf_found[p["id"]] = (p, time.time() + 3600)
+                            self.pf_phones_fill()
+                            self.pf_open_peer(p)
+                        else:
+                            self.pf_msg.setText("مفيش Home أو Link بيرد على %s — اتأكد من الرقم وإن التطبيق فاتح على التلفون." % ip)
+                    elif kind == "ask_state":
+                        self.pf_ask_l.setText(m[1] if "وافق" in m[1] else "وافق من التلفون… (%s)" % m[1])
+                    elif kind == "ask_ok":
+                        self.pf_ask_cancel = None
+                        self.pf_ask_box.setVisible(False)
+                        self.pf_msg.setText("التلفون وافق ✓")
+                        if self.pf_peer and self.pf_peer["id"] == m[1]:
+                            m[2]()
+                    elif kind == "ask_err":
+                        self.pf_ask_cancel = None
+                        self.pf_ask_box.setVisible(False)
+                        self.pf_msg.setText(m[1])
+                    elif kind == "files":
+                        _k, gen, peer, path, res, err = m
+                        if gen != self.pf_gen or not self.pf_peer or peer["id"] != self.pf_peer["id"]:
+                            continue
+                        if err:
+                            if err[0] == "auth":  # التوكن مات واتمسح: موافقة من جديد وبعدين نفس التصفح
+                                self.pf_msg.setText(err[1])
+                                self.pf_ask_then(lambda pth=path: self.pf_browse(pth))
+                            else:
+                                self.pf_msg.setText(err[1])
+                        else:
+                            self.pf_files_fill(res, path)
+                    elif kind == "dl_ok":
+                        _k, peer, e, res, open_after = m
+                        self.pf_dl = None
+                        self.pf_dl_cancel = None
+                        self.pf_dl_x.setVisible(False)
+                        self.pf_bar.setVisible(False)
+                        where = res["path"]
+                        self.pf_dl_l.setText(("«%s» موجود أصلًا في Downloads\\A2R بنفس الحجم ✓" % e["n"]) if res.get("already")
+                                             else "اتنسخ «%s» (%s) في Downloads\\A2R ✓" % (e["n"], fmt_size(res.get("size") or 0)))
+                        log("اتنسخ من «%s»: %s" % (peer["name"], where))
+                        if open_after and not _open_path(where):
+                            self.pf_dl_l.setText("اتنسخ «%s» في Downloads\\A2R بس مقدرناش نفتحه — افتحه من الفولدر." % e["n"])
+                    elif kind == "dl_err":
+                        _k, peer, e, err, open_after = m
+                        self.pf_dl = None
+                        self.pf_dl_cancel = None
+                        self.pf_dl_x.setVisible(False)
+                        self.pf_bar.setVisible(False)
+                        self.pf_dl_l.setText(err[1])
+                        if err[0] == "auth" and self.pf_peer and self.pf_peer["id"] == peer["id"]:
+                            # موافقة من جديد وبعدين نكمّل نفس النسخ
+                            self.pf_ask_then(lambda: self.pf_copy(open_after, entry=e))
+            except queue.Empty:
+                pass
+            if self.pf_dl is not None:
+                d = self.pf_dl
+                total = d.get("total") or 0
+                pct = int(d["got"] * 100 / total) if total else 0
+                self.pf_bar.setValue(int(1000 * d["got"] / total) if total else 0)
+                self.pf_dl_l.setText("بينسخ «%s»: %d%% (%s من %s) • %s/s • فاضل %s"
+                                     % (d["name"], pct, fmt_size(d["got"]), fmt_size(total),
+                                        fmt_size(d.get("speed") or 0), _fmt_eta(d.get("eta", -1))))
+
         def x2_status(self):
             j = next((j for j in reversed(X2.jobs) if j.active()), None)
             o = next((o for o in (X2.recv.snapshot() if X2.recv else []) if o.state == "accepted" and o.start_at), None)
@@ -5919,7 +6879,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.upd_b.setEnabled(False)
                 self.upd_b.setText("بينزّل…")
             elif u["state"] == "ready":
-                self.upd_l.setText("في تحديث جديد v%s — نزل وجاهز ✓" % v)
+                self.upd_l.setText("في تحديث جديد v%s — جاهز، دوس ركّبه ✓" % v)
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
                 self.upd_b.setText("ركّبه وريستارت")
@@ -5929,10 +6889,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.upd_b.setEnabled(True)
                 self.upd_b.setText("جرّب تاني")
             else:
-                self.upd_l.setText("في تحديث جديد: A2R PC v%s (%s)" % (v, fmt_size(size)))
+                self.upd_l.setText("في تحديث جديد: A2R PC v%s (%s) — هيتنزّل لوحده في الخلفية" % (v, fmt_size(size)))
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
-                self.upd_b.setText("نزّله")
+                self.upd_b.setText("نزّله دلوقتي")
 
         def x2_trust_rebuild(self):
             while self.tr_box.count():
@@ -6309,6 +7269,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 i = self.target.findData(cur)
                 self.target.setCurrentIndex(i if i >= 0 else 0)
                 self.target.blockSignals(False)
+            self.pf_poll()
             self.x2_status()
             self.inbox_status()
             self.upd_status()
