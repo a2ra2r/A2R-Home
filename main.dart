@@ -4390,7 +4390,7 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   void _msg(String m) {
-    if (m.length < 2) return;
+    if (!mounted || m.length < 2) return;
     final k = m.substring(0, 2), v = m.substring(2);
     switch (k) {
       case 'u:':
@@ -4398,18 +4398,18 @@ class _BrowserPageState extends State<BrowserPage> {
       case 'm:':
         _found(v, true);
       case 'v:':
-        if (!hasVideo) setState(() => hasVideo = true);
+        if (!hasVideo && mounted) setState(() => hasVideo = true);
       case 'b:':
-        if (!blobOnly) setState(() => blobOnly = true);
+        if (!blobOnly && mounted) setState(() => blobOnly = true);
       case 'p:':
-        setState(() => adsBlocked++);
+        if (mounted) setState(() => adsBlocked++);
       default:
         _found(m, false); // نسخة قديمة من السكريبت
     }
   }
 
   void _found(String u, bool mime) {
-    if (!castableUrl(u, mimeConfirmed: mime) || found.contains(u)) return;
+    if (!mounted || !castableUrl(u, mimeConfirmed: mime) || found.contains(u)) return;
     AppLog.add('CAST', 'sniffed${mime ? '(mime)' : ''} $u');
     setState(() => found.insert(0, u));
   }
@@ -4433,7 +4433,7 @@ class _BrowserPageState extends State<BrowserPage> {
         onNavigationRequest: (r) {
           if (adblock && isAdUrl(r.url)) {
             AppLog.add('CAST', 'adblock ✗ ${r.url}');
-            setState(() => adsBlocked++);
+            if (mounted) setState(() => adsBlocked++);
             return NavigationDecision.prevent;
           }
           if (looksLikeMedia(r.url) && castableUrl(r.url)) {
@@ -4445,6 +4445,7 @@ class _BrowserPageState extends State<BrowserPage> {
         },
         onPageStarted: (u) {
           urlC.text = u;
+          if (!mounted) return;
           setState(() {
             url = u;
             found.clear();
@@ -4453,7 +4454,9 @@ class _BrowserPageState extends State<BrowserPage> {
           });
           _nav();
         },
-        onProgress: (p) => setState(() => prog = p / 100),
+        onProgress: (p) {
+          if (mounted) setState(() => prog = p / 100);
+        },
         onPageFinished: (u) async {
           await web.runJavaScript(kSnifferJs).catchError((_) {});
           if (adblock) await web.runJavaScript(adblockJs(kAdHosts)).catchError((_) {});
@@ -4718,6 +4721,12 @@ class _BrowserPageState extends State<BrowserPage> {
               ),
       ),
     );
+  }
+
+  @override
+  void dispose() {
+    urlC.dispose();
+    super.dispose();
   }
 }
 
@@ -5024,6 +5033,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     kRxTabOpened.removeListener(_onRxTab);
     WidgetsBinding.instance.removeObserver(this);
     _livePoll?.cancel();
+    _chSc.dispose();
     gm?.disconnect();
     super.dispose();
   }
@@ -20752,10 +20762,34 @@ class _Shared {
 class MediaServer {
   MediaServer._();
   static final MediaServer I = MediaServer._();
+  static const int _maxItems = 500;
   HttpServer? _srv;
+  HttpClient? _httpClient;
   final Map<String, _Shared> _items = {};
   final Map<String, String> _byKey = {};
+  final Map<String, String> _keyById = {};
   String _host = '';
+
+  HttpClient _getClient() {
+    return _httpClient ??= HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 20)
+      // السماح بالشهادات الذاتية للشبكة المحلية فقط، والتحقق الكامل لأي رابط إنترنت
+      ..badCertificateCallback = (_, host, __) => pfIsPrivateIp(host) || host == 'localhost' || host.endsWith('.local');
+  }
+
+  Future<void> close() async {
+    final s = _srv;
+    _srv = null;
+    _httpClient?.close(force: true);
+    _httpClient = null;
+    _items.clear();
+    _byKey.clear();
+    _keyById.clear();
+    fetched.clear();
+    headed.clear();
+    if (s != null) await s.close(force: true);
+  }
   /// الملفات اللي الشاشة طلبتها فعلًا (علشان نعرف لو الريسيفر رفض الصورة من غير ما يطلبها)
   final Set<String> fetched = {};
   /// الملفات اللي الشاشة عملتلها HEAD بس
@@ -20781,8 +20815,17 @@ class MediaServer {
     do {
       id = List.generate(12, (_) => '0123456789abcdef'[r.nextInt(16)]).join();
     } while (_items.containsKey(id));
+    if (_items.length >= _maxItems) {
+      final oldestId = _items.keys.first;
+      _items.remove(oldestId);
+      final oldKey = _keyById.remove(oldestId);
+      if (oldKey != null) _byKey.remove(oldKey);
+      fetched.remove(oldestId);
+      headed.remove(oldestId);
+    }
     _items[id] = make();
     _byKey[key] = id;
+    _keyById[id] = key;
     return id;
   }
 
@@ -20833,7 +20876,6 @@ class MediaServer {
   void _dlnaHeaders(HttpResponse res, String mime, _Shared it) {
     res.headers.set('transferMode.dlna.org', mime.startsWith('image') ? 'Interactive' : 'Streaming');
     res.headers.set('contentFeatures.dlna.org', dlnaFeatures(mime));
-    res.headers.set('Access-Control-Allow-Origin', '*');
     if (it.subtitleUrl != null) res.headers.set('CaptionInfo.sec', it.subtitleUrl!);
   }
 
@@ -20841,6 +20883,12 @@ class MediaServer {
     final seg = q.uri.pathSegments;
     final res = q.response;
     try {
+      final remote = q.connectionInfo?.remoteAddress.address ?? '';
+      if (!pfIsPrivateIp(remote)) {
+        res.statusCode = HttpStatus.forbidden;
+        await res.close();
+        return;
+      }
       final it = seg.length >= 2 ? _items[seg[1]] : null;
       if (it == null || (seg[0] != 'f' && seg[0] != 'p')) {
         res.statusCode = 404;
@@ -20909,9 +20957,7 @@ class MediaServer {
 
   Future<void> _serveProxy(HttpRequest q, _Shared it) async {
     final res = q.response;
-    final c = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..badCertificateCallback = (_, __, ___) => true;
+    final c = _getClient();
     try {
       final up = Uri.parse(it.remote!);
       final hls = isHlsMime(it.mime) || extOf(it.remote!) == 'm3u8';
@@ -20956,8 +21002,9 @@ class MediaServer {
         await res.addStream(rs);
       }
       await res.close();
-    } finally {
-      c.close();
+    } catch (e) {
+      AppLog.add('CAST', 'proxy error $e');
+      rethrow;
     }
   }
 }
@@ -25192,6 +25239,12 @@ class _SubSearchPageState extends State<SubSearchPage> {
   String msg = '';
   int lang = 0; // 0 عربي، 1 إنجليزي، 2 الاتنين
 
+  @override
+  void dispose() {
+    qc.dispose();
+    super.dispose();
+  }
+
   Future<void> _search() async {
     if (qc.text.trim().isEmpty) return;
     setState(() {
@@ -26393,8 +26446,17 @@ const int kPfUdpPort = 47811; // نفس بورت اكتشاف Link — بنرب�
 final GlobalKey<NavigatorState> kNavKey = GlobalKey<NavigatorState>();
 
 /// عنوان خاص على الشبكة المحلية؟ (LAN بس — أي طلب من بره بيترفض)
-bool pfIsPrivateIp(String ip) =>
-    ip.startsWith('192.168.') || ip.startsWith('10.') || RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(ip);
+final RegExp _pfPrivate172 = RegExp(r'^172\.(1[6-9]|2\d|3[01])\.');
+final RegExp _pfIpv4Mapped = RegExp(r'^::ffff:', caseSensitive: false);
+
+bool pfIsPrivateIp(String ip) {
+  var s = ip.split('%').first.trim();
+  if (s.isEmpty) return false;
+  s = s.replaceFirst(_pfIpv4Mapped, '');
+  if (s == '::1' || s.startsWith('127.') || s.startsWith('169.254.')) return true;
+  if (RegExp(r'^(fe80:|f[cd][0-9a-f]{0,2}:)').hasMatch(s.toLowerCase())) return true;
+  return s.startsWith('192.168.') || s.startsWith('10.') || _pfPrivate172.hasMatch(s);
+}
 
 const Map<String, String> kPfMime = {
   'pdf': 'application/pdf',
@@ -26441,6 +26503,7 @@ class PhoneFilesServer {
   static int _tick = 0;
   static final List<({String id, String name})> _queue = []; // طلبات موافقة مستنية دورها (حوار واحد في المرة)
   static String? _askingId;
+  static final Map<String, String> _askNonces = {}; // ربط كل طلب موافقة بـ nonce يمنع خطف التوكن على الشبكة
   static final Map<String, DateTime> _rejected = {}; // رفض قريب: منزعجش المستخدم بحوار تاني على طول
   static const Duration _rejectCooldown = Duration(minutes: 2);
   static bool? _allFilesCache;
@@ -26681,7 +26744,11 @@ class PhoneFilesServer {
     }
     final id = '${m['id'] ?? ''}'.trim();
     var name = '${m['name'] ?? ''}'.trim();
+    final nonce = '${m['nonce'] ?? ''}'.trim();
     if (!RegExp(r'^[A-Za-z0-9._-]{4,128}$').hasMatch(id)) {
+      return await _json(res, 400, {'error': 'bad_request'});
+    }
+    if (nonce.isNotEmpty && !RegExp(r'^[A-Za-z0-9._-]{16,128}$').hasMatch(nonce)) {
       return await _json(res, 400, {'error': 'bad_request'});
     }
     if (name.isEmpty) name = 'كمبيوتر';
@@ -26690,7 +26757,13 @@ class PhoneFilesServer {
     final ap = approved;
     final cur = ap[id];
     if (cur != null && cur['delivered'] != true) {
-      // التوكن بيتبعت مرة واحدة بس بعد الموافقة
+      final expectedNonce = _askNonces[id] ?? '';
+      if (expectedNonce.isNotEmpty && !_sameSecret(nonce, expectedNonce)) {
+        AppLog.add('PF', 'blocked token claim with mismatched nonce for $id');
+        return await _json(res, 403, {'error': 'bad_nonce'});
+      }
+      // التوكن بيتبعت مرة واحدة بس بعد الموافقة (ولصاحب الطلب فقط لو بعت nonce)
+      _askNonces.remove(id);
       cur['delivered'] = true;
       ap[id] = cur;
       await _saveApproved(ap);
@@ -26699,10 +26772,12 @@ class PhoneFilesServer {
     }
     final rej = _rejected[id];
     if (rej != null && DateTime.now().difference(rej) < _rejectCooldown) {
+      _askNonces.remove(id);
       return await _json(res, 200, {'state': 'rejected'});
     }
     // موافق له قبل كده والتوكن اتسلم وضاع من الكمبيوتر؟ يطلب موافقة من جديد (والتوكن بيتغير)
     if (_askingId != id && !_queue.any((e) => e.id == id)) {
+      if (nonce.isNotEmpty) _askNonces[id] = nonce;
       _queue.add((id: id, name: name));
       AppLog.add('PF', 'ask from $name ($id)');
       unawaited(Native.notify('طلب وصول لملفات التلفون', '«$name» عايز يوصل لملفات التلفون — افتح A2R Home ووافق أو ارفض'));
@@ -31992,6 +32067,13 @@ class _RouterDnsPageState extends State<RouterDnsPage> {
     super.initState();
     _loadPrev();
     _read();
+  }
+
+  @override
+  void dispose() {
+    pC.dispose();
+    sC.dispose();
+    super.dispose();
   }
 
   Future<void> _loadPrev() async {
@@ -38475,6 +38557,9 @@ class _TotoPageState extends State<TotoPage> {
   @override
   void dispose() {
     dev?.close();
+    ipC.dispose();
+    nameC.dispose();
+    nameFocus.dispose();
     super.dispose();
   }
 
@@ -47703,6 +47788,16 @@ class _NextDnsSectionState extends State<NextDnsSection> {
     d1C.text = NextDns.dns1;
     d2C.text = NextDns.dns2;
     _init();
+  }
+
+  @override
+  void dispose() {
+    prC.dispose();
+    d1C.dispose();
+    d2C.dispose();
+    linkC.dispose();
+    keyC.dispose();
+    super.dispose();
   }
 
   Future<void> _init() async {

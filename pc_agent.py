@@ -13,7 +13,7 @@
 - نقل Link: الكمبيوتر بيظهر في رادار A2R Link (موبايلات البيت) — استقبال وإرسال ملفات وفولدرات كاملة بطلب واحد وقبول واحد
   (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
 - ملفات التلفونات (تاب رابع، PF1): الكمبيوتر يتصفح ملفات أي تلفون عليه Home (47812) أو Link (47810) بعد موافقة
-  من التلفون أول مرة (التوكن محفوظ في pf.json)، وينسخ منها لـ Downloads\A2R بيكمل من مكانه لو اتقطع.
+  من التلفون أول مرة (التوكن محفوظ في pf.json)، وينسخ منها لـ Downloads\\A2R بيكمل من مكانه لو اتقطع.
 - التحديث بينزّل لوحده في الخلفية أول ما يلاقي نسخة جديدة، والتركيب بدوسة «ركّبه» بس.
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
@@ -26,6 +26,7 @@
 - ماوس وكيبورد من الموبايل على نفس UDP 47820 ونفس التوكن (padmouse/padkey/padtext):
   تحريك مؤشر وكليك وسكرول ومفاتيح وكتابة نص بـ SendInput — LAN وتوكن صحيح بس.
 """
+import base64
 import errno
 import io
 import ipaddress
@@ -59,11 +60,13 @@ MAX_UPLOAD = 1024 * 1024 * 1024 * 1024  # 1 تيرا
 
 
 def is_lan(ip):
-    """بنقبل بس الشبكة الداخلية + الجهاز نفسه."""
+    """بنقبل بس الشبكة الداخلية + الجهاز نفسه (ونرفض العنوان غير المحدد 0.0.0.0 / ::)."""
     try:
         a = ipaddress.ip_address(ip.split("%")[0])
         if a.version == 6 and a.ipv4_mapped:
             a = a.ipv4_mapped
+        if a.is_unspecified:
+            return False
         return a.is_private or a.is_loopback or a.is_link_local
     except ValueError:
         return False
@@ -1247,24 +1250,79 @@ HOME = os.path.expanduser("~")
 RECV_DIR = os.path.join(downloads_dir(), "A2R")
 
 
-def load_tokens():
+_DPAPI_PREFIX = "dpapi:"
+
+
+def _dpapi_transform(data, encrypt=True):
+    """تشفير/فك تشفير عبر Windows DPAPI (مربوط بحساب المستخدم الحالي)."""
+    if not IS_WIN:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(data, len(data))
+    in_blob = DATA_BLOB(len(data), buf)
+    out_blob = DATA_BLOB()
+    fn = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
+    ok = fn(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
+    if not ok:
+        return None
     try:
-        with open(TOKENS_FILE, "r", encoding="utf-8") as f:
-            d = json.load(f)
-            return d if isinstance(d, dict) else {}
-    except Exception:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _read_secret_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if raw.startswith(_DPAPI_PREFIX):
+            enc = base64.b64decode(raw[len(_DPAPI_PREFIX):])
+            dec = _dpapi_transform(enc, encrypt=False)
+            if dec is None:
+                return {}
+            d = json.loads(dec.decode("utf-8"))
+        else:
+            d = json.loads(raw)
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        log("مقدرتش أقرا ملف الأسرار (%s): %s" % (os.path.basename(path), e))
         return {}
 
 
-def save_tokens(t):
+def _write_secret_json(path, obj):
     try:
-        os.makedirs(APP_DIR, exist_ok=True)
-        tmp = TOKENS_FILE + ".tmp"
+        parent = os.path.dirname(path) or APP_DIR
+        os.makedirs(parent, exist_ok=True)
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        enc = _dpapi_transform(payload, encrypt=True)
+        text = (_DPAPI_PREFIX + base64.b64encode(enc).decode("ascii")) if enc is not None else payload.decode("utf-8")
+        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(t, f)
-        os.replace(tmp, TOKENS_FILE)
-    except Exception:
-        pass
+            f.write(text)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception as e:
+        log("مقدرتش أحفظ ملف الأسرار (%s): %s" % (os.path.basename(path), e))
+
+
+def load_tokens():
+    return _read_secret_json(TOKENS_FILE)
+
+
+def save_tokens(t):
+    _write_secret_json(TOKENS_FILE, t)
 
 
 
@@ -1385,7 +1443,9 @@ _log_lock = threading.Lock()
 
 def log_sanitize(msg):
     """اللوج يتبعت لتشخيص المشاكل، فمفيش توكنات ولا أسرار فيه أبدًا."""
-    return re.sub(r"\b[0-9a-fA-F]{32,}\b", "***", str(msg))
+    out = re.sub(r"\b[0-9a-fA-F]{32,}\b", "***", str(msg))
+    out = re.sub(r"(?i)(x-a2r-token|authorization|token|nonce)\s*[:=]\s*[^\s,&}\"']+", r"\1=***", out)
+    return out
 
 
 def log(msg):
@@ -3428,23 +3488,11 @@ class PfError(Exception):
 
 # ---------- التوكن المحفوظ (pf.json — مربوط بـid التلفون، مش بالاسم ولا الـIP)
 def _pf_load():
-    try:
-        with open(PF_FILE, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    return _read_secret_json(PF_FILE)
 
 
 def _pf_save(d):
-    try:
-        os.makedirs(os.path.dirname(PF_FILE) or APP_DIR, exist_ok=True)
-        tmp = PF_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False)
-        os.replace(tmp, PF_FILE)
-    except Exception:
-        pass
+    _write_secret_json(PF_FILE, d)
 
 
 def pf_token_for(pid):
@@ -3595,9 +3643,11 @@ def pf_hello_ip(ip):
 
 
 # ---------- الموافقة: POST /pf/ask كل ثانيتين لحد 120 ثانية
-def pf_ask_once(peer, my_id=None, my_name=None):
+def pf_ask_once(peer, my_id=None, my_name=None, nonce=None):
     """مرة واحدة → {state: asking|approved|rejected, token}"""
     body = {"id": my_id or X2.my_id(), "name": my_name or socket.gethostname()}
+    if nonce:
+        body["nonce"] = str(nonce)
     status, j = _pf_json(peer, "POST", "/pf/ask", body=body, timeout=5)
     if status == 404:
         raise PfError("نسخة التطبيق على التلفون قديمة ومفيهاش ملفات التلفونات — حدّث التطبيق على التلفون.", "old")
@@ -3620,13 +3670,14 @@ def pf_ask(peer, cancel=None, on_state=None, timeout_s=PF_ASK_S, every=PF_ASK_EV
     """بيكرر /pf/ask كل ثانيتين لحد الموافقة/الرفض/الإلغاء/120 ثانية.
     on_state(state, msg) للشباك («وافق من التلفون…»). النجاح: التوكن يتحفظ ويرجع."""
     cancel = cancel or threading.Event()
+    nonce = secrets.token_hex(16)
     deadline = time.time() + timeout_s
     last_err = ""
     while True:
         if cancel.is_set():
             raise PfError("اتلغى طلب الموافقة.", "cancelled")
         try:
-            r = pf_ask_once(peer)
+            r = pf_ask_once(peer, nonce=nonce)
             last_err = ""
         except PfError as e:
             if e.kind in ("old", "proto"):
@@ -4179,6 +4230,33 @@ def queue_paths(outbox, paths, target="*", on_err=None):
     return n
 
 
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAILS = {}  # ip -> [timestamps]
+_AUTH_MAX_FAILS = 15
+_AUTH_WINDOW_S = 60
+
+
+def _auth_rate_limited(ip):
+    now = time.time()
+    with _AUTH_LOCK:
+        hits = [t for t in _AUTH_FAILS.get(ip, []) if now - t < _AUTH_WINDOW_S]
+        _AUTH_FAILS[ip] = hits
+        return len(hits) >= _AUTH_MAX_FAILS
+
+
+def _record_auth_fail(ip):
+    now = time.time()
+    with _AUTH_LOCK:
+        hits = [t for t in _AUTH_FAILS.get(ip, []) if now - t < _AUTH_WINDOW_S]
+        hits.append(now)
+        _AUTH_FAILS[ip] = hits
+
+
+def _clear_auth_fail(ip):
+    with _AUTH_LOCK:
+        _AUTH_FAILS.pop(ip, None)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "A2R-PC/" + VERSION
     protocol_version = "HTTP/1.1"
@@ -4194,6 +4272,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         if code >= 400:
             # ممكن جسم الطلب لسه متقراش (رفض بدري) — نقفل الاتصال علشان باقيه ميتقريش كأنه طلب جديد
             self.send_header("Connection", "close")
@@ -4232,15 +4312,21 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def _guard(self):
-        if not is_lan(self.client_address[0]):
+        ip = self.client_address[0]
+        if not is_lan(ip):
             self._json(403, {"error": "not_lan"})
             return False
         if self.path.startswith("/pair") or self.path.startswith("/hello") or self.path.startswith("/pad/pair"):
             return True
+        if _auth_rate_limited(ip):
+            self._json(429, {"error": "rate_limited"})
+            return False
         tok = self.headers.get("X-A2R-Token", "")
         if not State.pairing.ok(tok):
+            _record_auth_fail(ip)
             self._json(401, {"error": "need_pair"})
             return False
+        _clear_auth_fail(ip)
         State.seen[tok] = time.time()
         dev = self.headers.get("X-A2R-Device", "")
         if dev and State.pairing.rename(tok, dev):
@@ -5051,14 +5137,16 @@ class Usage:
     def report(cls, days, since_ms):
         if cls.st is None:
             cls.load()
+        share_hist = bool(load_settings().get("share_browser_history", True))
         sites = []
         la = os.environ.get("LOCALAPPDATA") or ""
         ok = False
-        floor = int(time.time() * 1000) - min(days, USAGE_KEEP_DAYS) * 86400000
-        for b, prof, path in browser_profiles(la) if la else []:
-            ok = True
-            sites += history_sites(read_history(path, max(since_ms, floor)), b if prof == "Default" else "%s (%s)" % (b, prof))
-        sites.sort(key=lambda s: s["t"])
+        if share_hist:
+            floor = int(time.time() * 1000) - min(days, USAGE_KEEP_DAYS) * 86400000
+            for b, prof, path in browser_profiles(la) if la else []:
+                ok = True
+                sites += history_sites(read_history(path, max(since_ms, floor)), b if prof == "Default" else "%s (%s)" % (b, prof))
+            sites.sort(key=lambda s: s["t"])
         with cls.lock:
             st = json.loads(json.dumps(cls.st))
         return usage_report(st, days, sites[-6000:] if ok else None, int(time.time() * 1000), socket.gethostname())
@@ -5203,9 +5291,16 @@ def pick_pc_release(releases, current=VERSION):
         if best and ver <= best[0]:
             continue
         assets = {}
+        sums_url = ""
         for a in r.get("assets") or []:
-            if isinstance(a, dict) and str(a.get("name") or "").lower() in ("a2r-pc.zip", "a2r-pc.exe"):
-                assets[str(a["name"]).lower()] = a
+            if not isinstance(a, dict):
+                continue
+            an = str(a.get("name") or "").lower()
+            au = str(a.get("browser_download_url") or "")
+            if an in ("a2r-pc.zip", "a2r-pc.exe"):
+                assets[an] = a
+            elif an in ("sha256sums.txt", "sha256sums") and au.startswith("https://github.com/" + UPDATE_REPO + "/releases/download/"):
+                sums_url = au
         for name in ("a2r-pc.zip", "a2r-pc.exe"):
             a = assets.get(name)
             if not a:
@@ -5216,6 +5311,8 @@ def pick_pc_release(releases, current=VERSION):
                 continue
             digest = str(a.get("digest") or "")
             best = (ver, {"version": m.group(1), "url": url, "size": size, "kind": name.rsplit(".", 1)[1],
+                          "name": str(a.get("name") or name),
+                          "sums_url": sums_url,
                           "sha256": digest[7:].lower() if digest.startswith("sha256:") else ""})
             break
     if best:
@@ -5223,8 +5320,16 @@ def pick_pc_release(releases, current=VERSION):
     return manual[1] if manual else None
 
 
+def _bat_path_ok(p):
+    s = str(p or "")
+    return bool(s) and not any(ch in s for ch in ('"', '\r', '\n', '&', '|', '^', '!', '<', '>'))
+
+
 def update_helper_bat(exe, new_exe, pid, ok_file):
     """نص المساعد اللي بيبدّل الـ exe بعد ما البرنامج يقفل وبيرجّع القديم لو الجديد مفتحش."""
+    for x in (exe, new_exe, ok_file):
+        if not _bat_path_ok(x):
+            raise ValueError("مسار غير آمن لسكربت التحديث: " + str(x))
     esc = lambda x: str(x).replace("%", "%%")
     lines = [
         "@echo off",
@@ -5261,6 +5366,9 @@ def update_helper_bat_dir(install_dir, staged_dir, pid, ok_file):
     """مساعد تركيب شكل المجلد: بيستنى البرنامج يقفل، يحتفظ بنسخة من الـexe ومجلد
     _internal الحاليين، ينسخ الجديد مكانهم (robocopy علشان لو المجلدات على درايفات
     مختلفة)، يشغّل الجديد، ولو مفتحش في 30 ثانية يرجّع القديم زي ما كان."""
+    for x in (install_dir, staged_dir, ok_file):
+        if not _bat_path_ok(x):
+            raise ValueError("مسار غير آمن لسكربت التحديث: " + str(x))
     esc = lambda x: str(x).replace("%", "%%")
     lines = [
         "@echo off",
@@ -5477,14 +5585,33 @@ class Updater:
             size = os.path.getsize(part)
             if size != info["size"]:
                 raise IOError("الحجم مش مظبوط (%s من %s) — هيكمّل لوحده المرة الجاية" % (fmt_size(size), fmt_size(info["size"])))
-            if info.get("sha256"):
+            want_sha = str(info.get("sha256") or "").strip().lower()
+            if not want_sha and info.get("sums_url"):
+                try:
+                    sreq = urllib.request.Request(info["sums_url"], headers={"User-Agent": "A2R-PC/" + VERSION})
+                    with urllib.request.urlopen(sreq, timeout=20) as sr:
+                        stxt = sr.read(65536).decode("utf-8", errors="ignore")
+                    target = str(info.get("name") or ("a2r-pc." + (info.get("kind") or "zip"))).lower()
+                    for ln in stxt.splitlines():
+                        parts = ln.strip().split()
+                        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                            fname = parts[-1].lstrip("*").replace("\\", "/").split("/")[-1].lower()
+                            if fname == target:
+                                want_sha = parts[0].lower()
+                                break
+                except Exception as se:
+                    log("مقدرتش أقرا ملف SHA256SUMS.txt: %s" % se)
+            if want_sha:
                 h = hashlib.sha256()
                 with open(part, "rb") as f:
                     for b in iter(lambda: f.read(1024 * 1024), b""):
                         h.update(b)
-                if h.hexdigest().lower() != info["sha256"]:
+                if h.hexdigest().lower() != want_sha:
                     os.remove(part)
                     raise IOError("الهاش مش مطابق — الملف اتمسح، جرّب تاني")
+            else:
+                # الريليز لسه من غير بصمة منشورة: منوقفش التحديث (فحص الحجم والنوع تحت شغالين)
+                log("تحذير: مفيش بصمة SHA-256 في الريليز ده — التحديث كمّل بفحص الحجم والنوع بس")
             with open(part, "rb") as f:
                 magic = f.read(4)
             want = b"PK\x03\x04" if info.get("kind") == "zip" else b"MZ"
@@ -5652,12 +5779,42 @@ QFrame#card { background: #1E222C; border: 1px solid #2E3340; border-radius: 16p
 QLabel#badge { background: #3A3222; color: #F0C35A; border-radius: 10px; font-weight: 800; font-size: 12px; padding: 0 4px; }
 QProgressBar { background: #2C313C; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }
 QProgressBar::chunk { background: #E8B23E; border-radius: 3px; }
+QPushButton#gold:disabled { background: #3A3528; color: #8A8170; }
+QPushButton#ghost:disabled { background: #1A1D26; border-color: #2B303C; color: #6B7180; }
+QPushButton#link:hover { color: #FFE08A; }
+QPushButton#danger:hover { background: rgba(255,138,122,0.12); border-color: #FF8A7A; }
+QPushButton#danger:disabled { border-color: #4A3330; color: #7A605C; }
+QLineEdit { background: #151821; border: 1px solid #3A4050; border-radius: 12px; padding: 9px 14px; font-size: 13px; color: #F2F2F2; selection-background-color: rgba(232,178,62,0.35); }
+QLineEdit:focus { border-color: #E8B23E; }
+QListWidget { background: #161A24; border: 1px solid #2E3340; border-radius: 14px; padding: 6px; outline: none; font-size: 13px; }
+QListWidget::item { padding: 8px 12px; border-radius: 10px; margin: 2px 0; color: #EAECEF; }
+QListWidget::item:hover { background: rgba(255,255,255,0.05); }
+QListWidget::item:selected { background: rgba(232,178,62,0.20); color: #F6D273; border: 1px solid rgba(232,178,62,0.45); }
+QSplitter::handle { background: #2C313C; border-radius: 2px; margin: 2px 0; }
+QSplitter::handle:vertical { height: 5px; }
+QSplitter::handle:hover { background: rgba(232,178,62,0.55); }
+QMenu { background: #1E222C; border: 1px solid #3A4050; border-radius: 10px; padding: 6px; }
+QMenu::item { padding: 8px 18px; border-radius: 8px; }
+QMenu::item:selected { background: rgba(232,178,62,0.22); color: #F6D273; }
+QMenu::separator { height: 1px; background: #2E3340; margin: 4px 10px; }
+QMessageBox { background: #1A1D26; }
+QMessageBox QLabel { font-size: 13px; }
 QCheckBox { font-size: 14px; spacing: 10px; }
-QCheckBox::indicator { width: 40px; height: 22px; border-radius: 11px; background: #3A4050; }
-QCheckBox::indicator:checked { background: #E8B23E; }
+QCheckBox::indicator { width: 38px; height: 22px; border-radius: 11px; background: #3A4050; border: 1px solid #4A5163; }
+QCheckBox::indicator:hover { border-color: #E8B23E; }
+QCheckBox::indicator:checked { background: #E8B23E; border-color: #F4C556; }
 QScrollArea { background: transparent; border: none; }
 QScrollArea > QWidget > QWidget { background: transparent; }
-QToolTip { background: #1E222C; color: #F2F2F2; border: 1px solid #3A4050; }
+QScrollBar:vertical { background: transparent; width: 9px; margin: 4px 2px; }
+QScrollBar::handle:vertical { background: #3A4050; border-radius: 4px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: #5A6275; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { background: transparent; height: 9px; margin: 2px 4px; }
+QScrollBar::handle:horizontal { background: #3A4050; border-radius: 4px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: #5A6275; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QFrame#logbox { background: #141720; border: 1px solid #2A2F3B; border-radius: 12px; }
+QToolTip { background: #1E222C; color: #F2F2F2; border: 1px solid #3A4050; padding: 4px 8px; }
 """
 
 
@@ -5727,7 +5884,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             super().__init__()
             self.setAcceptDrops(True)
             self.hot = False
-            self.setMinimumSize(230, 230)
+            self.setMinimumSize(196, 196)
+            self.setMaximumSize(320, 320)
+            self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
             self.setCursor(Qt.PointingHandCursor)
             self.setToolTip("اسحب ملف أو فولدر هنا — أو دوس علشان تختار")
 
@@ -5789,7 +5948,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             p.drawLine(QtCore.QPointF(cx, ph.bottom() - 11), QtCore.QPointF(cx - 6, ph.bottom() - 17))
             p.drawLine(QtCore.QPointF(cx, ph.bottom() - 11), QtCore.QPointF(cx + 6, ph.bottom() - 17))
             f = QtGui.QFont(self.font())
-            f.setPixelSize(17)
+            f.setPixelSize(max(13, min(18, int(r2 * 0.19))))
             f.setBold(True)
             p.setFont(f)
             p.setPen(QtGui.QColor("#F4F4F4"))
@@ -5933,8 +6092,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 b = QtWidgets.QLabel(ext_badge(f.n))
                 b.setStyleSheet("background:#20242D; color:%s; border-radius:6px; padding:2px 6px; font-size:11px; font-weight:700;" % GOLD)
                 r.addWidget(b)
-                t = QtWidgets.QLabel((f.r + "/" if f.r else "") + f.n)
-                t.setWordWrap(False)
+                full_fn = (f.r + "/" if f.r else "") + f.n
+                t = QtWidgets.QLabel(full_fn)
+                t.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+                t.setToolTip(full_fn)
                 r.addWidget(t, 1)
                 s2 = QtWidgets.QLabel(fmt_size(f.s))
                 s2.setObjectName("muted")
@@ -5957,9 +6118,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             row = QtWidgets.QHBoxLayout()
             rej = QtWidgets.QPushButton("رفض")
             rej.setObjectName("danger")
+            rej.setCursor(Qt.PointingHandCursor)
             rej.clicked.connect(lambda: self._decide(False))
             acc = QtWidgets.QPushButton("قبول")
             acc.setObjectName("gold")
+            acc.setCursor(Qt.PointingHandCursor)
             acc.setDefault(True)
             acc.clicked.connect(lambda: self._decide(True))
             row.addWidget(rej, 1)
@@ -6007,9 +6170,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
             self.setObjectName("root")
-            self.setMinimumWidth(440)
+            self.setMinimumWidth(420)
+            self.setMaximumWidth(520)
             v = QtWidgets.QVBoxLayout(self)
-            v.setContentsMargins(18, 16, 18, 16)
+            v.setContentsMargins(20, 18, 20, 18)
             v.setSpacing(10)
             t = QtWidgets.QLabel("«%s» عايز يتربط كدراع لعب (A2R PAD)" % p["name"])
             t.setStyleSheet("font-size:16px; font-weight:700;")
@@ -6026,9 +6190,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             row = QtWidgets.QHBoxLayout()
             rej = QtWidgets.QPushButton("رفض")
             rej.setObjectName("danger")
+            rej.setCursor(Qt.PointingHandCursor)
             rej.clicked.connect(lambda: self._decide(False))
             acc = QtWidgets.QPushButton("قبول")
             acc.setObjectName("gold")
+            acc.setCursor(Qt.PointingHandCursor)
             acc.setDefault(True)
             acc.clicked.connect(lambda: self._decide(True))
             row.addWidget(rej, 1)
@@ -6072,9 +6238,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
         def __init__(self, parent, count, size):
             super().__init__(parent)
             self.setWindowTitle("ابعت لمين؟")
+            self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
             self.setObjectName("root")
-            self.setMinimumSize(420, 380)
+            self.setMinimumSize(440, 400)
             self.peer = None
             self.found = {}
             self._res = None
@@ -6094,22 +6261,27 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.ip = QtWidgets.QLineEdit()
             self.ip.setPlaceholderText("الجهاز مش ظاهر؟ اكتب رقمه على الشبكة (مثلاً 192.168.1.20)")
             self.ip.setLayoutDirection(Qt.LeftToRight)
+            self.ip.returnPressed.connect(self._by_ip)
             r.addWidget(self.ip, 1)
             fb = QtWidgets.QPushButton("دوّر")
             fb.setObjectName("ghost")
+            fb.setCursor(Qt.PointingHandCursor)
             fb.clicked.connect(self._by_ip)
             r.addWidget(fb)
             v.addLayout(r)
             br = QtWidgets.QHBoxLayout()
             c = QtWidgets.QPushButton("إلغاء")
             c.setObjectName("ghost")
+            c.setCursor(Qt.PointingHandCursor)
             c.clicked.connect(self.reject)
             ok = QtWidgets.QPushButton("ابعت")
             ok.setObjectName("gold")
+            ok.setCursor(Qt.PointingHandCursor)
+            ok.setDefault(True)
             ok.clicked.connect(self._go)
             br.addWidget(c)
             br.addWidget(ok, 1)
-            bv.addLayout(br)
+            v.addLayout(br)
             n = QtWidgets.QLabel("الموبايل لازم يكون عليه آخر نسخة من A2R Link (النسخ القديمة بتسأل على كل ملف لوحده) وعلى نفس الواي فاي.")
             n.setObjectName("muted")
             n.setWordWrap(True)
@@ -6170,12 +6342,15 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.found[p["id"]] = (p, time.time() + 3600)
             self._fill()
 
+        def done(self, result):
+            self.t.stop()
+            super().done(result)
+
         def _go(self):
             it = self.lst.currentItem()
             if not it:
                 return
             self.peer = it.data(Qt.UserRole)
-            self.t.stop()
             self.accept()
 
 
@@ -6261,7 +6436,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 b.setCheckable(True)
                 b.setCursor(Qt.PointingHandCursor)
                 self.group.addButton(b, i)
-                tl.addWidget(b)
+                tl.addWidget(b, 1)
             self.group.button(0).setChecked(True)
             self.group.idClicked.connect(self.stack.setCurrentIndex)
             self.group.idClicked.connect(lambda i: self.pf_tab_opened() if i == 3 else None)
@@ -6290,7 +6465,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.circle = DropCircle()
             self.circle.dropped.connect(self.add_paths)
             self.circle.clicked.connect(self.pick)
-            v.addWidget(self.circle, 1)
+            v.addWidget(self.circle, 1, Qt.AlignHCenter)
             row = QtWidgets.QHBoxLayout()
             row.addStretch(1)
             pick = QtWidgets.QPushButton("اختار ملف")
@@ -6339,6 +6514,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.in_l = QtWidgets.QLabel("")
             self.in_l.setObjectName("muted")
             self.in_l.setWordWrap(True)
+            self.in_l.setVisible(False)
             v.addWidget(self.in_l)
             self.in_bar = QtWidgets.QProgressBar()
             self.in_bar.setTextVisible(False)
@@ -6358,6 +6534,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             xr.addWidget(self.x2_l, 1)
             self.x2_c = QtWidgets.QPushButton("إلغاء")
             self.x2_c.setObjectName("danger")
+            self.x2_c.setCursor(Qt.PointingHandCursor)
             self.x2_c.setVisible(False)
             self.x2_c.clicked.connect(self.x2_cancel)
             xr.addWidget(self.x2_c)
@@ -6447,6 +6624,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_phones.setMaximumHeight(150)
             self.pf_phones.itemClicked.connect(lambda it: self.pf_phone_clicked(it))
             self.pf_phones.itemDoubleClicked.connect(lambda it: self.pf_phone_clicked(it, force=True))
+            self.pf_phones.itemActivated.connect(lambda it: self.pf_phone_clicked(it, force=True))
             tv.addWidget(self.pf_phones)
             mr = QtWidgets.QHBoxLayout()
             self.pf_ip = QtWidgets.QLineEdit()
@@ -6463,7 +6641,6 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_msg = QtWidgets.QLabel("دوس «دوّر» وبعدين دوس على التلفون — هيطلب موافقة من التلفون أول مرة بس.")
             self.pf_msg.setObjectName("muted")
             self.pf_msg.setWordWrap(True)
-            self.pf_msg.setMaximumHeight(36)
             tv.addWidget(self.pf_msg)
             # الموافقة باينة في الشباك مع إلغاء طول ما احنا مستنيين التلفون
             self.pf_ask_box = QtWidgets.QFrame()
@@ -6509,11 +6686,14 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_path_l.setObjectName("muted")
             self.pf_path_l.setLayoutDirection(Qt.LeftToRight)
             self.pf_path_l.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.pf_path_l.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+            self.pf_path_l.setTextInteractionFlags(Qt.TextSelectableByMouse)
             pr.addWidget(self.pf_path_l, 1)
             bv.addLayout(pr)
             self.pf_files = QtWidgets.QListWidget()
-            self.pf_files.setMinimumHeight(260)
+            self.pf_files.setMinimumHeight(240)
             self.pf_files.itemDoubleClicked.connect(self.pf_file_double)
+            self.pf_files.itemActivated.connect(self.pf_file_double)
             bv.addWidget(self.pf_files, 1)
             br = QtWidgets.QHBoxLayout()
             cb = QtWidgets.QPushButton("انسخ للكمبيوتر")
@@ -6532,7 +6712,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             ob.setCursor(Qt.PointingHandCursor)
             ob.clicked.connect(open_recv)
             br.addWidget(ob)
-            v.addLayout(br)
+            bv.addLayout(br)
             dr = QtWidgets.QHBoxLayout()
             self.pf_dl_l = QtWidgets.QLabel("")
             self.pf_dl_l.setObjectName("muted")
@@ -6929,6 +7109,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                                      fmt_size(act["speed"]), _fmt_eta(act["eta"])))
                 self.in_bar.setValue(int(1000 * act["got"] / max(1, act["size"])))
                 self.in_bar.setVisible(True)
+                self.in_l.setVisible(True)
             elif x2o:
                 self.in_bar.setValue(int(1000 * x2o.got() / max(1, x2o.total)))
                 self.in_bar.setVisible(True)
@@ -6937,15 +7118,18 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.in_l.setText("⬇ بيستقبل من «%s»: %s — %d%% (%s من %s) • %s/s • فاضل %s"
                                   % (x2o.frm, cur, pct, fmt_size(x2o.got()), fmt_size(x2o.total),
                                      fmt_size(x2o.speed), _fmt_eta(x2o.eta())))
+                self.in_l.setVisible(True)
             elif items:
                 last = items[0]
                 self.in_bar.setVisible(False)
                 self.in_l.setText(("✓ وصل من «%s»: %s (%s) في Downloads\\A2R" % (last["from"], last["name"], fmt_size(last["size"])))
                                   if last["state"] == "done" else
                                   ("✕ مكمّلش من «%s»: %s — %s" % (last["from"], last["name"], last["err"])))
+                self.in_l.setVisible(True)
             else:
                 self.in_bar.setVisible(False)
                 self.in_l.setText("")
+                self.in_l.setVisible(False)
 
         def upd_action(self):
             u = Updater.snapshot()
@@ -7025,7 +7209,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 lb.setStyleSheet("color:#5BD38E;")
                 rl.addWidget(lb, 1)
                 b = QtWidgets.QPushButton("شيل")
-                b.setObjectName("ghost")
+                b.setObjectName("danger")
+                b.setCursor(Qt.PointingHandCursor)
                 b.clicked.connect(lambda _=False, k=fid: (X2.revoke(k), self.x2_trust_rebuild()))
                 rl.addWidget(b)
                 self.tr_box.addWidget(rw)
@@ -7089,9 +7274,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             prow = QtWidgets.QHBoxLayout()
             self.pad_rej = QtWidgets.QPushButton("رفض")
             self.pad_rej.setObjectName("danger")
+            self.pad_rej.setCursor(Qt.PointingHandCursor)
             self.pad_rej.clicked.connect(lambda: self.pad_decide(False))
             self.pad_acc = QtWidgets.QPushButton("قبول الربط")
             self.pad_acc.setObjectName("gold")
+            self.pad_acc.setCursor(Qt.PointingHandCursor)
             self.pad_acc.clicked.connect(lambda: self.pad_decide(True))
             prow.addWidget(self.pad_rej, 1)
             prow.addWidget(self.pad_acc, 1)
@@ -7113,9 +7300,17 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.phones = QtWidgets.QVBoxLayout()
             self.phones.setSpacing(8)
             v.addLayout(self.phones)
+            ip_row = QtWidgets.QHBoxLayout()
             self.ip_l = QtWidgets.QLabel("")
             self.ip_l.setObjectName("muted")
-            v.addWidget(self.ip_l)
+            self.ip_l.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            ip_row.addWidget(self.ip_l, 1)
+            cp_ip = QtWidgets.QPushButton("نسخ العنوان")
+            cp_ip.setObjectName("ghost")
+            cp_ip.setCursor(Qt.PointingHandCursor)
+            cp_ip.clicked.connect(lambda: (ips := local_ips()) and QtWidgets.QApplication.clipboard().setText(ips[0]))
+            ip_row.addWidget(cp_ip)
+            v.addLayout(ip_row)
             note = QtWidgets.QLabel("الربط بيتعمل مرة واحدة بس — بعد كده الموبايل بيلاقي الكمبيوتر لوحده أول ما يبقوا على واي فاي البيت، "
                                     "حتى بعد ريستارت أو تحديث البرنامج.")
             note.setObjectName("muted")
@@ -7197,12 +7392,17 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.auto.setChecked(startup_get())
             self.auto.toggled.connect(self.set_auto)
             cl.addWidget(self.auto)
+            self.hist_cb = QtWidgets.QCheckBox("مشاركة سجل المتصفح مع شاشة استهلاك الأجهزة (خصوصية)")
+            self.hist_cb.setChecked(bool(settings.get("share_browser_history", True)))
+            self.hist_cb.toggled.connect(self.set_hist)
+            cl.addWidget(self.hist_cb)
             ur = QtWidgets.QHBoxLayout()
             self.ver_l = QtWidgets.QLabel("النسخة: v" + VERSION)
             self.ver_l.setObjectName("muted")
             ur.addWidget(self.ver_l, 1)
             chk = QtWidgets.QPushButton("شيك على تحديث")
             chk.setObjectName("ghost")
+            chk.setCursor(Qt.PointingHandCursor)
             chk.setMinimumWidth(150)
             chk.clicked.connect(lambda: threading.Thread(target=Updater.check, daemon=True).start())
             ur.addWidget(chk)
@@ -7213,6 +7413,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             fr.addWidget(self.fw_l, 1)
             self.fw_b = QtWidgets.QPushButton("اسمح في الجدار الناري")
             self.fw_b.setObjectName("ghost")
+            self.fw_b.setCursor(Qt.PointingHandCursor)
             self.fw_b.setMinimumWidth(170)
             self.fw_b.clicked.connect(self.fw_do)
             fr.addWidget(self.fw_b)
@@ -7221,9 +7422,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             rl = QtWidgets.QLabel("فولدر اللي جاي من الموبايل:  " + RECV_DIR)
             rl.setObjectName("muted")
             rl.setWordWrap(True)
+            rl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             rr.addWidget(rl, 1)
             ob = QtWidgets.QPushButton("افتح")
             ob.setObjectName("ghost")
+            ob.setCursor(Qt.PointingHandCursor)
             ob.setMinimumWidth(90)
             ob.clicked.connect(open_recv)
             rr.addWidget(ob)
@@ -7245,24 +7448,34 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             tl2.addWidget(tn)
             v.addWidget(tcard)
             self._tr_changed = -1
-            self.log_l = QtWidgets.QLabel("")
+            lbox = QtWidgets.QFrame()
+            lbox.setObjectName("logbox")
+            lb_l = QtWidgets.QVBoxLayout(lbox)
+            lb_l.setContentsMargins(14, 10, 14, 10)
+            lb_l.setSpacing(6)
+            self.log_l = QtWidgets.QLabel("جاهز")
             self.log_l.setObjectName("muted")
             self.log_l.setWordWrap(True)
-            v.addWidget(self.log_l)
+            self.log_l.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lb_l.addWidget(self.log_l)
             lrow = QtWidgets.QHBoxLayout()
-            ll = QtWidgets.QLabel("ملف اللوج (خطوات الاكتشاف والربط والأخطاء، من غير أسرار): " + LOG_FILE)
+            ll = QtWidgets.QLabel("ملف اللوج (من غير أسرار): " + LOG_FILE)
             ll.setObjectName("muted")
             ll.setWordWrap(True)
+            ll.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lrow.addWidget(ll, 1)
             lob = QtWidgets.QPushButton("افتح اللوج")
             lob.setObjectName("ghost")
+            lob.setCursor(Qt.PointingHandCursor)
             lob.setMinimumWidth(110)
-            lob.clicked.connect(lambda: log("اتفتح ملف اللوج من الشباك") or _open_path(LOG_FILE))
+            lob.clicked.connect(lambda: (log("اتفتح ملف اللوج من الشباك"), _open_path(LOG_FILE)))
             lrow.addWidget(lob)
-            v.addLayout(lrow)
+            lb_l.addLayout(lrow)
+            v.addWidget(lbox)
             v.addStretch(1)
             q = QtWidgets.QPushButton("اقفل البرنامج خالص")
             q.setObjectName("danger")
+            q.setCursor(Qt.PointingHandCursor)
             q.clicked.connect(self.ask_quit)
             v.addWidget(q, 0, Qt.AlignLeft)
             n = QtWidgets.QLabel("قفل الشباك (X) بيخبيه بس — البرنامج يفضل شغال جنب الساعة والموبايل يقدر يوصله.")
@@ -7271,6 +7484,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             v.addWidget(n)
             self.fw_refresh()
             return w
+
+        def set_hist(self, on):
+            settings["share_browser_history"] = bool(on)
+            save_settings(settings)
+            log("تم تفعيل مشاركة سجل المتصفح" if on else "تم إيقاف مشاركة سجل المتصفح")
 
         def set_auto(self, on):
             try:
@@ -7393,6 +7611,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self._last_changed = State.outbox.changed
                 items = State.outbox.snapshot()[:3]
                 self.empty.setVisible(not items)
+                self.tiles_box.setVisible(bool(items))
                 for i, tile in enumerate(self.tiles):
                     if i < len(items):
                         tile.show_item(items[i])
@@ -7401,6 +7620,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                         tile.setVisible(False)
 
     app = QtWidgets.QApplication.instance()
+    app.setLayoutDirection(Qt.RightToLeft)
     app.setStyleSheet(QSS)
     app.setWindowIcon(icon)
     app.setQuitOnLastWindowClosed(False)
