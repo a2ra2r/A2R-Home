@@ -27,6 +27,7 @@ import errno
 import io
 import ipaddress
 import json
+import mimetypes
 import os
 import queue
 import re
@@ -477,21 +478,107 @@ EXTENDED = {0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x21, 0x22, 0x2E, 0x2D, 0x5B} | 
 
 
 def list_dir(path):
+    """كل اللي في الفولدر (قراية بس): فولدرات الأول وبعدين ملفات، بالاسم.
+    ملف مقفول/رابط بايظ بيظهر باسمه برضه (حجمه 0) بدل ما يختفي بصمت."""
     out = []
-    try:
-        with os.scandir(path) as it:
-            for e in it:
-                if e.name.startswith(".") or e.name.lower() in ("desktop.ini", "ntuser.dat"):
-                    continue
-                try:
-                    st = e.stat()
-                    out.append({"n": e.name, "d": e.is_dir(), "s": 0 if e.is_dir() else st.st_size, "m": int(st.st_mtime)})
-                except OSError:
-                    pass
-    except OSError:
-        pass
+    with os.scandir(path) as it:
+        for e in it:
+            try:
+                is_dir = e.is_dir()
+            except OSError:
+                is_dir = False
+            size, mtime = 0, 0
+            try:
+                st = e.stat(follow_symlinks=False)
+                size, mtime = (0 if is_dir else st.st_size), int(st.st_mtime)
+            except OSError:
+                pass
+            out.append({"n": e.name, "d": is_dir, "s": size, "m": mtime})
     out.sort(key=lambda x: (not x["d"], x["n"].lower()))
     return out
+
+
+def pc_drives():
+    """بارتيشنات الكمبيوتر كلها (C: D: …) بالفاضي والكلي — نقطة بداية تصفح الملفات."""
+    out = []
+    if IS_WIN:
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = ch + ":\\"
+            if not os.path.isdir(root):
+                continue
+            item = {"n": root, "d": True, "s": 0, "m": 0, "drive": True}
+            try:
+                du = shutil.disk_usage(root)
+                item["free"], item["total"] = du.free, du.total
+            except OSError:
+                pass
+            out.append(item)
+    else:
+        item = {"n": "/", "d": True, "s": 0, "m": 0, "drive": True}
+        try:
+            du = shutil.disk_usage("/")
+            item["free"], item["total"] = du.free, du.total
+        except OSError:
+            pass
+        out.append(item)
+    return out
+
+
+def pc_places():
+    """اختصارات الأماكن المعتادة (لو موجودة) — علشان ميلفش في البارتيشنات كل مرة."""
+    cand = [("سطح المكتب", os.path.join(HOME, "Desktop")),
+            ("المستندات", os.path.join(HOME, "Documents")),
+            ("التنزيلات", downloads_dir()),
+            ("الصور", os.path.join(HOME, "Pictures")),
+            ("الفيديو", os.path.join(HOME, "Videos")),
+            ("الموسيقى", os.path.join(HOME, "Music")),
+            ("اللي جاي من الموبايل", RECV_DIR),
+            ("ملفاتي", HOME)]
+    return [{"label": label, "path": path} for label, path in cand if os.path.isdir(path)]
+
+
+def local_path_ok(path):
+    """مسار محلي مطلق بس: بارتيشن ويندوز أو جذر لينكس. الشبكة (UNC) ممنوعة —
+    بطيئة وممكن تسرّب بيانات دخول ويندوز لجهاز تاني."""
+    if not isinstance(path, str) or not path or len(path) > 4096:
+        return False
+    if path.startswith("\\\\") or path.startswith("//"):
+        return False
+    if IS_WIN:
+        return bool(re.match(r"^[A-Za-z]:[\\/]", path))
+    return path.startswith("/")
+
+
+def parse_range_full(h, size):
+    """Range كامل للبث والتقديم: bytes=a-b / a- / -n.
+    بيرجع (start, end) شاملين، أو None لو برة الملف، أو (0, size-1) من غير Range."""
+    if size <= 0:
+        return (0, -1)
+    m = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", h or "")
+    if not m or (not m.group(1) and not m.group(2)):
+        return (0, size - 1)
+    if not m.group(1):  # آخر n بايت
+        n = int(m.group(2))
+        if n <= 0:
+            return None
+        return (max(0, size - n), size - 1)
+    start = int(m.group(1))
+    if start >= size:
+        return None
+    end = int(m.group(2)) if m.group(2) else size - 1
+    if end < start:
+        return None
+    return (start, min(end, size - 1))
+
+
+_MIME_EXTRA = {".mkv": "video/x-matroska", ".m4v": "video/x-m4v", ".ts": "video/mp2t",
+               ".m2ts": "video/mp2t", ".flac": "audio/flac", ".opus": "audio/opus",
+               ".srt": "text/plain; charset=utf-8", ".ass": "text/plain; charset=utf-8"}
+
+
+def mime_of(path):
+    ext = os.path.splitext(path)[1].lower()
+    return _MIME_EXTRA.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
 # ---------------------------------------------------------------- ويندوز (ماوس/كيبورد/شاشة)
@@ -3677,6 +3764,66 @@ class Handler(BaseHTTPRequestHandler):
             self._json(r[0], r[1])
         return True
 
+    def _serve_file(self, q, head=False):
+        """ملف من أي بارتيشن: بث بتشغيل فوري (Range للتقديم والتأخير) أو نسخ بيكمّل.
+        قراية بس — مفيش مسح ولا تعديل من الموبايل."""
+        p = q.get("path", "")
+        if not local_path_ok(p) or not os.path.isfile(p):
+            return self._json(404, {"error": "not_found"})
+        size = os.path.getsize(p)
+        rng = parse_range_full(self.headers.get("Range"), size)
+        if rng is None:
+            self.send_response(416)
+            self.send_header("Content-Range", "bytes */%d" % size)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        start, end = rng
+        length = max(0, end - start + 1)
+        partial = bool(self.headers.get("Range")) and (start > 0 or end < size - 1)
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", mime_of(p))
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if partial:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        disp = "inline" if q.get("stream") == "1" else "attachment"
+        self.send_header("Content-Disposition", "%s; filename*=UTF-8''%s" % (disp, quote(os.path.basename(p))))
+        self.send_header("Cache-Control", "private, no-store")
+        self.end_headers()
+        if head or length == 0:
+            return None
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        with open(p, "rb") as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                b = f.read(min(512 * 1024, left))
+                if not b:
+                    break
+                self.wfile.write(b)
+                left -= len(b)
+        if not self.headers.get("Range"):
+            log("اتبعت للموبايل: " + os.path.basename(p))
+        return None
+
+    def do_HEAD(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            if u.path == "/file":
+                return self._serve_file(q, head=True)
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         if self._x2():
             return
@@ -3739,30 +3886,24 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/outbox/file":
                 return self._outbox_file(q.get("id", ""))
             if u.path == "/files":
-                p = q.get("path") or RECV_DIR
-                os.makedirs(RECV_DIR, exist_ok=True)
-                if not (inside(HOME, p) or inside(RECV_DIR, p)):
-                    return self._json(403, {"error": "outside_home"})
-                parent = os.path.dirname(os.path.realpath(p))
-                return self._json(200, {"path": os.path.realpath(p), "up": parent if inside(HOME, parent) and parent != os.path.realpath(p) else None, "items": list_dir(p)})
-            if u.path == "/file":
-                p = q.get("path", "")
-                if not (inside(HOME, p) or inside(RECV_DIR, p)) or not os.path.isfile(p):
+                # من غير path = البارتيشنات كلها + اختصارات (الموبايل الجديد).
+                # الموبايل القديم كان بيفتح على Downloads\\A2R — بيبعت path فاضي برضه،
+                # فهيشوف البارتيشنات والاختصارات ومنها «اللي جاي من الموبايل».
+                p = q.get("path") or ""
+                if not p:
+                    os.makedirs(RECV_DIR, exist_ok=True)
+                    return self._json(200, {"path": "", "up": None, "drives": True,
+                                            "places": pc_places(), "items": pc_drives()})
+                if not local_path_ok(p):
+                    return self._json(403, {"error": "bad_path"})
+                rp = os.path.realpath(p)
+                if not os.path.isdir(rp):
                     return self._json(404, {"error": "not_found"})
-                size = os.path.getsize(p)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(size))
-                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(os.path.basename(p)))
-                self.end_headers()
-                with open(p, "rb") as f:
-                    while True:
-                        b = f.read(256 * 1024)
-                        if not b:
-                            break
-                        self.wfile.write(b)
-                log("اتبعت للموبايل: " + os.path.basename(p))
-                return
+                parent = os.path.dirname(rp)
+                return self._json(200, {"path": rp, "up": parent if parent != rp else "",
+                                        "items": list_dir(rp)})
+            if u.path == "/file":
+                return self._serve_file(q)
             self._json(404, {"error": "no_route"})
         except (BrokenPipeError, ConnectionResetError):
             pass

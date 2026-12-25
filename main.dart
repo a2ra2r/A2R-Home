@@ -24961,8 +24961,9 @@ class PcClient {
 
   Uri _u(String p, [Map<String, String>? q]) => Uri(scheme: 'http', host: host, port: port, path: p, queryParameters: q);
 
-  Future<HttpClientResponse> _req(String method, String p, {Map<String, String>? q, Object? json, Duration timeout = const Duration(seconds: 8)}) async {
+  Future<HttpClientResponse> _req(String method, String p, {Map<String, String>? q, Object? json, Map<String, String>? headers, Duration timeout = const Duration(seconds: 8)}) async {
     final r = await _h.openUrl(method, _u(p, q)).timeout(timeout);
+    headers?.forEach((k, v) => r.headers.set(k, v));
     if (token != null) r.headers.set('X-A2R-Token', token!);
     if (token != null) r.headers.set('X-A2R-Device', pcHeaderSafe(deviceName));
     if (json != null) {
@@ -24999,6 +25000,11 @@ class PcClient {
 
   Future<void> killProc(int pid) => _json('POST', '/kill', json: {'pid': pid, 'confirm': true});
   Future<Map<String, dynamic>> files([String? path]) => _json('GET', '/files', q: path == null ? null : {'path': path});
+
+  /// رابط بث ملف من الكمبيوتر للتشغيل على الموبايل على طول من غير نسخ.
+  /// التوكن في الهيدر مش في الرابط (ميتسجلش في أي سجل).
+  String streamUrl(String path) => _u('/file', {'path': path, 'stream': '1'}).toString();
+  Map<String, String> get streamHeaders => {if (token != null) 'X-A2R-Token': token!, 'X-A2R-Device': pcHeaderSafe(deviceName)};
 
   Future<Uint8List?> frame({int width = 1280, int quality = 60}) async {
     final res = await _req('GET', '/frame.jpg', q: {'w': '$width', 'q': '$quality'}, timeout: const Duration(seconds: 6));
@@ -25225,35 +25231,44 @@ class PcClient {
     return pcErrAr(_errCode(t));
   }
 
+  /// نسخ ملف من الكمبيوتر للموبايل: بيكمّل من مكانه لو قطع (Range + ملف .part)،
+  /// ولو الكمبيوتر قديم ومبيردش بـ206 بيبدأ من الأول بأمان.
   Future<File> download(String path, String name, void Function(double) progress) async {
-    final res = await _req('GET', '/file', q: {'path': path}, timeout: const Duration(seconds: 20));
+    final dir = Directory('${(await getExternalStorageDirectory() ?? await getTemporaryDirectory()).path}/A2R-PC');
+    await dir.create(recursive: true);
+    final safe = name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final part = File('${dir.path}/$safe.part');
+    var have = await part.exists() ? await part.length() : 0;
+    final res = await _req('GET', '/file',
+        q: {'path': path}, headers: have > 0 ? {'Range': 'bytes=$have-'} : null, timeout: const Duration(seconds: 20));
     if (res.statusCode == 401) {
       await res.drain();
       throw const PcAuthError();
     }
-    if (res.statusCode != 200) {
+    if (res.statusCode != 200 && res.statusCode != 206) {
       await res.drain();
       throw StateError(res.statusCode == 404 ? 'الملف مش موجود على الكمبيوتر (اتمسح أو اتنقل؟)' : 'مقدرتش أنزّل الملف');
     }
-    final dir = Directory('${(await getExternalStorageDirectory() ?? await getTemporaryDirectory()).path}/A2R-PC');
-    await dir.create(recursive: true);
-    // ملفين بنفس الاسم: name (1).ext بدل ما الجديد يمسح القديم
-    final out = File(pcUniquePath(dir.path, name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_'), (p) => File(p).existsSync()));
-    final sink = out.openWrite();
-    var got = 0;
-    final total = res.contentLength;
-    await for (final c in res) {
-      sink.add(c);
-      got += c.length;
-      if (total > 0) progress(got / total);
+    final resumed = have > 0 && res.statusCode == 206;
+    if (!resumed) have = 0;
+    final total = have + (res.contentLength > 0 ? res.contentLength : 0);
+    final sink = part.openWrite(mode: resumed ? FileMode.append : FileMode.write);
+    var got = have;
+    try {
+      await for (final c in res.timeout(const Duration(seconds: 30))) {
+        sink.add(c);
+        got += c.length;
+        if (total > 0) progress(got / total);
+      }
+    } finally {
+      await sink.close();
     }
-    await sink.close();
     if (total > 0 && got != total) {
-      try {
-        await out.delete();
-      } catch (_) {}
-      throw StateError('التنزيل اتقطع عند ${fmtBytes(got)} من ${fmtBytes(total)} — جرّب تاني');
+      // الجزء اللي وصل بيفضل — النسخ الجاي بيكمّل منه
+      throw StateError('النسخ اتقطع عند ${fmtBytes(got)} من ${fmtBytes(total)} — دوس نسخ تاني وهيكمل من مكانه');
     }
+    final out = File(pcUniquePath(dir.path, safe, (x) => File(x).existsSync()));
+    await part.rename(out.path);
     return out;
   }
 
@@ -25404,7 +25419,9 @@ String pcErrAr(String e) {
   if (e == 'pair_closed') return 'الكمبيوتر متربط قبل كده — افتح A2R PC عليه ← «الربط والأجهزة» ← دوس «اربط موبايل جديد» وبعدين اكتب الكود اللي هيظهر';
   if (e.startsWith('locked')) return 'محاولات غلط كتير — استنى دقيقة (الكود هيتغير)';
   if (e == 'not_lan') return 'لازم تكون على نفس الشبكة';
-  if (e == 'outside_home') return 'الفولدر ده برة ملفات المستخدم';
+  if (e == 'outside_home') return 'نسخة A2R PC على الكمبيوتر قديمة — حدّثها علشان توصل لكل البارتيشنات';
+  if (e == 'bad_path') return 'المسار ده مش على بارتيشن في الكمبيوتر';
+  if (e == 'not_found') return 'مش موجود على الكمبيوتر (اتمسح أو اتنقل؟)';
   if (e == 'no_route') return 'نسخة A2R-PC.exe قديمة — نزّل الأحدث من Releases';
   if (e == 'disk_full') return 'مفيش مساحة كفاية على الكمبيوتر — فضّي مساحة وجرّب تاني';
   if (e == 'file_too_large_for_disk') return 'القرص اللي بيتحفظ عليه على الكمبيوتر مبيقبلش ملفات بالحجم ده (غالبًا FAT32) — بص على شباك A2R PC';
@@ -27433,6 +27450,179 @@ class _PcScreenFullPageState extends State<PcScreenFullPage> {
   }
 }
 
+
+/// نوع الملف من امتداده — بيقرر زرار التشغيل يظهر ولا لأ
+String pcExtOf(String name) {
+  final i = name.lastIndexOf('.');
+  return i < 0 ? '' : name.substring(i + 1).toLowerCase();
+}
+
+const Set<String> kPcVideoExt = {'mp4', 'mkv', 'avi', 'mov', 'webm', 'm4v', 'ts', 'm2ts', 'wmv', 'flv', '3gp', 'mpg', 'mpeg'};
+const Set<String> kPcAudioExt = {'mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav', 'wma'};
+const Set<String> kPcImageExt = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'};
+bool pcIsVideo(String n) => kPcVideoExt.contains(pcExtOf(n));
+bool pcIsAudio(String n) => kPcAudioExt.contains(pcExtOf(n));
+bool pcIsImage(String n) => kPcImageExt.contains(pcExtOf(n));
+bool pcIsPlayable(String n) => pcIsVideo(n) || pcIsAudio(n);
+
+IconData pcFileIcon(Map<String, dynamic> it) {
+  if (it['drive'] == true) return Icons.storage_rounded;
+  if (it['d'] == true) return Icons.folder_rounded;
+  final n = '${it['n']}';
+  if (pcIsVideo(n)) return Icons.movie_rounded;
+  if (pcIsAudio(n)) return Icons.music_note_rounded;
+  if (pcIsImage(n)) return Icons.image_rounded;
+  final e = pcExtOf(n);
+  if (e == 'pdf') return Icons.picture_as_pdf_rounded;
+  if (const {'zip', 'rar', '7z', 'tar', 'gz'}.contains(e)) return Icons.archive_rounded;
+  if (const {'exe', 'msi', 'apk'}.contains(e)) return Icons.apps_rounded;
+  if (const {'doc', 'docx', 'txt', 'xls', 'xlsx', 'ppt', 'pptx'}.contains(e)) return Icons.description_rounded;
+  return Icons.insert_drive_file_outlined;
+}
+
+String pcDur(Duration d) {
+  final h = d.inHours, m = d.inMinutes % 60, sec = d.inSeconds % 60;
+  return h > 0 ? '$h:${m.toString().padLeft(2, '0')}:${sec.toString().padLeft(2, '0')}' : '$m:${sec.toString().padLeft(2, '0')}';
+}
+
+/// تشغيل فيديو/صوت من الكمبيوتر على الموبايل بثًّا على طول (من غير نسخ) —
+/// السرعة على قد الواي فاي: الفيديو العادي بيبدأ في ثواني، و4K عالي ممكن يقطّع لو الشبكة ضعيفة.
+class PcStreamPage extends StatefulWidget {
+  final PcClient pc;
+  final String path, name;
+  const PcStreamPage({super.key, required this.pc, required this.path, required this.name});
+  @override
+  State<PcStreamPage> createState() => _PcStreamPageState();
+}
+
+class _PcStreamPageState extends State<PcStreamPage> {
+  mk.Player? _p;
+  mkv.VideoController? _vc;
+  String? _err;
+  bool _buffering = true, _playing = false;
+  Duration _pos = Duration.zero, _dur = Duration.zero;
+  final List<StreamSubscription<dynamic>> _subs = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _open();
+  }
+
+  Future<void> _open() async {
+    try {
+      mk.MediaKit.ensureInitialized();
+      final p = mk.Player(configuration: const mk.PlayerConfiguration(title: 'A2R Home', bufferSize: 32 * 1024 * 1024, logLevel: mk.MPVLogLevel.warn));
+      _p = p;
+      if (pcIsVideo(widget.name)) _vc = mkv.VideoController(p);
+      _subs.add(p.stream.buffering.listen((b) {
+        if (mounted) setState(() => _buffering = b);
+      }));
+      _subs.add(p.stream.playing.listen((v) {
+        if (mounted) setState(() => _playing = v);
+      }));
+      _subs.add(p.stream.position.listen((v) {
+        if (mounted) setState(() => _pos = v);
+      }));
+      _subs.add(p.stream.duration.listen((v) {
+        if (mounted) setState(() => _dur = v);
+      }));
+      _subs.add(p.stream.error.listen((e) {
+        if (mounted && _pos == Duration.zero) setState(() => _err = 'المشغّل مقدرش يشغّل الملف ده ($e) — جرّب تنسخه للموبايل وتفتحه بتطبيق تاني');
+      }));
+      await p.open(mk.Media(widget.pc.streamUrl(widget.path), httpHeaders: widget.pc.streamHeaders), play: true);
+    } catch (e) {
+      if (mounted) setState(() => _err = 'مقدرتش أشغّله: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _p?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isVideo = pcIsVideo(widget.name);
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(backgroundColor: Colors.black, title: Text(widget.name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 14))),
+      body: Column(children: [
+        Expanded(
+          child: Center(
+            child: _err != null
+                ? Padding(padding: const EdgeInsets.all(24), child: Text(_err!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70)))
+                : isVideo && _vc != null
+                    ? mkv.Video(controller: _vc!, controls: mkv.NoVideoControls)
+                    : Icon(Icons.music_note_rounded, size: 96, color: kGold.withValues(alpha: 0.8)),
+          ),
+        ),
+        if (_buffering && _err == null) const LinearProgressIndicator(),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(children: [
+            Text(pcDur(_pos), style: const TextStyle(color: Colors.white70, fontSize: 12)),
+            Expanded(
+              child: Slider(
+                value: _dur.inMilliseconds > 0 ? (_pos.inMilliseconds / _dur.inMilliseconds).clamp(0.0, 1.0) : 0,
+                onChanged: _dur.inMilliseconds > 0 ? (v) => _p?.seek(Duration(milliseconds: (v * _dur.inMilliseconds).round())) : null,
+              ),
+            ),
+            Text(pcDur(_dur), style: const TextStyle(color: Colors.white70, fontSize: 12)),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 24),
+          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            IconButton(
+                iconSize: 34,
+                color: Colors.white,
+                icon: const Icon(Icons.replay_10_rounded),
+                onPressed: () => _p?.seek(_pos - const Duration(seconds: 10) < Duration.zero ? Duration.zero : _pos - const Duration(seconds: 10))),
+            IconButton(
+                iconSize: 52,
+                color: kGold,
+                icon: Icon(_playing ? Icons.pause_circle_filled_rounded : Icons.play_circle_filled_rounded),
+                onPressed: () => _p?.playOrPause()),
+            IconButton(
+                iconSize: 34,
+                color: Colors.white,
+                icon: const Icon(Icons.forward_10_rounded),
+                onPressed: () => _p?.seek(_pos + const Duration(seconds: 10))),
+          ]),
+        ),
+      ]),
+    );
+  }
+}
+
+/// صورة من الكمبيوتر على الموبايل على طول (بث، من غير نسخ) — تكبير باللمس
+class PcImagePage extends StatelessWidget {
+  final PcClient pc;
+  final String path, name;
+  const PcImagePage({super.key, required this.pc, required this.path, required this.name});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(backgroundColor: Colors.black, title: Text(name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 14))),
+        body: Center(
+          child: InteractiveViewer(
+            maxScale: 6,
+            child: Image.network(pc.streamUrl(path),
+                headers: pc.streamHeaders,
+                loadingBuilder: (c, w, pr) => pr == null ? w : const CircularProgressIndicator(),
+                errorBuilder: (c, e, st) => const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text('مقدرتش أعرض الصورة — جرّب تنسخها للموبايل', textAlign: TextAlign.center, style: TextStyle(color: Colors.white70)))),
+          ),
+        ),
+      );
+}
+
 class PcFilesView extends StatefulWidget {
   final PcClient pc;
   final void Function(Object) onErr;
@@ -27444,6 +27634,10 @@ class PcFilesView extends StatefulWidget {
 class _PcFilesViewState extends State<PcFilesView> {
   String? path, up;
   List<Map<String, dynamic>> items = [];
+  List<Map<String, dynamic>> places = []; // اختصارات: سطح المكتب/المستندات/…
+  bool drives = false; // اللي ظاهر دلوقتي البارتيشنات
+  bool oldPc = false; // كمبيوتر قديم: مفيش بارتيشنات ولا بث
+  String query = '';
   bool loading = false;
   String progress = '';
   double? progFrac; // شريط تقدّم الإرسال/التنزيل (null = مخفي)
@@ -27459,14 +27653,22 @@ class _PcFilesViewState extends State<PcFilesView> {
     setState(() => loading = true);
     try {
       final r = await widget.pc.files(p);
-      path = '${r['path']}';
+      path = '${r['path'] ?? ''}';
       up = r['up'] == null ? null : '${r['up']}';
+      drives = r['drives'] == true;
+      oldPc = p == null && !drives; // رد من غير بارتيشنات = نسخة كمبيوتر قديمة
+      if (r['places'] is List) {
+        places = List<Map<String, dynamic>>.from((r['places'] as List).map((e) => Map<String, dynamic>.from(e as Map)));
+      }
       items = List<Map<String, dynamic>>.from((r['items'] as List).map((e) => Map<String, dynamic>.from(e as Map)));
+      query = '';
     } catch (e) {
       widget.onErr(e);
     }
     if (mounted) setState(() => loading = false);
   }
+
+  String _full(Map<String, dynamic> it) => it['drive'] == true ? '${it['n']}' : _join(path!, '${it['n']}');
 
   String _join(String dir, String n) => dir.endsWith('\\') || dir.endsWith('/') ? '$dir$n' : '$dir${dir.contains('\\') ? '\\' : '/'}$n';
 
@@ -27577,29 +27779,109 @@ class _PcFilesViewState extends State<PcFilesView> {
     }
   }
 
-  Future<void> get(Map<String, dynamic> it) async {
+  /// نسخ للموبايل: تقدّم + سرعة + وقت فاضل، وبيتحفظ في Download/A2R.
+  /// لو قطع، النسخ الجاي بيكمّل من مكانه.
+  Future<void> copyToPhone(Map<String, dynamic> it, {bool openAfter = false, bool shareAfter = false}) async {
+    final size = (it['s'] as num?)?.toInt() ?? 0;
+    final t0 = DateTime.now();
+    var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
+    double? baseP;
     try {
-      final f = await widget.pc.download(_join(path!, '${it['n']}'), '${it['n']}', (p) {
-        if (mounted) {
-          setState(() {
-            progFrac = p;
-            progress = 'بينزّل ${it['n']}: ${(p * 100).toStringAsFixed(0)}%';
-          });
-        }
+      final f = await widget.pc.download(_full(it), '${it['n']}', (p) {
+        if (!mounted) return;
+        final nowUi = DateTime.now();
+        if (p < 1 && nowUi.difference(lastUi).inMilliseconds < 250) return;
+        lastUi = nowUi;
+        baseP ??= p;
+        final dt = nowUi.difference(t0).inMilliseconds / 1000;
+        final speed = dt > 0.3 && size > 0 ? size * (p - baseP!) / dt : 0;
+        final eta = speed > 1 ? ((size * (1 - p)) / speed).round() : -1;
+        setState(() {
+          progFrac = p;
+          progress = 'بينسخ ${it['n']}: ${(p * 100).toStringAsFixed(0)}% (${fmtBytes(size * p)} من ${fmtBytes(size)})'
+              '${speed > 1 ? ' • ${fmtBytes(speed)}/ث' : ''}${eta >= 0 ? ' • فاضل ${eta}ث' : ''}';
+        });
       });
       if (!mounted) return;
+      final saved = await Native4.saveDownload(f.path, '${it['n']}');
       setState(() {
         progFrac = null;
-        progress = 'اتنزل ✓ ${it['n']}';
+        progress = saved != null ? 'اتنسخ ✓ ${it['n']} — في Download/A2R' : 'اتنسخ ✓ ${it['n']} — في فولدر التطبيق';
       });
-      await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
+      if (shareAfter) {
+        await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
+      } else if (openAfter && saved != null && saved.uri.isNotEmpty) {
+        if (!await Native4.openUri(saved.uri, saved.mime) && mounted) {
+          toast(context, 'اتنسخ، بس مفيش تطبيق يفتحه على الموبايل');
+        }
+      }
     } catch (e) {
+      if (mounted) setState(() => progFrac = null);
       widget.onErr(e);
+    }
+  }
+
+  /// دوسة على ملف: تشغيل على طول لو فيديو/صوت/صورة، أو نسخ للموبايل، أو مشاركة
+  Future<void> fileSheet(Map<String, dynamic> it) async {
+    final name = '${it['n']}';
+    final act = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: Icon(pcFileIcon(it), color: kGold),
+            title: Text(name, textDirection: TextDirection.ltr),
+            subtitle: Text(fmtBytes((it['s'] as num?) ?? 0)),
+          ),
+          if (pcIsPlayable(name))
+            ListTile(
+                leading: const Icon(Icons.play_circle_fill_rounded, color: kGold),
+                title: const Text('شغّله على الموبايل'),
+                subtitle: const Text('على طول من الكمبيوتر من غير نسخ — السرعة على قد الواي فاي'),
+                onTap: () => Navigator.pop(c, 'play')),
+          if (pcIsImage(name))
+            ListTile(
+                leading: const Icon(Icons.image_rounded, color: kGold),
+                title: const Text('اعرضها على الموبايل'),
+                subtitle: const Text('على طول من الكمبيوتر من غير نسخ'),
+                onTap: () => Navigator.pop(c, 'image')),
+          ListTile(
+              leading: const Icon(Icons.download_rounded),
+              title: const Text('انسخه للموبايل'),
+              subtitle: const Text('بيتحفظ في Download/A2R وبيكمّل لو قطع'),
+              onTap: () => Navigator.pop(c, 'copy')),
+          if (!pcIsPlayable(name) && !pcIsImage(name))
+            ListTile(
+                leading: const Icon(Icons.open_in_new_rounded),
+                title: const Text('انسخه وافتحه'),
+                subtitle: const Text('بينسخ الأول وبعدين يفتح بتطبيق الموبايل'),
+                onTap: () => Navigator.pop(c, 'open')),
+          ListTile(
+              leading: const Icon(Icons.share_rounded),
+              title: const Text('مشاركة'),
+              subtitle: const Text('بينسخ الأول وبعدين يشارك'),
+              onTap: () => Navigator.pop(c, 'share')),
+        ]),
+      ),
+    );
+    if (!mounted || act == null) return;
+    switch (act) {
+      case 'play':
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => PcStreamPage(pc: widget.pc, path: _full(it), name: name)));
+      case 'image':
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => PcImagePage(pc: widget.pc, path: _full(it), name: name)));
+      case 'copy':
+        await copyToPhone(it);
+      case 'open':
+        await copyToPhone(it, openAfter: true);
+      case 'share':
+        await copyToPhone(it, shareAfter: true);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final shown = query.isEmpty ? items : items.where((it) => '${it['n']}'.toLowerCase().contains(query.toLowerCase())).toList();
     return Column(children: [
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -27610,31 +27892,87 @@ class _PcFilesViewState extends State<PcFilesView> {
             OutlinedButton.icon(onPressed: () => _sendCancel?.cancel(), icon: const Icon(Icons.stop_rounded), label: const Text('وقف الإرسال')),
           ],
           const SizedBox(width: 8),
-          IconButton(onPressed: up == null ? null : () => load(up), icon: const Icon(Icons.arrow_upward_rounded)),
-          IconButton(onPressed: () => load(), icon: const Icon(Icons.home_rounded), tooltip: 'Downloads\\A2R'),
-          IconButton(onPressed: () => load(path), icon: const Icon(Icons.refresh_rounded)),
+          IconButton(onPressed: up == null ? null : () => load(up!.isEmpty ? null : up), icon: const Icon(Icons.arrow_upward_rounded), tooltip: 'اللي فوقه'),
+          IconButton(onPressed: () => load(), icon: const Icon(Icons.storage_rounded), tooltip: 'البارتيشنات كلها'),
+          IconButton(onPressed: () => load(drives ? null : path), icon: const Icon(Icons.refresh_rounded)),
         ]),
       ),
+      if (places.isNotEmpty)
+        SizedBox(
+          height: 40,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            children: [
+              for (final pl in places)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 6),
+                  child: ActionChip(label: Text('${pl['label']}'), onPressed: () => load('${pl['path']}')),
+                ),
+            ],
+          ),
+        ),
+      if (oldPc)
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Text('نسخة A2R PC على الكمبيوتر قديمة: شايف فولدر التنزيلات بس. حدّثها من Releases علشان توصل لكل البارتيشنات وتشغّل على طول.',
+              style: TextStyle(fontSize: 12, color: kGold)),
+        ),
       if (progress.isNotEmpty) Padding(padding: const EdgeInsets.all(4), child: Text(progress, style: const TextStyle(fontSize: 12, color: kGold))),
       if (progFrac != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2), child: LinearProgressIndicator(value: progFrac!.clamp(0.0, 1.0), minHeight: 5)),
-      if (path != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text(path!, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11, color: kMuted))),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(children: [
+          Expanded(
+            child: Text(drives ? 'بارتيشنات الكمبيوتر' : (path ?? ''),
+                textDirection: drives ? TextDirection.rtl : TextDirection.ltr,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11, color: kMuted)),
+          ),
+          Text('${shown.length}', style: const TextStyle(fontSize: 11, color: kMuted)),
+        ]),
+      ),
+      if (!drives && items.length > 8)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: TextField(
+            decoration: const InputDecoration(hintText: 'دوّر في الفولدر ده…', prefixIcon: Icon(Icons.search_rounded), isDense: true, border: OutlineInputBorder()),
+            onChanged: (v) => setState(() => query = v.trim()),
+          ),
+        ),
       if (loading) const LinearProgressIndicator(),
       Expanded(
-        child: items.isEmpty
-            ? const EmptyState(icon: Icons.folder_open_rounded, title: 'الفولدر فاضي', hint: 'اللي بتبعته من الموبايل بيتحفظ هنا')
-            : ListView(children: [
-                for (final it in items)
-                  ListTile(
-                    leading: Icon(it['d'] == true ? Icons.folder_rounded : Icons.insert_drive_file_outlined, color: it['d'] == true ? kGold : kMuted),
+        child: shown.isEmpty
+            ? EmptyState(
+                icon: Icons.folder_open_rounded,
+                title: query.isNotEmpty ? 'مفيش حاجة بالاسم ده هنا' : 'الفولدر فاضي',
+                hint: drives ? 'مفيش بارتيشنات ظاهرة — حدّث A2R PC على الكمبيوتر' : null)
+            : ListView.builder(
+                itemCount: shown.length,
+                itemBuilder: (c, i) {
+                  final it = shown[i];
+                  final isDir = it['d'] == true;
+                  final free = (it['free'] as num?)?.toInt();
+                  final total = (it['total'] as num?)?.toInt();
+                  return ListTile(
+                    leading: Icon(pcFileIcon(it), color: isDir ? kGold : kMuted),
                     title: Text('${it['n']}', textDirection: TextDirection.ltr),
-                    subtitle: it['d'] == true ? null : Text(fmtBytes((it['s'] as num?) ?? 0)),
-                    trailing: it['d'] == true ? null : const Icon(Icons.download_rounded),
-                    onTap: () => it['d'] == true ? load(_join(path!, '${it['n']}')) : get(it),
-                  ),
-              ]),
+                    subtitle: it['drive'] == true
+                        ? (free != null && total != null ? Text('فاضي ${fmtBytes(free)} من ${fmtBytes(total)}') : null)
+                        : isDir
+                            ? null
+                            : Text(fmtBytes((it['s'] as num?) ?? 0)),
+                    trailing: isDir
+                        ? const Icon(Icons.chevron_left_rounded)
+                        : Icon(pcIsPlayable('${it['n']}') ? Icons.play_circle_outline_rounded : Icons.download_rounded),
+                    onTap: () => isDir ? load(_full(it)) : fileSheet(it),
+                  );
+                },
+              ),
       ),
     ]);
   }
+
 }
 
 // ======== cast_images_v5.dart ========
