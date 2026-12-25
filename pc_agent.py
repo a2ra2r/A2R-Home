@@ -1474,37 +1474,44 @@ def prevent_sleep(active):
         return
     try:
         import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadExecutionState.argtypes = (wintypes.DWORD,)
+        k32.SetThreadExecutionState.restype = wintypes.DWORD
         ES_CONTINUOUS = 0x80000000
         ES_SYSTEM_REQUIRED = 0x00000001
         flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if want else ES_CONTINUOUS
-        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        k32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def _sync_x2_recv_dir(d):
+    try:
+        if X2.recv is not None and getattr(X2.recv, "store", None) is not None:
+            X2.recv.store.base = d
+            X2.recv.store.parts = os.path.join(d, ".a2r_part")
     except Exception:
         pass
 
 
 def set_recv_dir(path):
-    """تغيير فولدر استقبال الملفات runtime مع الحفاظ على RECV_DIR متزامن."""
+    """تغيير فولدر استقبال الملفات runtime مع الحفاظ على RECV_DIR وX2 متزامنين."""
     global RECV_DIR
     d = str(path or "").strip()
-    ok = False
     if d and os.path.isdir(d):
         RECV_DIR = d
-        ok = True
-    elif d:
+        _sync_x2_recv_dir(d)
+        return True
+    if d:
         try:
             os.makedirs(d, exist_ok=True)
             RECV_DIR = d
-            ok = True
+            _sync_x2_recv_dir(d)
+            return True
         except OSError:
             return False
-    if ok:
-        try:
-            if X2.recv is not None:
-                X2.recv.store.base = RECV_DIR
-                X2.recv.store.parts = os.path.join(RECV_DIR, ".a2r_part")
-        except Exception:
-            pass
-    return ok
+    return False
 
 
 def pair_uri(ip, port=HTTP_PORT, code=""):
@@ -7345,26 +7352,37 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.pf_dl_l.setText("بيجمع الملفات من التلفون…")
                 def gather():
                     queue_items = []
+                    meta = {"cap": False, "deep": False, "err_dirs": 0}
                     def walk_dir(dpath, rel_base, depth=0):
-                        if depth > 6 or len(queue_items) >= 500:
+                        if depth > 6:
+                            meta["deep"] = True
+                            return
+                        if len(queue_items) >= 500:
+                            meta["cap"] = True
                             return
                         try:
                             res = pf_files(peer, dpath)
                         except Exception:
+                            meta["err_dirs"] += 1
                             return
                         for child in res.get("items") or []:
                             if child.get("root") or child.get("shortcut"):
                                 continue
                             if child["d"]:
                                 walk_dir(child["p"], os.path.join(rel_base, safe_name(child["n"])), depth + 1)
-                            else:
+                            elif len(queue_items) < 500:
                                 queue_items.append((child, rel_base))
+                            else:
+                                meta["cap"] = True
+                                return
                     for e in entries:
                         if e["d"]:
                             walk_dir(e["p"], safe_name(e["n"]))
-                        else:
+                        elif len(queue_items) < 500:
                             queue_items.append((e, ""))
-                    self.pf_q.put(("dl_queue", peer, queue_items, open_after and len(queue_items) == 1))
+                        else:
+                            meta["cap"] = True
+                    self.pf_q.put(("dl_queue", peer, queue_items, open_after and len(queue_items) == 1, meta))
                 threading.Thread(target=gather, daemon=True, name="a2r-pf-walk").start()
                 return
             self._pf_start_dl(peer, entries[0], "", open_after)
@@ -7451,9 +7469,20 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                         else:
                             self.pf_files_fill(res, path)
                     elif kind == "dl_queue":
-                        _k, peer, qitems, open_after = m
+                        _k, peer, qitems, open_after, meta = m
+                        warns = []
+                        if meta.get("cap"):
+                            warns.append("تم الوصول لحد 500 ملف — اتخطى الباقي")
+                        if meta.get("deep"):
+                            warns.append("في مجلدات أعمق من 6 مستويات — اتخطت")
+                        if meta.get("err_dirs"):
+                            warns.append("تعذّرت قراءة %d مجلد" % meta["err_dirs"])
+                        if warns:
+                            wtxt = "⚠️ تنبيه نسخ الفولدر: " + " • ".join(warns)
+                            self.pf_msg.setText(wtxt)
+                            log(wtxt)
                         if not qitems:
-                            self.pf_dl_l.setText("مفيش ملفات جوه الاختيار.")
+                            self.pf_dl_l.setText("مفيش ملفات جوه الاختيار." + (" (" + " • ".join(warns) + ")" if warns else ""))
                         else:
                             self.pf_queue = list(qitems)
                             nxt, rel = self.pf_queue.pop(0)
@@ -8310,6 +8339,9 @@ def single_instance():
 
 
 def start_services():
+    saved_dir = load_settings().get("recv_dir")
+    if saved_dir:
+        set_recv_dir(saved_dir)
     State.pairing = Pairing(load_tokens())
     State.outbox = Outbox(OUTBOX_FILE)
     srv = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)

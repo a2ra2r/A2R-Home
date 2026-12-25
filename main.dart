@@ -148,6 +148,8 @@ ThemeData a2rTheme() {
     );
 }
 
+final ValueNotifier<String?> kPendingPairUri = ValueNotifier<String?>(null);
+
 final ValueNotifier<ThemeMode> kThemeMode = ValueNotifier<ThemeMode>(
   switch (Store.p.getString('app_theme_mode')) {
     'light' => ThemeMode.light,
@@ -717,6 +719,7 @@ class SettingsPage extends StatelessWidget {
             padding: const EdgeInsets.all(14),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               const Text('المظهر', style: TextStyle(fontWeight: FontWeight.w700)),
+              const Text('الوضع الفاتح تجريبي — بعض الشاشات القديمة لسه مصممة للداكن.', style: TextStyle(fontSize: 11.5, color: kMuted)),
               const SizedBox(height: 8),
               ValueListenableBuilder<ThemeMode>(
                 valueListenable: kThemeMode,
@@ -955,6 +958,7 @@ class SpeedTestPage extends StatefulWidget {
 
 class _SpeedTestPageState extends State<SpeedTestPage> {
   bool running = false;
+  int sizeMb = 5;
   double mbps = 0;
   int pingMs = 0;
   String status = 'اضغط «ابدأ الاختبار» لقياس سرعة التحميل والبنق.';
@@ -967,6 +971,11 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   }
 
   Future<void> _start() async {
+    final wifiIp = await NetworkInfo().getWifiIP().catchError((_) => null);
+    if ((wifiIp == null || wifiIp.isEmpty) && mounted) {
+      final ok = await confirm(context, 'إنت مش متصل بواي فاي — الاختبار هيسحب حوالي $sizeMb MB من باقة الموبايل، تكمّل؟');
+      if (!ok) return;
+    }
     setState(() {
       running = true;
       mbps = 0;
@@ -981,9 +990,9 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       await prs.drain<void>();
       pSw.stop();
       pingMs = pSw.elapsedMilliseconds;
-      if (mounted) setState(() => status = 'جاري قياس سرعة التحميل (5 MB)…');
+      if (mounted) setState(() => status = 'جاري قياس سرعة التحميل ($sizeMb MB)…');
       final sw = Stopwatch()..start();
-      final rq = await c.getUrl(Uri.parse('https://speed.cloudflare.com/__down?bytes=5000000'));
+      final rq = await c.getUrl(Uri.parse('https://speed.cloudflare.com/__down?bytes=${sizeMb * 1000000}'));
       final rs = await rq.close();
       var got = 0;
       await for (final chunk in rs) {
@@ -1025,13 +1034,23 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
               Text(pingMs > 0 ? 'Ping: $pingMs ms' : 'Ping: --', style: const TextStyle(color: kMuted)),
               const SizedBox(height: 12),
               Text(status, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13, color: kMuted)),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 2, label: Text('2 MB')),
+                  ButtonSegment(value: 5, label: Text('5 MB')),
+                  ButtonSegment(value: 10, label: Text('10 MB')),
+                ],
+                selected: {sizeMb},
+                onSelectionChanged: running ? null : (s) => setState(() => sizeMb = s.first),
+              ),
+              const SizedBox(height: 14),
               if (running) const LinearProgressIndicator(),
               if (running) const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: running ? null : _start,
                 icon: const Icon(Icons.speed_rounded),
-                label: Text(running ? 'جاري القياس…' : 'ابدأ الاختبار'),
+                label: Text(running ? 'جاري القياس…' : 'ابدأ الاختبار ($sizeMb MB)'),
               ),
             ]),
           ),
@@ -23575,6 +23594,10 @@ class Native4 {
       if (c.method == 'notifKey') await notifKey((c.arguments as num).toInt());
       if (c.method == 'shareIn') await ShareIn.handle('${c.arguments}');
       if (c.method == 'pipChanged') kPip.value = c.arguments == true;
+      if (c.method == 'pairUri' && c.arguments != null) {
+        kPendingPairUri.value = '${c.arguments}';
+        kGoTab.value = 3;
+      }
       return null;
     });
   }
@@ -27720,9 +27743,27 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
 
+  void _onPendingPairUri() {
+    final u = kPendingPairUri.value;
+    if (u == null || u.isEmpty || !mounted) return;
+    kPendingPairUri.value = null;
+    unawaited(pairByLink(u, true));
+  }
+
   @override
   void initState() {
     super.initState();
+    kPendingPairUri.addListener(_onPendingPairUri);
+    unawaited(() async {
+      try {
+        final u = await const MethodChannel('a2r/native').invokeMethod<String>('pendingPairUri');
+        if (u != null && u.isNotEmpty && mounted) {
+          kGoTab.value = 3;
+          await pairByLink(u, true);
+        }
+      } catch (_) {}
+      if (mounted) _onPendingPairUri();
+    }());
     final s = PcSaved.get();
     if (s != null) {
       pc = PcClient(s.host, token: s.token);
@@ -27733,6 +27774,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
 
   @override
   void dispose() {
+    kPendingPairUri.removeListener(_onPendingPairUri);
     pc?.close();
     super.dispose();
   }
@@ -27842,16 +27884,20 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
     if (ip != null && ip.trim().isNotEmpty) await pairWith(ip.trim());
   }
 
-  Future<void> pairByLink() async {
-    final raw = await askText(context, 'رابط الربط (من QR أو زر نسخ رابط الربط في A2R PC)', hint: 'a2r://pair?ip=...&port=47800&code=...');
+  Future<void> pairByLink([String? given, bool askConfirm = false]) async {
+    final raw = given ?? await askText(context, 'رابط الربط (من QR أو زر نسخ رابط الربط في A2R PC)', hint: 'a2r://pair?ip=...&port=47800&code=...');
     if (raw == null || raw.trim().isEmpty) return;
     final u = Uri.tryParse(raw.trim());
     final host = u?.queryParameters['ip'] ?? '';
     final code = u?.queryParameters['code'] ?? '';
     final port = int.tryParse(u?.queryParameters['port'] ?? '') ?? kPcHttpPort;
-    if (u?.scheme != 'a2r' || host.isEmpty || code.isEmpty || !pfIsPrivateIp(host) || port != kPcHttpPort) {
+    if (u?.scheme != 'a2r' || u?.host != 'pair' || host.isEmpty || code.isEmpty || !pfIsPrivateIp(host) || port != kPcHttpPort) {
       if (mounted) toast(context, 'الرابط مش صحيح — انسخه من تاب الربط في A2R PC');
       return;
+    }
+    if (askConfirm && mounted) {
+      final ok = await confirm(context, 'عايز تربط الموبايل بالكمبيوتر $host:$port؟');
+      if (!ok) return;
     }
     final c = PcClient(host, port: port);
     setState(() => busy = true);
