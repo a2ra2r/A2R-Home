@@ -37475,6 +37475,10 @@ class OwrtAp {
     try {
       final cand = <String>{
         if (Store.receiverIp != null && isIpv4(Store.receiverIp!)) Store.receiverIp!,
+        // 2026-12-26: أجهزة Link كمان — نداءها من الأكسس نفسه بيعلّم
+        // الأكسس/relayd عنوانها الحقيقي، فالسحب من ناحية الراوتر الرئيسي
+        // يلاقي طريق ARP للجهاز اللي ورا الأكسس بدل «مش باين على الشبكة»
+        ...LinkStore.devs.where((d) => d.kind == 'link').map((d) => d.host).where(isIpv4),
         ...KnownStb.all.keys.where(isIpv4),
         ...Store.deviceNames.keys.where(isIpv4),
         ...ApStore.ipsOf(cfg.id).values.where(isIpv4),
@@ -45387,8 +45391,9 @@ class LinkClient {
   final String host;
   final int port;
   String? token;
-  final HttpClient _h = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-  LinkClient(this.host, {this.port = kLinkHttpPort, this.token});
+  final HttpClient _h;
+  LinkClient(this.host, {this.port = kLinkHttpPort, this.token, Duration connTimeout = const Duration(seconds: 4)})
+      : _h = HttpClient()..connectionTimeout = connTimeout;
 
   Future<Map<String, dynamic>> _json(String method, String p, {Map<String, String>? q, Object? json, Duration timeout = const Duration(seconds: 25)}) async {
     final r = await _h.openUrl(method, Uri(scheme: 'http', host: host, port: port, path: p, queryParameters: q)).timeout(timeout);
@@ -45419,7 +45424,7 @@ class LinkClient {
   /// يدوّر على أجهزة A2R Link (broadcast) ولو محدش رد: فحص الشبكة كلها على 47810
   /// want = أجهزة Link المربوطة اللي بندوّر عليها: لو واحد منهم مردّش على الـ broadcast (الأكسس ممكن يمنعه)
   /// بنفحص الشبكة كلها على 47810 برضه (مش بس لما محدش يرد خالص)
-  static Future<List<({String host, String name, String id, int port})>> discover({Duration wait = const Duration(seconds: 3), Set<String>? want}) async {
+  static Future<List<({String host, String name, String id, int port})>> discover({Duration wait = const Duration(seconds: 3), Set<String>? want, List<String> wantHosts = const []}) async {
     final out = <String, ({String host, String name, String id, int port})>{};
     String prefix = '';
     await Native.multicastLock(true);
@@ -45434,6 +45439,10 @@ class LinkClient {
         final p = parseLinkReply(d.address.address, utf8.decode(d.data, allowMalformed: true));
         if (p != null) out[p.host] = p;
       });
+      // 2026-12-26: نداء مباشر (unicast) لعناوين أجهزة Link المعروفة جنب
+      // الـ broadcast — الـ broadcast ممكن ما يعدّيش relayd، والنداء المباشر
+      // بيصحّي ARP/relayd للجهاز اللي ورا الأكسس وانت على الراوتر الرئيسي
+      final direct = wantHosts.map((h) => h.trim()).where(isIpv4).toSet();
       final msg = utf8.encode('A2R-LINK?');
       var targets = const ['255.255.255.255'];
       try {
@@ -45442,7 +45451,7 @@ class LinkClient {
         prefix = n.prefix;
       } catch (_) {}
       for (var i = 0; i < 3; i++) {
-        for (final t in targets) {
+        for (final t in {...targets, ...direct}) {
           try {
             s.send(msg, InternetAddress(t), kLinkUdpPort);
           } catch (_) {}
@@ -45471,23 +45480,44 @@ class LinkClient {
       s?.close();
       await Native.multicastLock(false);
     }
+    // جهاز معروف لسه مردّش على الـ broadcast: نسأله مباشرة على عنوانه
+    // المحفوظ بمهلة أطول (ورا أكسس relayd + شاشة مقفولة بياخد وقت)
+    if (linkNeedSweep(out.values.map((f) => f.id), want)) {
+      for (final h in wantHosts.map((x) => x.trim()).where(isIpv4).toSet()) {
+        if (out.containsKey(h)) continue;
+        final hc = HttpClient()..connectionTimeout = const Duration(milliseconds: 2500);
+        try {
+          final rq = await hc.getUrl(Uri(scheme: 'http', host: h, port: kLinkHttpPort, path: '/hello')).timeout(const Duration(seconds: 3));
+          final rs = await rq.close().timeout(const Duration(seconds: 3));
+          final p = parseLinkReply(h, await utf8.decoder.bind(rs).join().timeout(const Duration(seconds: 3)));
+          if (p != null) out[h] = p;
+        } catch (_) {
+        } finally {
+          hc.close(force: true);
+        }
+      }
+    }
     if (linkNeedSweep(out.values.map((f) => f.id), want) && prefix.isNotEmpty) {
-      final hc = HttpClient()..connectionTimeout = const Duration(milliseconds: 500);
+      // وانت بتدوّر على جهاز مربوط (want) الفحص أهدى وأطول: 48 طلب
+      // متوازي بمهلة نص ثانية كانوا بيضيعوا ورا relayd/واي فاي نايم
+      final slow = want != null && want.isNotEmpty;
+      final hc = HttpClient()..connectionTimeout = Duration(milliseconds: slow ? 1200 : 500);
       final hosts = [for (var i = 1; i <= 254; i++) '$prefix.$i'].where((h) => !out.containsKey(h)).toList();
       var next = 0;
       Future<void> worker() async {
         while (next < hosts.length) {
           final h = hosts[next++];
           try {
-            final rq = await hc.getUrl(Uri(scheme: 'http', host: h, port: kLinkHttpPort, path: '/hello')).timeout(const Duration(seconds: 1));
-            final rs = await rq.close().timeout(const Duration(seconds: 1));
-            final p = parseLinkReply(h, await utf8.decoder.bind(rs).join().timeout(const Duration(seconds: 1)));
+            final t = Duration(milliseconds: slow ? 1500 : 1000);
+            final rq = await hc.getUrl(Uri(scheme: 'http', host: h, port: kLinkHttpPort, path: '/hello')).timeout(t);
+            final rs = await rq.close().timeout(t);
+            final p = parseLinkReply(h, await utf8.decoder.bind(rs).join().timeout(t));
             if (p != null) out[h] = p;
           } catch (_) {}
         }
       }
 
-      await Future.wait([for (var i = 0; i < 48; i++) worker()]);
+      await Future.wait([for (var i = 0; i < (slow ? 32 : 48); i++) worker()]);
       hc.close(force: true);
     }
     return out.values.toList();
@@ -45515,13 +45545,41 @@ String linkConnErrKind(Object e) {
   return 'other';
 }
 
-/// من نتيجة البحث: العنوان الجديد للجهاز ده (بالـ id) لو مختلف عن القديم (pure)
+/// من نتيجة البحث: الجهاز ده رد (بالـ id) — حتى لو على نفس عنوانه (pure).
+/// 2026-12-26: كان بيشترط عنوان مختلف، فلو Link رد على نفس العنوان بعد
+/// البحث (ARP/relayd صحي بالنداء) النتيجة تترمي والسحب ما يتعادش، ويبان
+/// «مش باين على الشبكة» وهو لسه رادد. الرد نفسه دليل اتصال → إعادة محاولة.
 ({String host, String name, String id, int port})? linkPickNewHost(String id, String oldHost, Iterable<({String host, String name, String id, int port})> found) {
   if (id.isEmpty) return null;
   for (final f in found) {
-    if (f.id == id && f.host.trim().isNotEmpty && f.host.trim() != oldHost.trim()) return f;
+    if (f.id == id && f.host.trim().isNotEmpty) return f;
   }
   return null;
+}
+
+/// عنوان جهاز Link من عملاء أكسس محفوظ (pure — عليه اختبارات):
+/// بالـ MAC المعروف الأول، وبعده نفس العنوان المحفوظ (بيأكد إنه ورا
+/// الأكسس ده)، وبعده اسم مطابق لوحده من غير تكرار. '' = مش باين هناك.
+String linkApClientIp({
+  required String host,
+  required String name,
+  required Set<String> macs,
+  required Iterable<({String mac, String ip, String name})> clients,
+}) {
+  final list = clients.where((c) => isIpv4(c.ip.trim())).toList();
+  final known = macs.map(normMac).where((m) => m.length == 17).toSet();
+  for (final c in list) {
+    if (known.contains(normMac(c.mac))) return c.ip.trim();
+  }
+  for (final c in list) {
+    if (c.ip.trim() == host.trim() && host.trim().isNotEmpty) return c.ip.trim();
+  }
+  final n = name.trim().toLowerCase();
+  if (n.isNotEmpty) {
+    final hits = list.where((c) => c.name.trim().toLowerCase() == n).toList();
+    if (hits.length == 1) return hits.first.ip.trim();
+  }
+  return '';
 }
 
 /// نفحص الشبكة كلها؟ لو محدش رد، أو جهاز من اللي بندوّر عليهم مردّش (pure)
@@ -45549,14 +45607,15 @@ class LinkFind {
     _tried.clear();
   }
 
-  static Future<List<({String host, String name, String id, int port})>> found() async {
+  static Future<List<({String host, String name, String id, int port})>> found({bool force = false}) async {
     final r = _run;
     if (r != null) return r;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _at < gapMs) return _last;
+    if (!force && now - _at < gapMs) return _last;
     _at = now;
     final want = {for (final d in LinkStore.devs) if (d.kind == 'link') d.id};
-    final f = (debugFinder?.call() ?? LinkClient.discover(want: want)).timeout(const Duration(seconds: 20), onTimeout: () => const []);
+    final wantHosts = [for (final d in LinkStore.devs) if (d.kind == 'link') d.host];
+    final f = (debugFinder?.call() ?? LinkClient.discover(want: want, wantHosts: wantHosts)).timeout(const Duration(seconds: 25), onTimeout: () => const []);
     _run = f;
     try {
       _last = await f;
@@ -45568,24 +45627,35 @@ class LinkFind {
     return _last;
   }
 
-  /// الجهاز مش بيرد على عنوانه → ندوّر عليه بالـ id. بيرجع الجهاز بعنوانه الجديد (واتحفظ) أو null
+  /// الجهاز مش بيرد على عنوانه → ندوّر عليه بالـ id. بيرجع الجهاز (بعنوانه
+  /// الجديد واتحفظ، أو نفس عنوانه لو رد عليه بعد النداء) أو null.
+  /// 2026-12-26: نتيجة بحث فاضية/من غير الجهاز ده ما تتخزنش دقيقتين —
+  /// التنقل بين الراوتر والأكسس بيغيّر اللي بيرد، فبنعيد البحث (بحد
+  /// 20 ثانية بين المحاولات علشان ما نزنّش على الشبكة).
   static Future<LinkDev?> relocate(LinkDev d) async {
     if (d.kind != 'link') return null;
     final now = DateTime.now().millisecondsSinceEpoch;
     List<({String host, String name, String id, int port})> list;
-    if (now - (_tried[d.id] ?? 0) < gapMs) {
-      list = _last; // حاولنا من قريب: نستخدم آخر نتيجة بس
+    final cachedHas = _last.any((f) => f.id == d.id);
+    if (cachedHas && now - _at < gapMs) {
+      list = _last;
+    } else if (now - (_tried[d.id] ?? 0) < 20000) {
+      list = _last; // حاولنا من ثواني: نستخدم آخر نتيجة بس
     } else {
       _tried[d.id] = now;
-      list = await found();
+      list = await found(force: true);
     }
     final f = linkPickNewHost(d.id, d.host, list);
     if (f == null) return null;
     final cur = LinkStore.devs.where((x) => x.id == d.id).firstOrNull;
     if (cur == null) return null; // اتشال من القايمة
     final d2 = LinkDev(id: d.id, host: f.host.trim(), name: cur.name, token: cur.token, kind: cur.kind, port: f.port);
-    await LinkStore.upsert(d2);
-    AppLog.add('LINK', '${d.name}: عنوانه اتغيّر من ${d.host} لـ ${d2.host} — اتحدّث');
+    if (d2.host != d.host.trim()) {
+      await LinkStore.upsert(d2);
+      AppLog.add('LINK', '${d.name}: عنوانه اتغيّر من ${d.host} لـ ${d2.host} — اتحدّث');
+    } else {
+      AppLog.add('LINK', '${d.name}: رد على نفس عنوانه بعد البحث — إعادة محاولة السحب');
+    }
     return d2;
   }
 }
@@ -45620,23 +45690,53 @@ class LinkUsage {
         c.close();
       }
     } else {
-      final c = LinkClient(d.host, port: d.port, token: d.token);
-      try {
-        fresh = await c.usage(days: firstDays, since: linkSitesSince(old));
-      } catch (e) {
-        // 2026-12-05: مش بيرد على العنوان المحفوظ → ندوّر عليه بالـ id ونسحب من العنوان الجديد
-        if (linkConnErrKind(e) != 'unreach') rethrow;
-        final d2 = await LinkFind.relocate(d);
-        if (d2 == null) rethrow;
-        d = d2;
-        final c2 = LinkClient(d2.host, port: d2.port, token: d2.token);
+      Future<Map<String, dynamic>> usageFrom(LinkDev dev, {bool slow = false}) async {
+        final c = LinkClient(dev.host, port: dev.port, token: dev.token, connTimeout: Duration(seconds: slow ? 8 : 4));
         try {
-          fresh = await c2.usage(days: firstDays, since: linkSitesSince(old));
+          return await c.usage(days: firstDays, since: linkSitesSince(old));
         } finally {
-          c2.close();
+          c.close();
         }
-      } finally {
-        c.close();
+      }
+
+      try {
+        fresh = await usageFrom(d);
+      } catch (e) {
+        // مش بيرد على العنوان المحفوظ → ندوّر عليه بالـ id (2026-12-05)
+        // ونسحب تاني حتى لو رد على نفس العنوان (2026-12-26: النداء نفسه
+        // بيصحّي ARP/relayd وانت على الراوتر والجهاز ورا الأكسس)
+        if (linkConnErrKind(e) != 'unreach') rethrow;
+        Object lastErr = e;
+        Map<String, dynamic>? got;
+        final d2 = await LinkFind.relocate(d);
+        if (d2 != null) {
+          try {
+            got = await usageFrom(d2, slow: true);
+            d = d2;
+          } catch (e2) {
+            if (linkConnErrKind(e2) != 'unreach') rethrow;
+            lastErr = e2;
+          }
+        }
+        if (got == null) {
+          // لسه مش بيرد: نقرا عملاء الأكسسات المحفوظة من مكانها (حتى وانت
+          // على الراوتر الرئيسي) — القراية بتنادي الجهاز من الأكسس نفسه
+          // فبتعلّم relayd طريقه، وبنعرف عنوانه الحالي ورا الأكسس
+          final apIp = await _apClientIp(d);
+          if (apIp.isEmpty) throw lastErr;
+          final d3 = LinkDev(id: d.id, host: apIp, name: d.name, token: d.token, kind: d.kind, port: d.port);
+          try {
+            got = await usageFrom(d3, slow: true);
+            if (d3.host != d.host.trim()) await LinkStore.upsert(d3);
+            d = d3;
+            AppLog.add('LINK', '${d.name}: اتسحب من ورا الأكسس على $apIp وانت على شبكة تانية');
+          } catch (e3) {
+            if (linkConnErrKind(e3) != 'unreach') rethrow;
+            // الأكسس شايفه متصل فعلًا — ما نقولش «مش باين على الشبكة»
+            throw StateError('الجهاز متصل على الأكسس بس A2R Link مش بيرد دلوقتي — دي آخر بيانات اتسحبت');
+          }
+        }
+        fresh = got;
       }
     }
     final lost = linkPermLost(old?['perm'] as Map?, fresh['perm'] as Map?);
@@ -45658,6 +45758,60 @@ class LinkUsage {
     await LinkStore.saveSnap(d.id, m);
     await Store.p.setInt('link_seen_${d.id}', DateTime.now().millisecondsSinceEpoch);
     return (snap: m, lost: lost);
+  }
+
+  static final Map<String, int> _apPrimeAt = {};
+
+  /// عنوان الجهاز من عملاء أكسس محفوظ (قراية من مكان الأكسس نفسه، أيًا
+  /// كانت الشبكة اللي الموبايل عليها دلوقتي). القراية نفسها بتنادي
+  /// عناوين Link من الأكسس (OwrtAp.read) فبتصحّي طريق relayd.
+  /// '' = مش باين على أي أكسس محفوظ / حاولنا من أقل من دقيقة.
+  static Future<String> _apClientIp(LinkDev d) async {
+    if (d.kind != 'link' || !ApStore.list.any((a) => isIpv4(a.ip))) return '';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - (_apPrimeAt[d.id] ?? 0) < 60000) return '';
+    _apPrimeAt[d.id] = now;
+    final rawMacs = <String>{
+      Store.p.getString('link_ab_mac_${d.id}') ?? '',
+      LinkCut.savedMac(d.id),
+      ...LinkCut.savedMacs(d.id),
+    }.map(normMac).where((m) => m.length == 17).toSet();
+    final macs = aliasExpandSafe(DevAlias.groups, rawMacs, TotoStore.knownApMacs)
+      ..removeAll(DevAlias.me)
+      ..removeAll(TotoStore.knownApMacs);
+    List<ApHeadless> aps = const [];
+    try {
+      final o = await ApHeadless.openAll().timeout(const Duration(seconds: 20));
+      aps = o.list;
+      for (final e in o.errs) {
+        AppLog.add('LINK', '${d.name}: قراية الأكسس للسحب: $e');
+      }
+      for (final a in aps) {
+        final ip = linkApClientIp(
+          host: d.host,
+          name: d.name,
+          macs: macs,
+          clients: [for (final c in a.clients) (mac: c.mac, ip: c.ip, name: c.name)],
+        );
+        if (ip.isNotEmpty) {
+          AppLog.add('LINK', '${d.name}: باين على ${a.cfg.name} بعنوان $ip — إعادة سحب');
+          // نداء من الأكسس نفسه قبل إعادة السحب: بيعلّم relayd/ARP طريق
+          // الجهاز، فالاتصال من ناحية الراوتر الرئيسي يوصل له
+          try {
+            await a.owrt?._exec('/bin/sh', ['-c', 'ping -c2 -W1 -I br-lan $ip >/dev/null 2>&1 || ping -c2 -W1 $ip >/dev/null 2>&1; true'])
+                .timeout(const Duration(seconds: 5));
+          } catch (_) {}
+          return ip;
+        }
+      }
+    } catch (e) {
+      AppLog.add('LINK', '${d.name}: قراية الأكسس للسحب ✗ $e');
+    } finally {
+      for (final a in aps) {
+        a.close();
+      }
+    }
+    return '';
   }
 
   /// الحد الشهري: بيبعت إشعار عند 80% و100%
@@ -45687,7 +45841,7 @@ class LinkUsage {
     var ok = 0;
     for (final d in l) {
       try {
-        final r = await pull(d).timeout(const Duration(seconds: 12));
+        final r = await pull(d).timeout(const Duration(seconds: 50)); // البحث + قراية الأكسس بياخدوا وقت ورا relayd
         ok++;
         if (r.lost.isNotEmpty) await Native.notify('${d.name}: صلاحية اتقفلت', '${r.lost.join(' و ')} اتقفلت على الجهاز ده — افتح A2R Link عليه وفعّلها تاني');
         await checkLimit(d, r.snap);
@@ -48563,7 +48717,7 @@ class BlockStore {
         // 2026-12-05: العنوان اتغيّر (أو الجهاز ورا الأكسس) → ندوّر عليه بالـ id ونبعت على طول
         final d2 = await LinkFind.relocate(d);
         if (d2 != null) {
-          AppLog.add('BLOCK', '${d.name}: عنوانه اتغيّر من ${d.host} لـ ${d2.host} — بعتّ القواعد تاني');
+          AppLog.add('BLOCK', '${d.name}: ${d2.host == d.host.trim() ? 'رد على نفس عنوانه بعد البحث' : 'عنوانه اتغيّر من ${d.host} لـ ${d2.host}'} — بعتّ القواعد تاني');
           try {
             return await _send(d2, m, h);
           } catch (e2) {
