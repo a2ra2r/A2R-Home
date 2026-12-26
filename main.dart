@@ -37721,9 +37721,21 @@ class OwrtAp {
       final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 50), false);
       final m = parseLinkApUsage(r.out);
       if (m != null) return (map: m, diag: '');
-      return (map: null, diag: linkApUsageRc(r.out) == 124 ? 'timeout' : 'ap_no_reply');
+      return (map: null, diag: linkApUsageRc(r.out) == 124 ? 'timeout' : 'device_no_reply');
     } catch (e) {
       return (map: null, diag: linkApErrDiag(e));
+    }
+  }
+
+  /// فحص جهاز بعينه من على الأكسس: Link واقف ولا عنوان غلط ولا مش واصل له
+  Future<String> probeLink(String ip, int port, String id) async {
+    final cmd = linkApProbeCmd(ip: ip, port: port, id: id);
+    if (cmd.isEmpty) return 'ap_no_reply';
+    try {
+      final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 20), false);
+      return linkApProbeDiag(r.out);
+    } catch (e) {
+      return linkApErrDiag(e);
     }
   }
 
@@ -45669,6 +45681,14 @@ String linkPullDiagAr(String code) {
       return 'سبب آخر فشل: الجهاز مش باين على الأكسس دلوقتي (مش متصل عليه أو عنوانه اتغيّر ومش لاقيه)';
     case 'ap_seen_no_reply':
       return 'سبب آخر فشل: الجهاز متصل على الأكسس بس A2R Link عليه مش بيرد (شاشة مقفولة/نايم أو التطبيق واقف)';
+    case 'link_stopped':
+      return 'سبب آخر فشل: الجهاز نفسه بيرد على الشبكة بس A2R Link واقف عليه — افتح A2R Link على الجهاز واتأكد إنه شغال في الخلفية';
+    case 'wrong_address':
+      return 'سبب آخر فشل: العنوان المحفوظ للجهاز غلط أو الجهاز مش على الشبكة دي — افتح A2R Link على الجهاز وخلّيه على نفس الواي فاي وبعدين حدّث';
+    case 'ap_cant_reach':
+      return 'سبب آخر فشل: الأكسس شايف الجهاز بس مش واصل له — قرّب الجهاز من الأكسس أو افتح A2R Link عليه وبعدين حدّث';
+    case 'link_no_reply':
+      return 'سبب آخر فشل: A2R Link بيرد على الجهاز بس سحب الاستهلاك ما كملش — افتحه على الجهاز وحدّثه لآخر إصدار وبعدين جرّب تاني';
     case 'link_refused':
       return 'سبب آخر فشل: A2R Link رفض السحب (لغى الربط) — اربط الجهاز تاني بالكود';
     case 'wrong_device':
@@ -45691,6 +45711,57 @@ String linkApErrDiag(Object e) {
   if (t.contains('غلط') || t.contains('مش محفوظ') || l.contains('access denied') || t.contains('كود 6') || t.contains('رفض الدخول')) return 'ap_auth';
   if (e is TimeoutException || l.contains('timed out') || l.contains('timeout')) return 'timeout';
   return 'ap_no_reply';
+}
+
+/// الاتصال اترفض فورًا؟ (pure) — الجهاز/العنوان بيرد بس مفيش خدمة Link
+/// سامعة على البورت، وده غير المهلة اللي معناها مفيش رد أصلًا.
+bool linkConnRefused(Object e) {
+  final l = '$e'.toLowerCase();
+  return l.contains('connection refused') || l.contains('errno = 111');
+}
+
+/// تصنيف فحص الأكسس للجهاز (pure): بيفرّق Link واقف (الجهاز بيرد
+/// ping/ARP بس /hello ساكت) من عنوان غلط (لا ping ولا ARP) من الأكسس
+/// شايفه ومش واصل له (ARP موجود وping لا). مفيش بيانات شبكة في النتيجة.
+String linkApProbeDiag(String out) {
+  bool has(String k) => out.contains(k);
+  if (has('HELLO=same')) return 'link_no_reply';
+  if (has('HELLO=other')) return 'wrong_device';
+  final ping = has('PING=1'), arp = has('ARP=1');
+  if (ping && has('HELLO=none')) return 'link_stopped';
+  if (arp && !ping) return 'ap_cant_reach';
+  if (!ping && !arp) return 'wrong_address';
+  return 'ap_no_reply';
+}
+
+/// أمر فحص الجهاز من على الأكسس (pure): ping + ARP + /hello، وبيطلع
+/// علامات بس من غير عناوين ولا MAC في النتيجة اللي بتتسجل.
+String linkApProbeCmd({required String ip, required int port, required String id}) {
+  if (!isIpv4(ip) || port < 1 || port > 65535) return '';
+  if (!RegExp(r'^[A-Za-z0-9_-]{1,80}$').hasMatch(id)) return '';
+  return 'ping -c2 -W1 $ip >/dev/null 2>&1 && echo PING=1 || echo PING=0; '
+      'awk -v ip=$ip "\$1==ip && \$3!=\"0x0\" {f=1} END {print \"ARP=\" (f?1:0)}" /proc/net/arp 2>/dev/null; '
+      'h=\$(printf "GET /hello HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n" | timeout 3 nc -w 3 $ip $port 2>/dev/null); '
+      'echo "\$h" | grep -q "\\"id\\":\\"$id\\"" && echo HELLO=same || { echo "\$h" | grep -q "\\"id\\"" && echo HELLO=other || echo HELLO=none; }';
+}
+
+/// نص خطأ شاشة الاستهلاك حسب كود التشخيص (pure) — بدل «مش باين على
+/// الشبكة» لكل حاجة، عشان الحالة تقول السبب الحقيقي.
+String linkPullErrAr(String code) {
+  switch (code) {
+    case 'link_stopped':
+    case 'ap_seen_no_reply':
+      return 'الجهاز على الشبكة بس A2R Link واقف عليه — افتحه على الجهاز';
+    case 'wrong_address':
+    case 'ap_not_seen':
+      return 'عنوان الجهاز اتغيّر أو مش على الشبكة دي — افتح A2R Link عليه وحدّث';
+    case 'ap_cant_reach':
+      return 'الأكسس شايف الجهاز بس مش واصل له دلوقتي — دي آخر بيانات اتسحبت';
+    case 'link_no_reply':
+      return 'A2R Link بيرد بس السحب ما كملش — افتحه على الجهاز وحدّث';
+    default:
+      return 'الجهاز مش باين على الشبكة (مقفول أو مش على الواي فاي)';
+  }
 }
 
 /// عناوين نجربها عن طريق الأكسس بالترتيب من غير تكرار (pure):
@@ -46011,7 +46082,12 @@ class LinkUsage {
           }
         }
         if (got == null) {
-          await _setDiag(d.id, apDiag.isNotEmpty ? apDiag : (linkConnErrKind(lastErr) == 'unreach' ? 'direct_unreach' : 'unknown'));
+          // رفض فوري مباشر = الجهاز بيرد بس Link واقف عليه، وده أدق من
+          // أي تشخيص عام جاي من طريق الأكسس
+          final directDiag = linkConnRefused(lastErr) ? 'link_stopped' : '';
+          await _setDiag(d.id, directDiag.isNotEmpty && (apDiag.isEmpty || apDiag == 'ap_no_reply' || apDiag == 'timeout')
+              ? directDiag
+              : (apDiag.isNotEmpty ? apDiag : (linkConnErrKind(lastErr) == 'unreach' ? 'direct_unreach' : 'unknown')));
         }
         if (got == null) throw lastErr;
         fresh = got;
@@ -46137,6 +46213,20 @@ class LinkUsage {
             final ip = light.ipOfMac[m] ?? '';
             if (isIpv4(ip) && light.assocMacs.contains(m)) clientIp = ip;
           }
+          // MAC الجهاز مش محفوظ أصلًا (سبب شائع إن seen تفضل غلط والتشخيص
+          // يطلع «الأكسس ما ردش»): لو عنوانه المحفوظ باين في عملاء الأكسس
+          // نتعلم MAC بتاعه ونحفظه للمرات الجاية
+          if (!seen) {
+            for (final e in light.ipOfMac.entries) {
+              if (e.value == d.host.trim() && light.assocMacs.contains(e.key)) {
+                seen = true;
+                clientIp = e.value;
+                macs.add(e.key);
+                await Store.p.setString('link_ab_mac_${d.id}', e.key);
+                break;
+              }
+            }
+          }
           if (clientIp.isEmpty) {
             clientIp = linkApClientIp(
               host: d.host,
@@ -46209,6 +46299,20 @@ class LinkUsage {
         } catch (e) {
           AppLog.add('LINK', '${d.name}: إعادة اكتشاف العنوان من الأكسس ✗ diag=${linkApErrDiag(e)}');
           if (placeDiag.isEmpty) placeDiag = linkApErrDiag(e);
+        }
+        // الجهاز بعينه مش بيرد رغم إن الأكسس نفسه شغال (جهاز تاني اتسحب
+        // عنه في نفس الوقت): نفحصه من الأكسس ونفرّق Link واقف من عنوان
+        // غلط من الأكسس مش واصل له، بدل «الأكسس ما ردش» المضللة
+        if (placeDiag == 'device_no_reply' || placeDiag == 'ap_no_reply' || placeDiag == 'timeout') {
+          for (final ip in [d.host.trim(), ...tried]) {
+            if (!isIpv4(ip)) continue;
+            final pd = await owrt.probeLink(ip, d.port, d.id);
+            if (pd != 'ap_no_reply') {
+              placeDiag = pd;
+              break;
+            }
+          }
+          if (placeDiag == 'device_no_reply') placeDiag = seen ? 'ap_seen_no_reply' : 'ap_no_reply';
         }
         if (reused && (placeDiag == 'ap_no_reply' || placeDiag == 'ap_auth')) {
           _apSessions.remove(cfg.id);
@@ -47355,7 +47459,7 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
       await LinkUsage.checkLimit(d, r.snap);
       await LinkCut.evaluate(d, r.snap, online: true);
     } catch (e) {
-      errs[d.id] = e is StateError ? e.message : (e is TimeoutException || e is SocketException ? 'الجهاز مش باين على الشبكة (مقفول أو مش على الواي فاي)' : '$e');
+      errs[d.id] = e is StateError ? e.message : (e is TimeoutException || e is SocketException ? linkPullErrAr(LinkUsage.diagOf(d.id).code) : '$e');
       await LinkCut.evaluate(d, snaps[d.id]);
     }
     if (mounted) setState(() => busy.remove(d.id));
