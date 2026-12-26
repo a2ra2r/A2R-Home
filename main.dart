@@ -37202,8 +37202,9 @@ class OwrtAp {
     throw StateError(_clean(last ?? ''));
   }
 
-  Future<dynamic> _ubus(String obj, String method, Map<String, dynamic> args) => _retry(() => _ubusOnce(obj, method, args));
-  Future<dynamic> _ubusOnce(String obj, String method, Map<String, dynamic> args) async {
+  Future<dynamic> _ubus(String obj, String method, Map<String, dynamic> args, {Duration timeout = const Duration(seconds: 10), bool retry = true}) =>
+      retry ? _retry(() => _ubusOnce(obj, method, args, timeout: timeout)) : _ubusOnce(obj, method, args, timeout: timeout);
+  Future<dynamic> _ubusOnce(String obj, String method, Map<String, dynamic> args, {Duration timeout = const Duration(seconds: 10)}) async {
     final r = await http
         .post(Uri.parse('http://${cfg.ip}/ubus'),
             headers: {'Content-Type': 'application/json'},
@@ -37213,7 +37214,7 @@ class OwrtAp {
               'method': 'call',
               'params': [_sid, obj, method, args],
             }))
-        .timeout(const Duration(seconds: 10));
+        .timeout(timeout);
     final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
     if (j is! Map) throw StateError('رد غريب من الأكسس');
     if (j['error'] != null) throw StateError('الأكسس رفض الطلب (${(j['error'] as Map)['message'] ?? j['error']}) على $obj.$method');
@@ -37224,13 +37225,14 @@ class OwrtAp {
     return res.length > 1 ? res[1] : null;
   }
 
-  Future<dynamic> _rpc(String api, String method, List<dynamic> params) => _retry(() => _rpcOnce(api, method, params));
-  Future<dynamic> _rpcOnce(String api, String method, List<dynamic> params) async {
+  Future<dynamic> _rpc(String api, String method, List<dynamic> params, {Duration timeout = const Duration(seconds: 15), bool retry = true}) =>
+      retry ? _retry(() => _rpcOnce(api, method, params, timeout: timeout)) : _rpcOnce(api, method, params, timeout: timeout);
+  Future<dynamic> _rpcOnce(String api, String method, List<dynamic> params, {Duration timeout = const Duration(seconds: 15)}) async {
     final r = await http
         .post(Uri.parse('http://${cfg.ip}/cgi-bin/luci/rpc/$api${_luciAuth.isEmpty ? '' : '?auth=$_luciAuth'}'),
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({'id': ++_id, 'method': method, 'params': params}))
-        .timeout(const Duration(seconds: 15));
+        .timeout(timeout);
     final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
     if (j is! Map) throw StateError('رد غريب من الأكسس (LuCI $api.$method)');
     if (j['error'] != null) throw StateError('الأكسس رفض الطلب (${j['error']}) على LuCI $api.$method');
@@ -37240,9 +37242,9 @@ class OwrtAp {
   String _shq(String v) => "'${v.replaceAll("'", "'\\''")}'";
 
   /// تنفيذ أمر عن طريق LuCI sys.exec مع كود الخروج في آخر سطر.
-  Future<Map<String, dynamic>> _luciExec(String command, List<String> params) async {
+  Future<Map<String, dynamic>> _luciExec(String command, List<String> params, {Duration timeout = const Duration(seconds: 15), bool retry = true}) async {
     final cmd = [command, ...params.map(_shq)].join(' ');
-    final out = '${await _rpc('sys', 'exec', ['$cmd; echo __A2R_CODE__\$?']) ?? ''}';
+    final out = '${await _rpc('sys', 'exec', ['$cmd; echo __A2R_CODE__\$?'], timeout: timeout, retry: retry) ?? ''}';
     final m = RegExp(r'__A2R_CODE__(\d+)\s*$').firstMatch(out);
     return {
       'code': m == null ? 0 : int.parse(m.group(1)!),
@@ -37321,7 +37323,7 @@ class OwrtAp {
     );
   }
 
-  Future<dynamic> _luciCall(String obj, String method, Map<String, dynamic> args) async {
+  Future<dynamic> _luciCall(String obj, String method, Map<String, dynamic> args, {Duration timeout = const Duration(seconds: 15), bool retry = true}) async {
     switch ('$obj.$method') {
       case 'uci.get':
         final all = await _rpc('uci', 'get_all', ['${args['config']}']);
@@ -37346,7 +37348,7 @@ class OwrtAp {
         await _rpc('fs', 'writefile', ['${args['path']}', '${args['data']}']);
         return null;
       case 'file.exec':
-        return _luciExec('${args['command']}', [for (final x in (args['params'] as List? ?? const [])) '$x']);
+        return _luciExec('${args['command']}', [for (final x in (args['params'] as List? ?? const [])) '$x'], timeout: timeout, retry: retry);
       case 'iwinfo.devices':
         final r = await _luciExec('/bin/sh', ['-c', 'iwinfo 2>/dev/null | grep -o "^[^ ]*"']);
         return {'devices': '${r['stdout']}'.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toList()};
@@ -37377,8 +37379,8 @@ class OwrtAp {
     }
   }
 
-  Future<dynamic> _call(String obj, String method, [Map<String, dynamic> args = const {}]) =>
-      _luci ? _luciCall(obj, method, args) : _ubus(obj, method, args);
+  Future<dynamic> _call(String obj, String method, [Map<String, dynamic> args = const {}, Duration timeout = const Duration(seconds: 15), bool retry = true]) =>
+      _luci ? _luciCall(obj, method, args, timeout: timeout, retry: retry) : _ubus(obj, method, args, timeout: timeout, retry: retry);
 
   /// دخول مرة واحدة. بيرجع سبب الفشل بالعربي أو null لو تمام.
   /// الدخول بـubus لوحده مش كفاية: بنجرّب قراية uci بعديه، ولو اترفضت
@@ -37676,13 +37678,39 @@ class OwrtAp {
 
   bool? blocked(String mac) => owrtBlocked(ifaces, mac);
 
-  Future<({int code, String out, String err})> _exec(String command, [List<String> params = const []]) async {
-    final r = await _call('file', 'exec', {'command': command, 'params': params}) as Map?;
+  Future<({int code, String out, String err})> _exec(String command, [List<String> params = const [], Duration timeout = const Duration(seconds: 15), bool retry = true]) async {
+    final r = await _call('file', 'exec', {'command': command, 'params': params}, timeout, retry) as Map?;
     return (
       code: (r?['code'] as num?)?.toInt() ?? -1,
       out: '${r?['stdout'] ?? ''}',
       err: '${r?['stderr'] ?? ''}',
     );
+  }
+
+  /// 2026-12-26: سحب استهلاك Link عن طريق الأكسس نفسه. الجهاز ورا relayd
+  /// بيرد لما هو على الأكسس، بس الاتصال الجديد من ناحية الراوتر الرئيسي
+  /// لعنوانه ممكن ما يوصلش أصلًا (relayd مش جسر حقيقي). الأكسس على نفس
+  /// جهة الجهاز، فهو اللي بيطلب /usage ويرجع الرد — من غير ما نفتح بورت
+  /// ولا نغيّر إعدادات الشبكة. التوكن بيروح للأكسس بتاع أحمد بس في أمر
+  /// التنفيذ، ومبيتكتبش في السجل.
+  Future<Map<String, dynamic>?> fetchLinkUsage(String ip, int port, String token, int days, int since) async {
+    final cmd = linkApUsageCmd(ip: ip, port: port, token: token, days: days, since: since);
+    if (cmd.isEmpty) return null;
+    final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 40), false);
+    return parseLinkApUsage(r.out);
+  }
+
+  /// عنوان Link الحالي من ناحية الأكسس لو العنوان المعروف قديم: بنسأل
+  /// عناوين جدول ARP على الأكسس /hello وبندور على نفس الـ id.
+  Future<String> findLinkIp(String id, int port) async {
+    final cmd = linkApFindCmd(id: id, port: port);
+    if (cmd.isEmpty) return '';
+    final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 20), false);
+    for (final line in r.out.split('\n')) {
+      final ip = line.trim();
+      if (isIpv4(ip)) return ip;
+    }
+    return '';
   }
 
   Future<List<String>> _readWhitelistConf() async {
@@ -45582,6 +45610,44 @@ String linkApClientIp({
   return '';
 }
 
+/// أمر سحب /usage من على الأكسس نفسه (pure — عليه اختبارات).
+/// nc الأول (BusyBox)، وبعده uclient-fetch/wget لو nc مش موجود أو فشل.
+/// أي قيمة مش متأكدين من شكلها = '' ومفيش أمر بيتنفذ.
+String linkApUsageCmd({required String ip, required int port, required String token, required int days, required int since}) {
+  if (!isIpv4(ip) || port < 1 || port > 65535) return '';
+  if (!RegExp(r'^[0-9a-fA-F]{16,128}$').hasMatch(token)) return '';
+  final path = '/usage?days=${days.clamp(1, 62)}&since=${since < 0 ? 0 : since}';
+  final url = 'http://$ip:$port$path';
+  final req = "printf 'GET $path HTTP/1.1\\r\\nHost: $ip:$port\\r\\nX-A2R-Token: $token\\r\\nConnection: close\\r\\n\\r\\n'";
+  return '$req | nc -w 12 $ip $port 2>/dev/null || '
+      '$req | timeout 14 nc $ip $port 2>/dev/null || '
+      "uclient-fetch -q -T 12 -O - --header='X-A2R-Token: $token' '$url' 2>/dev/null || "
+      "wget -q -T 12 -O - --header='X-A2R-Token: $token' '$url' 2>/dev/null";
+}
+
+/// أمر إيجاد عنوان Link الحالي من جدول ARP على الأكسس (pure).
+String linkApFindCmd({required String id, required int port}) {
+  if (port < 1 || port > 65535) return '';
+  if (!RegExp(r'^[A-Za-z0-9_-]{1,80}$').hasMatch(id)) return '';
+  return "for ip in \$(awk 'NR>1 && \$3!=\"0x0\" {print \$1}' /proc/net/arp 2>/dev/null | sort -u | head -40); do "
+      "(printf 'GET /hello HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 2 \$ip $port 2>/dev/null | grep -q '\"id\":\"$id\"' && echo \$ip) & "
+      'done; wait';
+}
+
+/// رد /usage اللي جاي من الأكسس: ممكن يكون قبله هيدرز HTTP (nc) أو JSON
+/// بس (wget) — بناخد أول { لآخر } ونتأكد إنه JSON سليم (pure).
+Map<String, dynamic>? parseLinkApUsage(String out) {
+  final a = out.indexOf('{');
+  final b = out.lastIndexOf('}');
+  if (a < 0 || b <= a) return null;
+  try {
+    final m = jsonDecode(out.substring(a, b + 1));
+    return m is Map ? Map<String, dynamic>.from(m) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// نفحص الشبكة كلها؟ لو محدش رد، أو جهاز من اللي بندوّر عليهم مردّش (pure)
 bool linkNeedSweep(Iterable<String> foundIds, Set<String>? want) {
   final got = foundIds.toSet();
@@ -45702,40 +45768,43 @@ class LinkUsage {
       try {
         fresh = await usageFrom(d);
       } catch (e) {
-        // مش بيرد على العنوان المحفوظ → ندوّر عليه بالـ id (2026-12-05)
-        // ونسحب تاني حتى لو رد على نفس العنوان (2026-12-26: النداء نفسه
-        // بيصحّي ARP/relayd وانت على الراوتر والجهاز ورا الأكسس)
         if (linkConnErrKind(e) != 'unreach') rethrow;
         Object lastErr = e;
         Map<String, dynamic>? got;
-        final d2 = await LinkFind.relocate(d);
-        if (d2 != null) {
-          try {
-            got = await usageFrom(d2, slow: true);
-            d = d2;
-          } catch (e2) {
-            if (linkConnErrKind(e2) != 'unreach') rethrow;
-            lastErr = e2;
+        // 2026-12-26 (تاني مرة): الجهاز ورا relayd والاتصال المباشر من
+        // ناحية الراوتر الرئيسي لعنوانه ما بيوصلش أصلًا، فنداء ARP من
+        // الأكسس ما كفّاش. الأكسس نفسه على جهة الجهاز، فهو اللي يسحب
+        // /usage ويرجع الرد. ده قبل فحص الشبكة كلها (254 عنوان) علشان
+        // ما نخنقش الواي فاي ولا الجهاز على الفاضي.
+        try {
+          final ap = await _apPull(d, firstDays, linkSitesSince(old));
+          if (ap != null) {
+            got = ap.snap;
+            if (ap.ip != d.host.trim()) {
+              d = LinkDev(id: d.id, host: ap.ip, name: d.name, token: d.token, kind: d.kind, port: d.port);
+              await LinkStore.upsert(d);
+            }
+            AppLog.add('LINK', '${d.name}: اتسحب عن طريق الأكسس نفسه وانت على شبكة تانية');
           }
+        } catch (eAp) {
+          if ('$eAp'.contains(linkErrAr('need_pair'))) rethrow;
+          lastErr = eAp; // رسالة الأكسس أوضح من «مش باين على الشبكة»
         }
         if (got == null) {
-          // لسه مش بيرد: نقرا عملاء الأكسسات المحفوظة من مكانها (حتى وانت
-          // على الراوتر الرئيسي) — القراية بتنادي الجهاز من الأكسس نفسه
-          // فبتعلّم relayd طريقه، وبنعرف عنوانه الحالي ورا الأكسس
-          final apIp = await _apClientIp(d);
-          if (apIp.isEmpty) throw lastErr;
-          final d3 = LinkDev(id: d.id, host: apIp, name: d.name, token: d.token, kind: d.kind, port: d.port);
-          try {
-            got = await usageFrom(d3, slow: true);
-            if (d3.host != d.host.trim()) await LinkStore.upsert(d3);
-            d = d3;
-            AppLog.add('LINK', '${d.name}: اتسحب من ورا الأكسس على $apIp وانت على شبكة تانية');
-          } catch (e3) {
-            if (linkConnErrKind(e3) != 'unreach') rethrow;
-            // الأكسس شايفه متصل فعلًا — ما نقولش «مش باين على الشبكة»
-            throw StateError('الجهاز متصل على الأكسس بس A2R Link مش بيرد دلوقتي — دي آخر بيانات اتسحبت');
+          // مش ورا أكسس محفوظ (أو السحب من الأكسس فشل): ندوّر عليه بالـ id
+          // ونسحب تاني حتى لو رد على نفس العنوان
+          final d2 = await LinkFind.relocate(d);
+          if (d2 != null) {
+            try {
+              got = await usageFrom(d2, slow: true);
+              d = d2;
+            } catch (e2) {
+              if (linkConnErrKind(e2) != 'unreach') rethrow;
+              if (lastErr is! StateError) lastErr = e2;
+            }
           }
         }
+        if (got == null) throw lastErr;
         fresh = got;
       }
     }
@@ -45760,17 +45829,24 @@ class LinkUsage {
     return (snap: m, lost: lost);
   }
 
-  static final Map<String, int> _apPrimeAt = {};
+  static final Map<String, Future<({Map<String, dynamic> snap, String ip})?>> _apPulling = {};
 
-  /// عنوان الجهاز من عملاء أكسس محفوظ (قراية من مكان الأكسس نفسه، أيًا
-  /// كانت الشبكة اللي الموبايل عليها دلوقتي). القراية نفسها بتنادي
-  /// عناوين Link من الأكسس (OwrtAp.read) فبتصحّي طريق relayd.
-  /// '' = مش باين على أي أكسس محفوظ / حاولنا من أقل من دقيقة.
-  static Future<String> _apClientIp(LinkDev d) async {
-    if (d.kind != 'link' || !ApStore.list.any((a) => isIpv4(a.ip))) return '';
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - (_apPrimeAt[d.id] ?? 0) < 60000) return '';
-    _apPrimeAt[d.id] = now;
+  /// سحب الاستهلاك عن طريق أكسس محفوظ الجهاز متصل عليه فعلًا.
+  /// بيرجع null لو الجهاز مش باين على أي أكسس OpenWrt محفوظ، وبي throw
+  /// برسالة واضحة لو الأكسس شايفه متصل والسحب من عنده فشل برضه.
+  static Future<({Map<String, dynamic> snap, String ip})?> _apPull(LinkDev d, int days, int since) {
+    if (d.kind != 'link' || !ApStore.list.any((a) => isIpv4(a.ip))) return Future.value(null);
+    // سحبتين في نفس الوقت لنفس الجهاز (صفحة + خلفية) = محاولة واحدة
+    return _apPulling.putIfAbsent(d.id, () async {
+      try {
+        return await _apPullOnce(d, days, since);
+      } finally {
+        _apPulling.remove(d.id);
+      }
+    });
+  }
+
+  static Future<({Map<String, dynamic> snap, String ip})?> _apPullOnce(LinkDev d, int days, int since) async {
     final rawMacs = <String>{
       Store.p.getString('link_ab_mac_${d.id}') ?? '',
       LinkCut.savedMac(d.id),
@@ -45780,38 +45856,64 @@ class LinkUsage {
       ..removeAll(DevAlias.me)
       ..removeAll(TotoStore.knownApMacs);
     List<ApHeadless> aps = const [];
+    var seenOnAp = false;
     try {
-      final o = await ApHeadless.openAll().timeout(const Duration(seconds: 20));
+      final o = await ApHeadless.openAll().timeout(const Duration(seconds: 25));
       aps = o.list;
       for (final e in o.errs) {
         AppLog.add('LINK', '${d.name}: قراية الأكسس للسحب: $e');
       }
       for (final a in aps) {
-        final ip = linkApClientIp(
+        final owrt = a.owrt;
+        if (owrt == null) continue; // السحب من الأكسس نفسه OpenWrt بس
+        var ip = linkApClientIp(
           host: d.host,
           name: d.name,
           macs: macs,
           clients: [for (final c in a.clients) (mac: c.mac, ip: c.ip, name: c.name)],
         );
-        if (ip.isNotEmpty) {
-          AppLog.add('LINK', '${d.name}: باين على ${a.cfg.name} بعنوان $ip — إعادة سحب');
-          // نداء من الأكسس نفسه قبل إعادة السحب: بيعلّم relayd/ARP طريق
-          // الجهاز، فالاتصال من ناحية الراوتر الرئيسي يوصل له
+        if (ip.isEmpty) continue;
+        seenOnAp = true;
+        AppLog.add('LINK', '${d.name}: باين على ${a.cfg.name} — بسحب عن طريق الأكسس نفسه');
+        for (var attempt = 0; attempt < 2; attempt++) {
+          Map<String, dynamic>? m;
           try {
-            await a.owrt?._exec('/bin/sh', ['-c', 'ping -c2 -W1 -I br-lan $ip >/dev/null 2>&1 || ping -c2 -W1 $ip >/dev/null 2>&1; true'])
-                .timeout(const Duration(seconds: 5));
-          } catch (_) {}
-          return ip;
+            m = await owrt.fetchLinkUsage(ip, d.port, d.token, days, since);
+          } catch (e) {
+            AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ $e');
+          }
+          if (m != null) {
+            if ('${m['error'] ?? ''}' == 'need_pair') throw StateError(linkErrAr('need_pair'));
+            // الرد لازم يكون من نفس الجهاز بالـ id — عنوان قديم ممكن
+            // يكون راح لجهاز تاني، فما ناخدش بيانات غيره أبدًا
+            if ('${m['id'] ?? ''}' == d.id && m['days'] is List) return (snap: m, ip: ip);
+            AppLog.add('LINK', '${d.name}: رد الأكسس مش من نفس الجهاز — بدوّر على عنوانه الحالي');
+          }
+          if (attempt == 0) {
+            // العنوان اللي عندنا ممكن يكون قديم: نسأل من ناحية الأكسس
+            // عن العنوان الحالي لنفس الـ id ونعيد مرة واحدة
+            final cur = await owrt.findLinkIp(d.id, d.port).catchError((_) => '');
+            if (cur.isEmpty || cur == ip) break;
+            ip = cur;
+          }
         }
       }
     } catch (e) {
-      AppLog.add('LINK', '${d.name}: قراية الأكسس للسحب ✗ $e');
+      if ('$e'.contains(linkErrAr('need_pair'))) rethrow;
+      AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ $e');
+      if (seenOnAp) {
+        throw StateError('الجهاز متصل على الأكسس بس A2R Link مش بيرد دلوقتي — دي آخر بيانات اتسحبت');
+      }
+      return null;
     } finally {
       for (final a in aps) {
         a.close();
       }
     }
-    return '';
+    if (seenOnAp) {
+      throw StateError('الجهاز متصل على الأكسس بس A2R Link مش بيرد دلوقتي — دي آخر بيانات اتسحبت');
+    }
+    return null;
   }
 
   /// الحد الشهري: بيبعت إشعار عند 80% و100%
