@@ -37693,24 +37693,46 @@ class OwrtAp {
   /// جهة الجهاز، فهو اللي بيطلب /usage ويرجع الرد — من غير ما نفتح بورت
   /// ولا نغيّر إعدادات الشبكة. التوكن بيروح للأكسس بتاع أحمد بس في أمر
   /// التنفيذ، ومبيتكتبش في السجل.
-  Future<Map<String, dynamic>?> fetchLinkUsage(String ip, int port, String token, int days, int since) async {
+  /// بيرجع الرد + كود تشخيص لو فشل (timeout / ap_no_reply / ap_auth)
+  Future<({Map<String, dynamic>? map, String diag})> fetchLinkUsage(String ip, int port, String token, int days, int since) async {
     final cmd = linkApUsageCmd(ip: ip, port: port, token: token, days: days, since: since);
-    if (cmd.isEmpty) return null;
-    final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 40), false);
-    return parseLinkApUsage(r.out);
+    if (cmd.isEmpty) return (map: null, diag: 'ap_no_reply');
+    try {
+      final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 50), false);
+      final m = parseLinkApUsage(r.out);
+      if (m != null) return (map: m, diag: '');
+      return (map: null, diag: linkApUsageRc(r.out) == 124 ? 'timeout' : 'ap_no_reply');
+    } catch (e) {
+      return (map: null, diag: linkApErrDiag(e));
+    }
   }
 
-  /// عنوان Link الحالي من ناحية الأكسس لو العنوان المعروف قديم: بنسأل
-  /// عناوين جدول ARP على الأكسس /hello وبندور على نفس الـ id.
-  Future<String> findLinkIp(String id, int port) async {
-    final cmd = linkApFindCmd(id: id, port: port);
+  /// عنوان Link الحالي من ناحية الأكسس لو العنوان المعروف قديم:
+  /// نداء الشبكة من الأكسس + مطابقة MAC معروف أو /hello بنفس الـ id.
+  Future<String> findLinkIp(String id, int port, {Set<String> macs = const {}}) async {
+    final parts = cfg.ip.split('.');
+    if (parts.length != 4) return '';
+    final cmd = linkApFindCmd(id: id, port: port, prefix: parts.take(3).join('.'), macs: macs);
     if (cmd.isEmpty) return '';
-    final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 20), false);
+    final r = await _exec('/bin/sh', ['-c', cmd], const Duration(seconds: 40), false);
     for (final line in r.out.split('\n')) {
       final ip = line.trim();
       if (isIpv4(ip)) return ip;
     }
     return '';
+  }
+
+  /// عملاء الأكسس بقراية خفيفة واحدة (من غير قراية الأكسس الكاملة اللي
+  /// بتكتب القايمة البيضاء وبتعيد تطبيق السرعة/DNS وبتاخد وقت طويل).
+  Future<({Set<String> assocMacs, Map<String, String> ipOfMac})> linkClientsLight() async {
+    final r = await _exec('/bin/sh', [
+      '-c',
+      'echo __ARP__; cat /proc/net/arp 2>/dev/null; echo __ASSOC__; '
+          'for d in \$(iwinfo 2>/dev/null | grep -o "^[^ ]*"); do '
+          'echo "DEV \$d \$(iwinfo \$d info 2>/dev/null | grep -o "Mode: [A-Za-z]*")"; '
+          'iwinfo \$d assoclist 2>/dev/null; done'
+    ], const Duration(seconds: 25), false);
+    return linkApLightParse(r.out);
   }
 
   Future<List<String>> _readWhitelistConf() async {
@@ -45610,8 +45632,67 @@ String linkApClientIp({
   return '';
 }
 
+/// تشخيص آخر سحب استهلاك (pure — عليه اختبارات): كود ثابت + نص عربي واضح
+/// يبان في شاشة «استهلاك الأجهزة» عشان صورة واحدة تبين سبب الفشل.
+/// النص مفيهوش أي بيانات شبكة (لا أسماء أجهزة ولا عناوين ولا MAC).
+String linkPullDiagAr(String code) {
+  switch (code) {
+    case 'ok_direct':
+      return 'آخر سحب: مباشر من الجهاز ✓';
+    case 'ok_ap':
+      return 'آخر سحب: عن طريق الأكسس ✓';
+    case 'ap_no_reply':
+      return 'سبب آخر فشل: الأكسس ما ردش (مش واصل له أو جلسة الدخول وقعت)';
+    case 'ap_auth':
+      return 'سبب آخر فشل: كلمة سر إدارة الأكسس غلط أو مش محفوظة — ادخل مكان الأكسس واكتبها صح';
+    case 'ap_not_seen':
+      return 'سبب آخر فشل: الجهاز مش باين على الأكسس دلوقتي (مش متصل عليه أو عنوانه اتغيّر ومش لاقيه)';
+    case 'ap_seen_no_reply':
+      return 'سبب آخر فشل: الجهاز متصل على الأكسس بس A2R Link عليه مش بيرد (شاشة مقفولة/نايم أو التطبيق واقف)';
+    case 'link_refused':
+      return 'سبب آخر فشل: A2R Link رفض السحب (لغى الربط) — اربط الجهاز تاني بالكود';
+    case 'wrong_device':
+      return 'سبب آخر فشل: الرد اللي جه مش من نفس الجهاز (العنوان القديم راح لجهاز تاني)';
+    case 'timeout':
+      return 'سبب آخر فشل: مهلة — الطلب خد وقت أطول من المسموح والجهاز ما ردش في الوقت';
+    case 'no_ap':
+      return 'سبب آخر فشل: مفيش أكسس OpenWrt محفوظ في التطبيق أسحب عن طريقه';
+    case 'direct_unreach':
+      return 'سبب آخر فشل: الجهاز مش بيرد مباشرة ومفيش طريق تاني وصله';
+    default:
+      return 'سبب آخر فشل: مش معروف — ابعت صورة الشاشة دي والسجل';
+  }
+}
+
+/// تصنيف غلطة كلام الأكسس لكود تشخيص (pure)
+String linkApErrDiag(Object e) {
+  final t = '$e';
+  final l = t.toLowerCase();
+  if (t.contains('غلط') || t.contains('مش محفوظ') || l.contains('access denied') || t.contains('كود 6') || t.contains('رفض الدخول')) return 'ap_auth';
+  if (e is TimeoutException || l.contains('timed out') || l.contains('timeout')) return 'timeout';
+  return 'ap_no_reply';
+}
+
+/// عناوين نجربها عن طريق الأكسس بالترتيب من غير تكرار (pure):
+/// عنوان العميل اللي الأكسس شايفه، وبعده العنوان المحفوظ (حتى لو الجهاز
+/// مش باين في قايمة عملاء الأكسس — ورا relayd عنوانه غالبًا مش معروف
+/// للأكسس أصلًا، فربط السحب بظهوره في القايمة كان بيمنع المحاولة كلها)،
+/// وبعده العنوان اللي لقيناه بإعادة الاكتشاف.
+List<String> linkApCandidates({String clientIp = '', String host = '', String foundIp = ''}) {
+  final out = <String>[];
+  for (final ip in [clientIp, host, foundIp]) {
+    final v = ip.trim();
+    if (isIpv4(v) && !out.contains(v)) out.add(v);
+  }
+  return out;
+}
+
 /// أمر سحب /usage من على الأكسس نفسه (pure — عليه اختبارات).
-/// nc الأول (BusyBox)، وبعده uclient-fetch/wget لو nc مش موجود أو فشل.
+/// محاولة واحدة بأداة واحدة (nc الأول، ولو ما طلّعش حاجة بسرعة
+/// uclient-fetch/wget) ومهلة 20 ثانية جوّه الأمر، وكود الخروج في آخر
+/// سطر __A2R_RC__ علشان نفرّق «مهلة» (124) من «مفيش رد».
+/// السلسلة القديمة (4 محاولات ورا بعض بمهلات قصيرة) كانت بتعدّي مهلة
+/// تنفيذ الأمر نفسه وبتخلي Link يعيد توليد الاستهلاك كذا مرة.
 /// أي قيمة مش متأكدين من شكلها = '' ومفيش أمر بيتنفذ.
 String linkApUsageCmd({required String ip, required int port, required String token, required int days, required int since}) {
   if (!isIpv4(ip) || port < 1 || port > 65535) return '';
@@ -45619,19 +45700,74 @@ String linkApUsageCmd({required String ip, required int port, required String to
   final path = '/usage?days=${days.clamp(1, 62)}&since=${since < 0 ? 0 : since}';
   final url = 'http://$ip:$port$path';
   final req = "printf 'GET $path HTTP/1.1\\r\\nHost: $ip:$port\\r\\nX-A2R-Token: $token\\r\\nConnection: close\\r\\n\\r\\n'";
-  return '$req | nc -w 12 $ip $port 2>/dev/null || '
-      '$req | timeout 14 nc $ip $port 2>/dev/null || '
-      "uclient-fetch -q -T 12 -O - --header='X-A2R-Token: $token' '$url' 2>/dev/null || "
-      "wget -q -T 12 -O - --header='X-A2R-Token: $token' '$url' 2>/dev/null";
+  return 'f=/tmp/a2r-u.\$\$; rm -f \$f; rc=1; '
+      'if command -v nc >/dev/null 2>&1; then $req | timeout 20 nc -w 20 $ip $port >\$f 2>/dev/null; rc=\$?; fi; '
+      'if [ ! -s \$f ] && [ \$rc -ne 124 ]; then '
+      "if command -v uclient-fetch >/dev/null 2>&1; then uclient-fetch -q -T 20 -O \$f --header='X-A2R-Token: $token' '$url' 2>/dev/null; rc=\$?; "
+      "elif command -v wget >/dev/null 2>&1; then wget -q -T 20 -O \$f --header='X-A2R-Token: $token' '$url' 2>/dev/null; rc=\$?; fi; fi; "
+      'cat \$f 2>/dev/null; rm -f \$f; echo; echo __A2R_RC__\$rc';
 }
 
-/// أمر إيجاد عنوان Link الحالي من جدول ARP على الأكسس (pure).
-String linkApFindCmd({required String id, required int port}) {
+/// كود خروج أمر السحب من آخر سطر (pure) — null لو العلامة مش موجودة
+int? linkApUsageRc(String out) {
+  final m = RegExp(r'__A2R_RC__(\d+)\s*$').firstMatch(out.trim());
+  return m == null ? null : int.tryParse(m.group(1)!);
+}
+
+/// أمر إعادة اكتشاف عنوان Link الحالي من ناحية الأكسس (pure):
+/// جدول ARP على الأكسس ورا relayd غالبًا فاضي عن العملاء، فبنصحّيه
+/// بنداء الشبكة كلها (دفعات) وبعدين: مطابقة MAC معروف من ARP، أو
+/// سؤال /hello لعناوين ARP الكاملة وبندور على نفس الـ id.
+String linkApFindCmd({required String id, required int port, required String prefix, Set<String> macs = const {}}) {
   if (port < 1 || port > 65535) return '';
   if (!RegExp(r'^[A-Za-z0-9_-]{1,80}$').hasMatch(id)) return '';
-  return "for ip in \$(awk 'NR>1 && \$3!=\"0x0\" {print \$1}' /proc/net/arp 2>/dev/null | sort -u | head -40); do "
-      "(printf 'GET /hello HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 2 \$ip $port 2>/dev/null | grep -q '\"id\":\"$id\"' && echo \$ip) & "
+  if (!RegExp(r'^\d{1,3}\.\d{1,3}\.\d{1,3}$').hasMatch(prefix)) return '';
+  final known = macs.map(normMac).where((m) => m.length == 17).map((m) => m.toLowerCase()).toSet();
+  final macAwk = known.isEmpty ? '' : "ip=\$(awk '\$3!=\"0x0\" && (${known.map((m) => '\$4=="$m"').join(' || ')}) {print \$1; exit}' /proc/net/arp 2>/dev/null); [ -n \"\$ip\" ] && { echo \$ip; exit 0; }; ";
+  return 'i=1; while [ \$i -le 254 ]; do ping -c1 -W1 $prefix.\$i >/dev/null 2>&1 & '
+      '[ \$((i % 32)) -eq 0 ] && wait; i=\$((i + 1)); done; wait; '
+      '$macAwk'
+      "for ip in \$(awk 'NR>1 && \$3!=\"0x0\" {print \$1}' /proc/net/arp 2>/dev/null | sort -u | head -40); do "
+      "(printf 'GET /hello HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n' | timeout 3 nc -w 3 \$ip $port 2>/dev/null | grep -q '\"id\":\"$id\"' && echo \$ip) & "
       'done; wait';
+}
+
+/// قراية خفيفة لعملاء الأكسس من أمر واحد (pure): ARP + assoclist
+/// لواجهات البث بس. بترجع MACs المتصلين فعلًا وعنوان كل MAC معروف.
+({Set<String> assocMacs, Map<String, String> ipOfMac}) linkApLightParse(String out) {
+  final assoc = <String>{};
+  final ipOf = <String, String>{};
+  var section = '';
+  var devIsAp = false;
+  final macRe = RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})');
+  for (final line in out.split('\n')) {
+    final t = line.trim();
+    if (t == '__ARP__') {
+      section = 'arp';
+      continue;
+    }
+    if (t == '__ASSOC__') {
+      section = 'assoc';
+      continue;
+    }
+    if (section == 'arp') {
+      final parts = t.split(RegExp(r'\s+'));
+      if (parts.length >= 4 && isIpv4(parts[0]) && parts[2] != '0x0') {
+        final m = normMac(parts[3]);
+        if (m.length == 17) ipOf[m] = parts[0];
+      }
+    } else if (section == 'assoc') {
+      if (t.startsWith('DEV ')) {
+        devIsAp = t.contains('Mode: Master') || t.contains('Mode: AP');
+        continue;
+      }
+      if (!devIsAp) continue;
+      if (t.startsWith('RX:') || t.startsWith('TX:')) continue;
+      final m = macRe.firstMatch(t)?.group(1);
+      if (m != null) assoc.add(normMac(m));
+    }
+  }
+  return (assocMacs: assoc, ipOfMac: ipOf);
 }
 
 /// رد /usage اللي جاي من الأكسس: ممكن يكون قبله هيدرز HTTP (nc) أو JSON
@@ -45727,6 +45863,20 @@ class LinkFind {
 }
 
 class LinkUsage {
+  /// تشخيص آخر سحب لكل جهاز: كود ثابت + وقته، بيبان في شاشة الاستهلاك
+  /// (من غير أي بيانات شبكة) عشان سبب الفشل يتشاف من صورة واحدة.
+  static ({String code, int at}) diagOf(String id) {
+    final v = (Store.p.getString('link_diag_$id') ?? '').split('|');
+    if (v.length != 2) return (code: '', at: 0);
+    return (code: v[0], at: int.tryParse(v[1]) ?? 0);
+  }
+
+  static Future<void> _setDiag(String id, String code) async {
+    if (code.isEmpty) return;
+    await Store.p.setString('link_diag_$id', '$code|${DateTime.now().millisecondsSinceEpoch}');
+    AppLog.add('LINK', 'diag $code');
+  }
+
   /// الكمبيوتر المربوط في تبويب الكمبيوتر بيظهر هنا لوحده
   static List<LinkDev> allDevs() {
     final l = LinkStore.devs;
@@ -45767,6 +45917,7 @@ class LinkUsage {
 
       try {
         fresh = await usageFrom(d);
+        await _setDiag(d.id, 'ok_direct');
       } catch (e) {
         if (linkConnErrKind(e) != 'unreach') rethrow;
         Object lastErr = e;
@@ -45776,19 +45927,27 @@ class LinkUsage {
         // الأكسس ما كفّاش. الأكسس نفسه على جهة الجهاز، فهو اللي يسحب
         // /usage ويرجع الرد. ده قبل فحص الشبكة كلها (254 عنوان) علشان
         // ما نخنقش الواي فاي ولا الجهاز على الفاضي.
+        var apDiag = '';
         try {
-          final ap = await _apPull(d, firstDays, linkSitesSince(old));
-          if (ap != null) {
+          final ap = await _apPull(d, firstDays, linkSitesSince(old)).timeout(const Duration(seconds: 110));
+          apDiag = ap.diag;
+          if (ap.snap != null) {
             got = ap.snap;
             if (ap.ip != d.host.trim()) {
               d = LinkDev(id: d.id, host: ap.ip, name: d.name, token: d.token, kind: d.kind, port: d.port);
               await LinkStore.upsert(d);
             }
+            await _setDiag(d.id, 'ok_ap');
             AppLog.add('LINK', '${d.name}: اتسحب عن طريق الأكسس نفسه وانت على شبكة تانية');
           }
+        } on TimeoutException {
+          apDiag = 'timeout';
         } catch (eAp) {
-          if ('$eAp'.contains(linkErrAr('need_pair'))) rethrow;
-          lastErr = eAp; // رسالة الأكسس أوضح من «مش باين على الشبكة»
+          if ('$eAp'.contains(linkErrAr('need_pair'))) {
+            await _setDiag(d.id, 'link_refused');
+            rethrow;
+          }
+          lastErr = eAp;
         }
         if (got == null) {
           // مش ورا أكسس محفوظ (أو السحب من الأكسس فشل): ندوّر عليه بالـ id
@@ -45798,11 +45957,18 @@ class LinkUsage {
             try {
               got = await usageFrom(d2, slow: true);
               d = d2;
+              await _setDiag(d.id, 'ok_direct');
             } catch (e2) {
-              if (linkConnErrKind(e2) != 'unreach') rethrow;
+              if (linkConnErrKind(e2) != 'unreach') {
+                if ('$e2'.contains(linkErrAr('need_pair'))) await _setDiag(d.id, 'link_refused');
+                rethrow;
+              }
               if (lastErr is! StateError) lastErr = e2;
             }
           }
+        }
+        if (got == null) {
+          await _setDiag(d.id, apDiag.isNotEmpty ? apDiag : (linkConnErrKind(lastErr) == 'unreach' ? 'direct_unreach' : 'unknown'));
         }
         if (got == null) throw lastErr;
         fresh = got;
@@ -45829,13 +45995,14 @@ class LinkUsage {
     return (snap: m, lost: lost);
   }
 
-  static final Map<String, Future<({Map<String, dynamic> snap, String ip})?>> _apPulling = {};
+  static final Map<String, Future<({Map<String, dynamic>? snap, String ip, String diag})>> _apPulling = {};
 
-  /// سحب الاستهلاك عن طريق أكسس محفوظ الجهاز متصل عليه فعلًا.
-  /// بيرجع null لو الجهاز مش باين على أي أكسس OpenWrt محفوظ، وبي throw
-  /// برسالة واضحة لو الأكسس شايفه متصل والسحب من عنده فشل برضه.
-  static Future<({Map<String, dynamic> snap, String ip})?> _apPull(LinkDev d, int days, int since) {
-    if (d.kind != 'link' || !ApStore.list.any((a) => isIpv4(a.ip))) return Future.value(null);
+  /// سحب الاستهلاك عن طريق أكسس OpenWrt محفوظ — بتلات طرق بالترتيب:
+  /// عنوان العميل اللي الأكسس شايفه، العنوان المحفوظ عن طريق الأكسس
+  /// (حتى لو الجهاز مش باين في قايمة عملائه)، وإعادة اكتشاف عنوانه
+  /// الحالي من ناحية الأكسس. بيرجع كود تشخيص واضح لو فشل.
+  static Future<({Map<String, dynamic>? snap, String ip, String diag})> _apPull(LinkDev d, int days, int since) {
+    if (d.kind != 'link') return Future.value((snap: null, ip: '', diag: ''));
     // سحبتين في نفس الوقت لنفس الجهاز (صفحة + خلفية) = محاولة واحدة
     return _apPulling.putIfAbsent(d.id, () async {
       try {
@@ -45846,7 +46013,7 @@ class LinkUsage {
     });
   }
 
-  static Future<({Map<String, dynamic> snap, String ip})?> _apPullOnce(LinkDev d, int days, int since) async {
+  static Future<({Map<String, dynamic>? snap, String ip, String diag})> _apPullOnce(LinkDev d, int days, int since) async {
     final rawMacs = <String>{
       Store.p.getString('link_ab_mac_${d.id}') ?? '',
       LinkCut.savedMac(d.id),
@@ -45855,65 +46022,117 @@ class LinkUsage {
     final macs = aliasExpandSafe(DevAlias.groups, rawMacs, TotoStore.knownApMacs)
       ..removeAll(DevAlias.me)
       ..removeAll(TotoStore.knownApMacs);
-    List<ApHeadless> aps = const [];
-    var seenOnAp = false;
-    try {
-      final o = await ApHeadless.openAll().timeout(const Duration(seconds: 25));
-      aps = o.list;
-      for (final e in o.errs) {
-        AppLog.add('LINK', '${d.name}: قراية الأكسس للسحب: $e');
-      }
-      for (final a in aps) {
-        final owrt = a.owrt;
-        if (owrt == null) continue; // السحب من الأكسس نفسه OpenWrt بس
-        var ip = linkApClientIp(
-          host: d.host,
-          name: d.name,
-          macs: macs,
-          clients: [for (final c in a.clients) (mac: c.mac, ip: c.ip, name: c.name)],
-        );
-        if (ip.isEmpty) continue;
-        seenOnAp = true;
-        AppLog.add('LINK', '${d.name}: باين على ${a.cfg.name} — بسحب عن طريق الأكسس نفسه');
-        for (var attempt = 0; attempt < 2; attempt++) {
-          Map<String, dynamic>? m;
-          try {
-            m = await owrt.fetchLinkUsage(ip, d.port, d.token, days, since);
-          } catch (e) {
-            AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ $e');
-          }
-          if (m != null) {
-            if ('${m['error'] ?? ''}' == 'need_pair') throw StateError(linkErrAr('need_pair'));
-            // الرد لازم يكون من نفس الجهاز بالـ id — عنوان قديم ممكن
-            // يكون راح لجهاز تاني، فما ناخدش بيانات غيره أبدًا
-            if ('${m['id'] ?? ''}' == d.id && m['days'] is List) return (snap: m, ip: ip);
-            AppLog.add('LINK', '${d.name}: رد الأكسس مش من نفس الجهاز — بدوّر على عنوانه الحالي');
-          }
-          if (attempt == 0) {
-            // العنوان اللي عندنا ممكن يكون قديم: نسأل من ناحية الأكسس
-            // عن العنوان الحالي لنفس الـ id ونعيد مرة واحدة
-            final cur = await owrt.findLinkIp(d.id, d.port).catchError((_) => '');
-            if (cur.isEmpty || cur == ip) break;
-            ip = cur;
-          }
+    // أماكن OpenWrt بس — فتح كل الأماكن بقرايتها الكاملة (ومنها أكسس
+    // مطفي) كان بياكل مهلة السحب قبل ما نوصل للأكسس اللي عليه الجهاز
+    final places = ApStore.list.where((a) => isIpv4(a.ip) && a.type != 'totolink').toList();
+    if (places.isEmpty) return (snap: null, ip: '', diag: 'no_ap');
+    var diag = 'ap_no_reply';
+    var anyOpenWrt = false;
+    for (final cfg in places) {
+      var type = cfg.type;
+      if (type != 'openwrt') {
+        type = await apDetectType(cfg.ip);
+        if (type == 'openwrt') {
+          cfg.type = type;
+          ApStore.update(cfg);
+        } else {
+          continue;
         }
       }
-    } catch (e) {
-      if ('$e'.contains(linkErrAr('need_pair'))) rethrow;
-      AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ $e');
-      if (seenOnAp) {
-        throw StateError('الجهاز متصل على الأكسس بس A2R Link مش بيرد دلوقتي — دي آخر بيانات اتسحبت');
+      anyOpenWrt = true;
+      final pw = await ApStore.pass(cfg.id);
+      if (pw == null) {
+        diag = 'ap_auth';
+        continue;
       }
-      return null;
-    } finally {
-      for (final a in aps) {
-        a.close();
+      // انتظار إعادة المحاولة بعد فشل عابر (شبكة) ما يمنعش السحب؛
+      // المنع بس لو كلمة السر نفسها غلط علشان ما نزنّش على الأكسس
+      if (ApStore.inBackoff(cfg.id) && ApStore.lastFailKindOf(cfg.id) == 'wrong') {
+        diag = 'ap_auth';
+        continue;
+      }
+      final owrt = OwrtAp(cfg);
+      try {
+        final err = await owrt.login(pw).timeout(const Duration(seconds: 25));
+        if (err != null) {
+          ApStore.setLastFailOf(cfg.id, DateTime.now().millisecondsSinceEpoch);
+          ApStore.setLastFailKindOf(cfg.id, err.contains('غلط') ? 'wrong' : 'page');
+          diag = linkApErrDiag(err);
+          AppLog.add('LINK', '${d.name}: دخول الأكسس للسحب ✗ diag=$diag');
+          continue;
+        }
+        // مين متصل على الأكسس فعلًا + عنوانه لو معروف (قراية خفيفة)
+        var seen = false;
+        var clientIp = '';
+        try {
+          final light = await owrt.linkClientsLight();
+          seen = macs.any(light.assocMacs.contains);
+          for (final m in macs) {
+            final ip = light.ipOfMac[m] ?? '';
+            if (isIpv4(ip) && light.assocMacs.contains(m)) clientIp = ip;
+          }
+          if (clientIp.isEmpty) {
+            clientIp = linkApClientIp(
+              host: d.host,
+              name: d.name,
+              macs: macs,
+              clients: [for (final m in light.assocMacs) (mac: m, ip: light.ipOfMac[m] ?? '', name: '')],
+            );
+          }
+        } catch (e) {
+          AppLog.add('LINK', '${d.name}: قراية عملاء الأكسس الخفيفة ✗ diag=${linkApErrDiag(e)}');
+        }
+        final tried = <String>{};
+        Future<({Map<String, dynamic>? snap, String ip, String diag})?> tryIp(String ip) async {
+          if (!tried.add(ip)) return null;
+          final r = await owrt.fetchLinkUsage(ip, d.port, d.token, days, since);
+          final m = r.map;
+          if (m == null) return (snap: null, ip: '', diag: r.diag);
+          final e = '${m['error'] ?? ''}';
+          if (e == 'need_pair' || e == 'not_lan') return (snap: null, ip: '', diag: 'link_refused');
+          // الرد لازم يكون من نفس الجهاز بالـ id — عنوان قديم ممكن
+          // يكون راح لجهاز تاني، فما ناخدش بيانات غيره أبدًا
+          if ('${m['id'] ?? ''}' == d.id && m['days'] is List) return (snap: m, ip: ip, diag: '');
+          return (snap: null, ip: '', diag: 'wrong_device');
+        }
+
+        var placeDiag = '';
+        for (final ip in linkApCandidates(clientIp: clientIp, host: d.host)) {
+          final r = await tryIp(ip);
+          if (r == null) continue;
+          if (r.snap != null) return r;
+          placeDiag = r.diag;
+          if (placeDiag == 'link_refused') return (snap: null, ip: '', diag: placeDiag);
+        }
+        // العنوان المعروف ما نفعش: إعادة اكتشاف العنوان الحالي من الأكسس
+        try {
+          final cur = await owrt.findLinkIp(d.id, d.port, macs: macs);
+          if (cur.isNotEmpty && !tried.contains(cur)) {
+            final r = await tryIp(cur);
+            if (r != null) {
+              if (r.snap != null) return r;
+              placeDiag = r.diag;
+              if (placeDiag == 'link_refused') return (snap: null, ip: '', diag: placeDiag);
+            }
+          } else if (cur.isEmpty && macs.isNotEmpty && !seen && placeDiag != 'timeout' && placeDiag != 'wrong_device') {
+            placeDiag = 'ap_not_seen';
+          }
+        } catch (e) {
+          AppLog.add('LINK', '${d.name}: إعادة اكتشاف العنوان من الأكسس ✗ diag=${linkApErrDiag(e)}');
+          if (placeDiag.isEmpty) placeDiag = linkApErrDiag(e);
+        }
+        if (placeDiag == 'ap_no_reply' && seen) placeDiag = 'ap_seen_no_reply';
+        if (placeDiag.isNotEmpty) diag = placeDiag;
+        AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ diag=$diag seen=$seen');
+      } catch (e) {
+        diag = linkApErrDiag(e);
+        AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ diag=$diag');
+      } finally {
+        owrt.close();
       }
     }
-    if (seenOnAp) {
-      throw StateError('الجهاز متصل على الأكسس بس A2R Link مش بيرد دلوقتي — دي آخر بيانات اتسحبت');
-    }
-    return null;
+    if (!anyOpenWrt) return (snap: null, ip: '', diag: 'no_ap');
+    return (snap: null, ip: '', diag: diag);
   }
 
   /// الحد الشهري: بيبعت إشعار عند 80% و100%
@@ -45943,7 +46162,7 @@ class LinkUsage {
     var ok = 0;
     for (final d in l) {
       try {
-        final r = await pull(d).timeout(const Duration(seconds: 50)); // البحث + قراية الأكسس بياخدوا وقت ورا relayd
+        final r = await pull(d).timeout(const Duration(seconds: 140)); // مباشر + أكسس + إعادة اكتشاف بياخدوا وقت ورا relayd
         ok++;
         if (r.lost.isNotEmpty) await Native.notify('${d.name}: صلاحية اتقفلت', '${r.lost.join(' و ')} اتقفلت على الجهاز ده — افتح A2R Link عليه وفعّلها تاني');
         await checkLimit(d, r.snap);
@@ -47384,6 +47603,11 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
               Padding(padding: const EdgeInsets.only(top: 4), child: Text(cutting ? 'بقطع النت…' : 'خلص الحد — النت هيتقطع', style: const TextStyle(color: Colors.orange, fontSize: 12.5))),
             if (miss.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}', style: const TextStyle(color: kBad, fontSize: 12.5))),
             if (errs[d.id] != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(errs[d.id]!, style: const TextStyle(color: kBad, fontSize: 12.5))),
+            if (d.kind != 'pc' && LinkUsage.diagOf(d.id).code.isNotEmpty)
+              Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text('${linkPullDiagAr(LinkUsage.diagOf(d.id).code)} (${linkAgo(LinkUsage.diagOf(d.id).at, now)})',
+                      style: TextStyle(color: LinkUsage.diagOf(d.id).code.startsWith('ok_') ? kMuted : Colors.orange, fontSize: 12.5, height: 1.4))),
           ]),
         ),
       ),
@@ -47712,6 +47936,13 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
         ]),
         body: ListView(padding: const EdgeInsets.fromLTRB(12, 8, 12, 40), children: [
           if (err != null) Card(color: kSurface2, child: Padding(padding: const EdgeInsets.all(10), child: Text(err!, style: const TextStyle(color: kBad)))),
+          if (!pc && LinkUsage.diagOf(d.id).code.isNotEmpty)
+            Card(
+                color: kSurface2,
+                child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Text('${linkPullDiagAr(LinkUsage.diagOf(d.id).code)} (${linkAgo(LinkUsage.diagOf(d.id).at, DateTime.now())})',
+                        style: TextStyle(color: LinkUsage.diagOf(d.id).code.startsWith('ok_') ? kMuted : Colors.orange, height: 1.4)))),
           if (miss.isNotEmpty)
             Card(
                 color: const Color(0x33FF6B6B),
