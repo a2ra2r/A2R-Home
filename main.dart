@@ -37326,16 +37326,16 @@ class OwrtAp {
   Future<dynamic> _luciCall(String obj, String method, Map<String, dynamic> args, {Duration timeout = const Duration(seconds: 15), bool retry = true}) async {
     switch ('$obj.$method') {
       case 'uci.get':
-        final all = await _rpc('uci', 'get_all', ['${args['config']}']);
+        final all = await _rpc('uci', 'get_all', ['${args['config']}'], timeout: timeout, retry: retry);
         return {'values': all is Map ? all.cast<String, dynamic>() : <String, dynamic>{}};
       case 'uci.set':
         final values = (args['values'] as Map?) ?? const {};
         for (final e in values.entries) {
-          await _rpc('uci', 'set', ['${args['config']}', '${args['section']}', '${e.key}', e.value]);
+          await _rpc('uci', 'set', ['${args['config']}', '${args['section']}', '${e.key}', e.value], timeout: timeout, retry: retry);
         }
         return null;
       case 'uci.commit':
-        await _rpc('uci', 'commit', ['${args['config']}']);
+        await _rpc('uci', 'commit', ['${args['config']}'], timeout: timeout, retry: retry);
         return null;
       case 'system.board':
         return {'hostname': '${await _rpc('sys', 'hostname', const []) ?? ''}', 'model': ''};
@@ -37387,51 +37387,71 @@ class OwrtAp {
   /// (صلاحيات rpcd ناقصة على صورة tiny) بنبدّل لمسار LuCI RPC بنفس الباسورد.
   static final Map<String, int> _loginBrake = {};
 
-  Future<String?> login(String pass) async {
+  Future<String?> login(String pass, {bool quick = false}) async {
     final brakeKey = '${cfg.ip}|${pass.hashCode}';
     if (DateTime.now().millisecondsSinceEpoch < (_loginBrake[brakeKey] ?? 0)) {
       return 'الباسورد ده اتجرب على ${cfg.name} وطلع غلط — مش هحاول بيه تاني دلوقتي. اكتب الباسورد الصح وهيتحاول فورًا.';
     }
     final user = cfg.user.isEmpty ? 'root' : cfg.user;
-    Object? ubusErr;
-    try {
-      final r = await _ubus('session', 'login', {'username': user, 'password': pass});
+    // 2026-12-26: الدخول كان بيجرّب ubus (يفشل صلاحيات على صورة tiny)
+    // وبعده LuCI، وكل واحد بإعادة محاولات جوّه إعادة محاولات، فالدخول
+    // الواحد يعدّي مهلة السحب ويتسيب شغال في الخلفية يزاحم اللي بعده
+    // على uhttpd الصغير فالجلسات تقع. دلوقتي: الطريق اللي نجح آخر مرة
+    // بيتجرّب الأول، ووضع quick (سحب الاستهلاك) محاولة واحدة بمهلات
+    // قصيرة من غير إعادة داخلية.
+    final tUbus = Duration(seconds: quick ? 6 : 10);
+    final tLuci = Duration(seconds: quick ? 8 : 15);
+    Future<String?> tryUbus() async {
+      final r = await _ubus('session', 'login', {'username': user, 'password': pass}, timeout: tUbus, retry: !quick);
       final sid = (r as Map?)?['ubus_rpc_session']?.toString() ?? '';
       if (sid.isEmpty) throw StateError('الدخول مانفعش');
       _sid = sid;
-      AppLog.add('AP', '${cfg.name} ubus login ✓ — بجرب قراية uci');
-      await _ubus('uci', 'get', {'config': 'wireless'});
-      AppLog.add('AP', '${cfg.name} ubus uci ✓');
+      _luci = false;
+      _luciAuth = '';
+      await _ubus('uci', 'get', {'config': 'wireless'}, timeout: tUbus, retry: !quick);
+      await Store.p.setString('ap_path_${cfg.id}', 'ubus');
+      AppLog.add('AP', '${cfg.name} ubus login + uci ✓');
       return null;
+    }
+
+    Future<String?> tryLuci() async {
+      _luci = true;
+      _luciAuth = '';
+      final token = await _rpc('auth', 'login', [user, pass], timeout: tLuci, retry: !quick);
+      if (token == null || '$token'.isEmpty) throw StateError('LuCI رفض الدخول');
+      _luciAuth = '$token';
+      await _luciCall('uci', 'get', {'config': 'wireless'}, timeout: tLuci, retry: !quick);
+      await Store.p.setString('ap_path_${cfg.id}', 'luci');
+      AppLog.add('AP', '${cfg.name} LuCI RPC login + uci ✓');
+      return null;
+    }
+
+    bool authWrong(Object e) => '$e'.contains('كود 6') || '$e'.contains('Access denied') || '$e'.contains('رفض الدخول');
+    final preferLuci = Store.p.getString('ap_path_${cfg.id}') == 'luci';
+    Object? firstErr;
+    try {
+      return await (preferLuci ? tryLuci() : tryUbus());
     } catch (e) {
-      ubusErr = e;
-      // رفض الدخول نفسه (باسورد غلط) ما يروحش LuCI بنفس الباسورد تاني؛
-      // مسار LuCI لما الدخول ينجح وقراية uci تترفض صلاحيات بس
-      if ((_sid.isEmpty || _sid == '00000000000000000000000000000000') && ('$e'.contains('كود 6') || '$e'.contains('Access denied'))) {
+      firstErr = e;
+      // باسورد غلط فعلًا: ما نجربش الطريق التاني بنفس الباسورد
+      if (authWrong(e) && (_sid.isEmpty || _sid == '00000000000000000000000000000000') && _luciAuth.isEmpty) {
         _loginBrake[brakeKey] = DateTime.now().millisecondsSinceEpoch + 10 * 60000;
         return 'اسم المستخدم أو باسورد إدارة الأكسس غلط';
       }
-      AppLog.add('AP', '${cfg.name} ubus ✗ $e — بجرب مسار LuCI');
+      AppLog.add('AP', '${cfg.name} ${preferLuci ? 'LuCI' : 'ubus'} ✗ $e — بجرب الطريق التاني');
     }
     try {
-      _luci = true;
-      _luciAuth = '';
-      final token = await _rpc('auth', 'login', [user, pass]);
-      if (token == null || '$token'.isEmpty) throw StateError('LuCI رفض الدخول');
-      _luciAuth = '$token';
-      await _luciCall('uci', 'get', {'config': 'wireless'});
-      AppLog.add('AP', '${cfg.name} LuCI RPC login + uci ✓');
-      return null;
+      return await (preferLuci ? tryUbus() : tryLuci());
     } catch (e) {
       _luci = false;
       _luciAuth = '';
-      AppLog.add('AP', '${cfg.name} LuCI RPC ✗ $e');
-      final s = '$ubusErr $e';
-      if (s.contains('كود 6') || s.contains('Access denied') || s.contains('رفض')) {
+      AppLog.add('AP', '${cfg.name} دخول الأكسس ✗ $firstErr / $e');
+      final both = '$firstErr $e';
+      if (both.contains('كود 6') || both.contains('Access denied') || both.contains('رفض')) {
         _loginBrake[brakeKey] = DateTime.now().millisecondsSinceEpoch + 10 * 60000;
         return 'اسم المستخدم أو باسورد إدارة الأكسس غلط — أو إضافة luci-mod-rpc مش مثبّتة على الأكسس (System ثم Software)';
       }
-      return 'مقدرتش أكلم الأكسس على ${cfg.ip}: $ubusErr';
+      return 'مقدرتش أكلم الأكسس على ${cfg.ip}: $firstErr';
     }
   }
 
@@ -45928,8 +45948,31 @@ class LinkUsage {
         // /usage ويرجع الرد. ده قبل فحص الشبكة كلها (254 عنوان) علشان
         // ما نخنقش الواي فاي ولا الجهاز على الفاضي.
         var apDiag = '';
+        // 2026-12-26: Link اللي على تلفون أحمد نفسه — عنوانه المحفوظ
+        // بيتغيّر لما يتنقل بين الراوتر والأكسس (MAC عشوائي لكل شبكة)،
+        // فالمباشر يفشل والسحب يروح للأكسس على الفاضي. نجرب نفس التلفون
+        // الأول (localhost وعنوانه الحالي) ونتأكد بالـ id إنه هو.
         try {
-          final ap = await _apPull(d, firstDays, linkSitesSince(old)).timeout(const Duration(seconds: 110));
+          final meIp = (await readPhoneNet()).ip ?? '';
+          for (final h in {'127.0.0.1', meIp}) {
+            if (h.isEmpty || h == d.host.trim() || got != null) continue;
+            try {
+              final m = await usageFrom(LinkDev(id: d.id, host: h, name: d.name, token: d.token, kind: d.kind, port: d.port));
+              if ('${m['id'] ?? ''}' == d.id && m['days'] is List) {
+                got = m;
+                if (h != '127.0.0.1') {
+                  d = LinkDev(id: d.id, host: h, name: d.name, token: d.token, kind: d.kind, port: d.port);
+                  await LinkStore.upsert(d);
+                }
+                await _setDiag(d.id, 'ok_direct');
+              }
+            } catch (_) {}
+          }
+        } catch (_) {}
+        try {
+          final ap = got != null
+              ? (snap: got, ip: d.host, diag: '')
+              : await _apPull(d, firstDays, linkSitesSince(old)).timeout(const Duration(seconds: 110));
           apDiag = ap.diag;
           if (ap.snap != null) {
             got = ap.snap;
@@ -45997,17 +46040,30 @@ class LinkUsage {
 
   static final Map<String, Future<({Map<String, dynamic>? snap, String ip, String diag})>> _apPulling = {};
 
+  // 2026-12-26: سحب الأكسس واحد في المرة لكل الأجهزة + جلسة واحدة
+  // بتتعاد. قبل كده شاشة الاستهلاك بتسحب كل الأجهزة بالتوازي، وكل جهاز
+  // يعمل دخول جديد وأوامر تنفيذ طويلة على uhttpd الصغير بتاع الأكسس،
+  // فالجلسات تقع وكلهم يطلعوا «الأكسس ما ردش» رغم إن الأكسس شغال.
+  static Future<void> _apChain = Future.value();
+  static final Map<String, ({OwrtAp ap, int at, String ip})> _apSessions = {};
+
   /// سحب الاستهلاك عن طريق أكسس OpenWrt محفوظ — بتلات طرق بالترتيب:
   /// عنوان العميل اللي الأكسس شايفه، العنوان المحفوظ عن طريق الأكسس
   /// (حتى لو الجهاز مش باين في قايمة عملائه)، وإعادة اكتشاف عنوانه
   /// الحالي من ناحية الأكسس. بيرجع كود تشخيص واضح لو فشل.
   static Future<({Map<String, dynamic>? snap, String ip, String diag})> _apPull(LinkDev d, int days, int since) {
     if (d.kind != 'link') return Future.value((snap: null, ip: '', diag: ''));
-    // سحبتين في نفس الوقت لنفس الجهاز (صفحة + خلفية) = محاولة واحدة
+    // سحبتين في نفس الوقت لنفس الجهاز (صفحة + خلفية) = محاولة واحدة،
+    // وأجهزة مختلفة بتقف طابور على الأكسس بدل ما تزاحم بعضها عليه
     return _apPulling.putIfAbsent(d.id, () async {
+      final prev = _apChain;
+      final done = Completer<void>();
+      _apChain = done.future;
       try {
+        await prev;
         return await _apPullOnce(d, days, since);
       } finally {
+        done.complete();
         _apPulling.remove(d.id);
       }
     });
@@ -46051,15 +46107,25 @@ class LinkUsage {
         diag = 'ap_auth';
         continue;
       }
-      final owrt = OwrtAp(cfg);
+      // جلسة محفوظة من سحبة قريبة (أقل من 4 دقايق) بتتعاد بدل دخول
+      // جديد لكل جهاز؛ ولو وقعت بنعمل دخول جديد مرة واحدة تحت
+      final cached = _apSessions[cfg.id];
+      var reused = cached != null &&
+          cached.ip == cfg.ip &&
+          DateTime.now().millisecondsSinceEpoch - cached.at < 4 * 60000;
+      var owrt = reused ? cached.ap : OwrtAp(cfg);
       try {
-        final err = await owrt.login(pw).timeout(const Duration(seconds: 25));
-        if (err != null) {
-          ApStore.setLastFailOf(cfg.id, DateTime.now().millisecondsSinceEpoch);
-          ApStore.setLastFailKindOf(cfg.id, err.contains('غلط') ? 'wrong' : 'page');
-          diag = linkApErrDiag(err);
-          AppLog.add('LINK', '${d.name}: دخول الأكسس للسحب ✗ diag=$diag');
-          continue;
+        if (!reused) {
+          final err = await owrt.login(pw, quick: true).timeout(const Duration(seconds: 35));
+          if (err != null) {
+            ApStore.setLastFailOf(cfg.id, DateTime.now().millisecondsSinceEpoch);
+            ApStore.setLastFailKindOf(cfg.id, err.contains('غلط') ? 'wrong' : 'page');
+            diag = linkApErrDiag(err);
+            AppLog.add('LINK', '${d.name}: دخول الأكسس للسحب ✗ diag=$diag');
+            continue;
+          }
+          _apSessions[cfg.id] = (ap: owrt, at: DateTime.now().millisecondsSinceEpoch, ip: cfg.ip);
+          ApStore.setLastFailOf(cfg.id, 0);
         }
         // مين متصل على الأكسس فعلًا + عنوانه لو معروف (قراية خفيفة)
         var seen = false;
@@ -46081,6 +46147,29 @@ class LinkUsage {
           }
         } catch (e) {
           AppLog.add('LINK', '${d.name}: قراية عملاء الأكسس الخفيفة ✗ diag=${linkApErrDiag(e)}');
+          if (reused) {
+            // الجلسة المحفوظة وقعت: دخول جديد مرة واحدة ونعيد القراية
+            _apSessions.remove(cfg.id);
+            reused = false;
+            owrt = OwrtAp(cfg);
+            final err2 = await owrt.login(pw, quick: true).timeout(const Duration(seconds: 35));
+            if (err2 != null) {
+              diag = linkApErrDiag(err2);
+              AppLog.add('LINK', '${d.name}: إعادة دخول الأكسس ✗ diag=$diag');
+              continue;
+            }
+            _apSessions[cfg.id] = (ap: owrt, at: DateTime.now().millisecondsSinceEpoch, ip: cfg.ip);
+            try {
+              final light = await owrt.linkClientsLight();
+              seen = macs.any(light.assocMacs.contains);
+              for (final m in macs) {
+                final ip = light.ipOfMac[m] ?? '';
+                if (isIpv4(ip) && light.assocMacs.contains(m)) clientIp = ip;
+              }
+            } catch (e2) {
+              AppLog.add('LINK', '${d.name}: قراية عملاء الأكسس بعد إعادة الدخول ✗ diag=${linkApErrDiag(e2)}');
+            }
+          }
         }
         final tried = <String>{};
         Future<({Map<String, dynamic>? snap, String ip, String diag})?> tryIp(String ip) async {
@@ -46121,14 +46210,16 @@ class LinkUsage {
           AppLog.add('LINK', '${d.name}: إعادة اكتشاف العنوان من الأكسس ✗ diag=${linkApErrDiag(e)}');
           if (placeDiag.isEmpty) placeDiag = linkApErrDiag(e);
         }
+        if (reused && (placeDiag == 'ap_no_reply' || placeDiag == 'ap_auth')) {
+          _apSessions.remove(cfg.id);
+        }
         if (placeDiag == 'ap_no_reply' && seen) placeDiag = 'ap_seen_no_reply';
         if (placeDiag.isNotEmpty) diag = placeDiag;
         AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ diag=$diag seen=$seen');
       } catch (e) {
+        if (reused) _apSessions.remove(cfg.id);
         diag = linkApErrDiag(e);
         AppLog.add('LINK', '${d.name}: سحب الأكسس ✗ diag=$diag');
-      } finally {
-        owrt.close();
       }
     }
     if (!anyOpenWrt) return (snap: null, ip: '', diag: 'no_ap');
@@ -47549,7 +47640,10 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
     final t = linkTotals(s, now, startDay: LinkStore.cycleDay);
     final ({int? todayL, int? monthL}) loc = d.kind == 'pc' ? (todayL: null, monthL: null) : linkLocal(s, now, startDay: LinkStore.cycleDay);
     final seen = LinkStore.seen(d.id);
-    final online = errs[d.id] == null && seen > 0 && now.millisecondsSinceEpoch - seen < 5 * 60000;
+    // بيانات من أقل من 5 دقايق = الجهاز كان متصل من قريب، حتى لو
+    // السحبة دي فشلت (الخطأ بيبان تحت لوحده) — قبل كده كان بيبان
+    // «من دقيقة» رمادي كأنه مش متصل رغم إن أرقامه لسه متحدثة
+    final online = seen > 0 && now.millisecondsSinceEpoch - seen < 5 * 60000;
     final miss = d.kind == 'pc' ? const <String>[] : linkPermMissing(s?['perm'] as Map?);
     final gb = LinkStore.limitGb(d.id);
     final lu = linkLimitUsed(s, now, startDay: LinkStore.cycleDay, mobileOnly: LinkStore.countMobileOnly(d.id), pc: d.kind == 'pc'); // v1.0.80: الحد من غير «جوه البيت»
