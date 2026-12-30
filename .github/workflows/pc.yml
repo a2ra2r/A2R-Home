@@ -84,37 +84,34 @@ jobs:
           [System.IO.File]::WriteAllText($f, $n, (New-Object System.Text.UTF8Encoding($false)))
           Select-String -Path pc_agent.py -Pattern '^VERSION = '
 
-      - name: Build A2R-PC (مجلد ثابت onedir — مفيش فك في Temp)
-        # ملف واحد (--onefile) كان بيفك نفسه في Temp كل تشغيل، والأنتي فايروس عند
-        # أحمد بيحجز python312.dll وقت الفك فبيطلع Failed to load Python DLL.
-        # الشكل الجديد مجلد برنامج ثابت: A2R-PC.exe وجنبه _internal، بيتنشر مضغوط ZIP.
+      - name: Build A2R-PC (ملف واحد onefile زي A2R SYSTEM)
+        # أحمد طلب 2026-12-31 يبقى ملف واحد زي A2R SYSTEM بدل مجلد _internal.
+        # تنبيه معروف: الشكل ده كان بيوقع Failed to load Python DLL عند أحمد لما
+        # الأنتي فايروس يحجز python312.dll وقت الفك في Temp (سبب التحول للمجلد
+        # في 2.0.31) — لو رجعت، الحل استثناء في الأنتي فايروس أو الرجوع للمجلد.
         # --noupx: ضغط UPX بيزوّد إنذارات الأنتي فايروس
-        run: pyinstaller --onedir --noconsole --noupx --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
+        run: pyinstaller --onefile --clean --noconsole --noupx --name A2R-PC --icon app.ico --add-data "app.ico;." --add-data "ViGEmBus_1.22.0_x64_x86_arm64.exe;." --add-data "ViGEmBus-LICENSE.txt;." --hidden-import mss.windows --hidden-import vgamepad --collect-data vgamepad --collect-binaries vgamepad --exclude-module tkinter pc_agent.py
 
-      - name: Smoke test + pack ZIP (لازم يفتح قبل النشر)
-        # بيشغّل الـexe من مجلده الثابت نفسه، ويتأكد إن python312.dll موجودة في
-        # _internal، وبعدين يضغط المجلد كله A2R-PC.zip للنشر
+      - name: Smoke test + بصمة (لازم يفتح قبل النشر)
+        # بيشغّل ملف الـexe الواحد نفسه ويتأكد إنه بيفتح، وبعدين بصمة SHA256 للنشر
         timeout-minutes: 3
         run: |
-          if (!(Test-Path 'dist\A2R-PC\_internal\python312.dll')) { Write-Error 'python312.dll مش موجودة في _internal'; exit 1 }
-          $p = Start-Process -FilePath 'dist\A2R-PC\A2R-PC.exe' -ArgumentList '--smoke-test' -PassThru -Wait
+          if (!(Test-Path 'dist\A2R-PC.exe')) { Write-Error 'A2R-PC.exe مش موجود'; exit 1 }
+          if (Test-Path 'dist\A2R-PC') { Write-Error 'طلع مجلد onedir مش ملف واحد'; exit 1 }
+          $p = Start-Process -FilePath 'dist\A2R-PC.exe' -ArgumentList '--smoke-test' -PassThru -Wait
           Write-Host "smoke exit code: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { Write-Error 'الـexe ما فتحش في اختبار التشغيل'; exit 1 }
-          Set-Content -Path 'dist\A2R-PC\a2r-pc.marker' -Value 'onedir' -Encoding ascii
-          $readme = "شغّل A2R-PC.exe من جوه المجلد ده على طول، وما تنقلش الـexe لوحده بره المجلد عشان ملفاته في _internal جنبه."
-          Set-Content -Path 'dist\A2R-PC\اقرأني.txt' -Value $readme -Encoding utf8
-          Compress-Archive -Path 'dist\A2R-PC' -DestinationPath 'dist\A2R-PC.zip' -Force
-          $zhash = (Get-FileHash 'dist\A2R-PC.zip' -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path 'dist\SHA256SUMS.txt' -Value "$zhash  A2R-PC.zip" -Encoding ascii
+          $ehash = (Get-FileHash 'dist\A2R-PC.exe' -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path 'dist\SHA256SUMS.txt' -Value "$ehash  A2R-PC.exe" -Encoding ascii
           Get-Content 'dist\SHA256SUMS.txt'
-          Get-Item 'dist\A2R-PC.zip' | Select-Object Name,Length
+          Get-Item 'dist\A2R-PC.exe' | Select-Object Name,Length
 
       - name: Upload exe (Artifacts)
         uses: actions/upload-artifact@v4
         with:
           name: A2R-PC-2.0.${{ github.run_number }}
           path: |
-            dist/A2R-PC.zip
+            dist/A2R-PC.exe
             dist/SHA256SUMS.txt
 
       - name: Publish to GitHub Releases
@@ -124,11 +121,11 @@ jobs:
           tag_name: pc-v2.0.${{ github.run_number }}
           name: A2R PC v2.0.${{ github.run_number }}
           files: |
-            dist/A2R-PC.zip
+            dist/A2R-PC.exe
             dist/SHA256SUMS.txt
           body: |
-            الشكل الجديد: مجلد برنامج ثابت بدل ملف واحد بيفك نفسه في Temp (كان بيوقع Failed to load Python DLL).
-            نزّل A2R-PC.zip وفك ضغطه، وافتح مجلد A2R-PC وشغّل A2R-PC.exe من جواه. ما تنقلش الـexe لوحده بره المجلد.
+            الشكل الجديد: ملف واحد A2R-PC.exe زي A2R SYSTEM، من غير مجلد _internal.
+            نزّل A2R-PC.exe وشغّله على طول من أي مكان. اللي على شكل المجلد القديم: التحديث من جوه البرنامج هيبدّل الـexe ويمسح _internal بعد ما الجديد يشتغل.
             التحديثات بعد كده هتيجي لوحدها من جوه البرنامج.
           # مهم: نسخة الكمبيوتر متبقاش «Latest» عشان تحديث موبايل A2R Home يفضل شايف v1.0.N
           make_latest: false
