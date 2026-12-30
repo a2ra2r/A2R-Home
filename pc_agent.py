@@ -5596,9 +5596,9 @@ def parse_version(v):
 
 
 def pick_pc_release(releases, current=VERSION):
-    """من رد GitHub releases: أحدث pc-vX.Y.Z أكبر من الحالي. الشكل الجديد A2R-PC.zip
-    (مجلد برنامج ثابت ما بيفكش نفسه في Temp — ملف واحد كان بيوقع Failed to load
-    Python DLL لما الأنتي فايروس يحجز الـDLL وقت الفك)، وA2R-PC.exe القديم احتياطي.
+    """من رد GitHub releases: أحدث pc-vX.Y.Z أكبر من الحالي. الشكل الجديد ملف واحد
+    A2R-PC.exe زي A2R SYSTEM (أحمد طلبه 2026-12-31)، وA2R-PC.zip بتاع شكل المجلد
+    القديم احتياطي لو إصدار نشره.
 
     لو في نسخة أحدث بس ملفها مش من الشكلين دول (حصل فعلًا: نسخة 2.0.30 كانت
     بتدوّر على A2R-PC.exe بس والريليزات من 2.0.31 بتنشر A2R-PC.zip بس، ففضلت
@@ -5635,7 +5635,7 @@ def pick_pc_release(releases, current=VERSION):
                 assets[an] = a
             elif an in ("sha256sums.txt", "sha256sums") and au.startswith("https://github.com/" + UPDATE_REPO + "/releases/download/"):
                 sums_url = au
-        for name in ("a2r-pc.zip", "a2r-pc.exe"):
+        for name in ("a2r-pc.exe", "a2r-pc.zip"):
             a = assets.get(name)
             if not a:
                 continue
@@ -5672,6 +5672,7 @@ def update_helper_bat(exe, new_exe, pid, ok_file):
         'set "NEW=' + esc(new_exe) + '"',
         'set "OK=' + esc(ok_file) + '"',
         'set "BAK=%EXE%.bak"',
+        'for %%I in ("%EXE%") do set "DIR=%%~dpI"',
         ":wait",
         'tasklist /FI "PID eq %d" 2>nul | find "%d" >nul && (timeout /t 1 /nobreak >nul & goto wait)' % (pid, pid),
         'copy /Y "%EXE%" "%BAK%" >nul',
@@ -5692,6 +5693,11 @@ def update_helper_bat(exe, new_exe, pid, ok_file):
         ":done",
         'del "%BAK%" 2>nul',
         'del "%NEW%" 2>nul',
+        # التحديث من شكل المجلد القديم للملف الواحد: بعد ما الجديد اشتغل فعلًا
+        # نمسح _internal والعلامة اللي جنبه فيبقى ملف واحد بس. المسح هنا بس
+        # (بعد علامة النجاح) عشان لو الجديد مفتحش الرجوع للقديم يلاقي ملفاته.
+        'if exist "%DIR%a2r-pc.marker" rmdir /S /Q "%DIR%_internal" 2>nul',
+        'if exist "%DIR%a2r-pc.marker" del "%DIR%a2r-pc.marker" 2>nul',
     ]
     return "\r\n".join(lines) + "\r\n"
 
@@ -7623,7 +7629,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_box.setVisible(True)
             v, size = u["avail"]["version"], u["avail"]["size"]
             if u["avail"].get("kind") == "manual":
-                self.upd_l.setText("في تحديث جديد v%s — تنزيله يدوي مرة واحدة: نزّل A2R-PC.zip وفكّه وشغّل A2R-PC.exe من جوه مجلده" % v)
+                self.upd_l.setText("في تحديث جديد v%s — تنزيله يدوي مرة واحدة: نزّل A2R-PC.exe وشغّله على طول (ملف واحد)" % v)
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
                 self.upd_b.setText("افتح صفحة التنزيل")
