@@ -5677,6 +5677,17 @@ def update_helper_bat(exe, new_exe, pid, ok_file):
     lines = [
         "@echo off",
         "setlocal",
+        # متغيرات PyInstaller بتاعة النسخة اللي شغالة دلوقتي ما تتورّثش للنسخة
+        # الجديدة: لو وصلها _PYI_PARENT_PROCESS_LEVEL من غير
+        # _PYI_APPLICATION_HOME_DIR الملف الواحد بيفتكر إنه المرحلة التانية
+        # وبيوقف برسالة «_PYI_APPLICATION_HOME_DIR ... is not defined»
+        # (حصل فعلًا عند أحمد 2026-12-31 والبرنامج رجع للقديم بعد شوية).
+        'set "_PYI_APPLICATION_HOME_DIR="',
+        'set "_PYI_ARCHIVE_FILE="',
+        'set "_PYI_PARENT_PROCESS_LEVEL="',
+        'set "_PYI_SPLASH_IPC="',
+        'set "_MEIPASS2="',
+        'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
         'set "EXE=' + esc(exe) + '"',
         'set "NEW=' + esc(new_exe) + '"',
         'set "OK=' + esc(ok_file) + '"',
@@ -5722,6 +5733,17 @@ def update_helper_bat_dir(install_dir, staged_dir, pid, ok_file):
     lines = [
         "@echo off",
         "setlocal",
+        # متغيرات PyInstaller بتاعة النسخة اللي شغالة دلوقتي ما تتورّثش للنسخة
+        # الجديدة: لو وصلها _PYI_PARENT_PROCESS_LEVEL من غير
+        # _PYI_APPLICATION_HOME_DIR الملف الواحد بيفتكر إنه المرحلة التانية
+        # وبيوقف برسالة «_PYI_APPLICATION_HOME_DIR ... is not defined»
+        # (حصل فعلًا عند أحمد 2026-12-31 والبرنامج رجع للقديم بعد شوية).
+        'set "_PYI_APPLICATION_HOME_DIR="',
+        'set "_PYI_ARCHIVE_FILE="',
+        'set "_PYI_PARENT_PROCESS_LEVEL="',
+        'set "_PYI_SPLASH_IPC="',
+        'set "_MEIPASS2="',
+        'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
         'set "DIR=' + esc(install_dir) + '"',
         'set "NEW=' + esc(staged_dir) + '"',
         'set "OK=' + esc(ok_file) + '"',
@@ -6035,7 +6057,13 @@ class Updater:
         bat = os.path.join(UPDATE_DIR, "apply-update.bat")
         with open(bat, "w", encoding="utf-8", newline="") as f:
             f.write(helper)
-        subprocess.Popen(["cmd.exe", "/c", bat], creationflags=0x08000000, close_fds=True)
+        # بيئة نضيفة للمساعد: متغيرات PyInstaller بتاعة النسخة الحالية لو
+        # اتورّثت للنسخة الجديدة بتوقف الملف الواحد قبل ما يفتح (انظر المساعد)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("_PYI_") and k != "_MEIPASS2"}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        subprocess.Popen(["cmd.exe", "/c", bat], creationflags=0x08000000,
+                         close_fds=True, env=env)
         return True
 
 
