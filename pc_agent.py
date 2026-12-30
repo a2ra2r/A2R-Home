@@ -14,7 +14,7 @@
   (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
 - ملفات التلفونات (تاب رابع، PF1): الكمبيوتر يتصفح ملفات أي تلفون عليه Home (47812) أو Link (47810) بعد موافقة
   من التلفون أول مرة (التوكن محفوظ في pf.json)، وينسخ منها لـ Downloads\\A2R بيكمل من مكانه لو اتقطع.
-- التحديث بينزّل لوحده في الخلفية أول ما يلاقي نسخة جديدة، والتركيب بدوسة «ركّبه» بس.
+- التحديث بينزّل لوحده في الخلفية في فولدر التنزيلات أول ما يلاقي نسخة جديدة، والتركيب بدوسة «ركّبه» بس.
 
 مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
@@ -5581,6 +5581,8 @@ def startup_set(on):
 
 # ---------------------------------------------------------------- التحديث التلقائي (GitHub Releases pc-v*)
 # بيشيك على آخر إصدار pc-v* في a2ra2r/A2R-Home أول ما يفتح وكل 6 ساعات، ويورّي «في تحديث جديد».
+# ملف التحديث نفسه بينزل في فولدر التنزيلات فعلًا (أحمد طلبه 2026-12-31 علشان يلاقيه هناك)
+# وبيفضل هناك بعد التركيب؛ ملفات التركيب الداخلية بس (pending/ok/المساعد) في APPDATA.
 # التنزيل بيكمّل من مكانه وبيتأكد من الحجم (+ sha256 لو الريليز مديه). التركيب: مساعد صغير بيستنى
 # البرنامج يقفل، يبدّل الـ exe (الإعدادات والربط في APPDATA مش بيتلمسوا)، ويشغّل الجديد؛
 # لو الجديد مفتحش في 30 ثانية (مكتبش علامة «اشتغلت») بيرجّع القديم لوحده.
@@ -5588,6 +5590,13 @@ UPDATE_REPO = "a2ra2r/A2R-Home"
 UPDATE_DIR = os.path.join(APP_DIR, "update")
 UPDATE_PENDING = os.path.join(UPDATE_DIR, "pending.json")
 UPDATE_OK = os.path.join(UPDATE_DIR, "started.ok")
+
+
+def update_download_path(info):
+    """مكان ملف التحديث اللي بينزل: فولدر التنزيلات نفسه (المعروف لويندوز حتى لو
+    متحوّل لمكان تاني)، باسم فيه رقم النسخة علشان يتلاقى ويتعرف."""
+    return os.path.join(downloads_dir(),
+                        "A2R-PC-%s.%s" % (info["version"], info.get("kind") or "exe"))
 
 
 def parse_version(v):
@@ -5692,7 +5701,7 @@ def update_helper_bat(exe, new_exe, pid, ok_file):
         'start "" "%EXE%"',
         ":done",
         'del "%BAK%" 2>nul',
-        'del "%NEW%" 2>nul',
+        # ملف التحديث اللي نزل في التنزيلات بيفضل مكانه (أحمد عايزه هناك) — ما يتمسحش
         # التحديث من شكل المجلد القديم للملف الواحد: بعد ما الجديد اشتغل فعلًا
         # نمسح _internal والعلامة اللي جنبه فيبقى ملف واحد بس. المسح هنا بس
         # (بعد علامة النجاح) عشان لو الجديد مفتحش الرجوع للقديم يلاقي ملفاته.
@@ -5894,10 +5903,32 @@ class Updater:
                 return  # نزلت خلاص وجاهزة — ما تنزلش تاني
             info = dict(cls.avail)
             cls.state, cls.err, cls.got, cls.speed = "downloading", "", 0, 0.0
-        dst = os.path.join(UPDATE_DIR, "A2R-PC-%s.%s" % (info["version"], info.get("kind") or "exe"))
+        dst = update_download_path(info)
         part = dst + ".part"
         try:
-            os.makedirs(UPDATE_DIR, exist_ok=True)
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+            except OSError:
+                raise IOError("مش قادر أكتب في فولدر التنزيلات — اتأكد إنه موجود ومتاح")
+            # نزل قبل كده ولسه في التنزيلات سليم (حجم + نوع + بصمة لو معروفة):
+            # ما ننزّلوش تاني، هو جاهز للتركيب على طول
+            if os.path.isfile(dst) and os.path.getsize(dst) == info["size"]:
+                with open(dst, "rb") as f:
+                    magic = f.read(4)
+                want = b"PK\x03\x04" if info.get("kind") == "zip" else b"MZ"
+                sha = str(info.get("sha256") or "").strip().lower()
+                ok = magic.startswith(want)
+                if ok and sha:
+                    h = hashlib.sha256()
+                    with open(dst, "rb") as f:
+                        for b in iter(lambda: f.read(1024 * 1024), b""):
+                            h.update(b)
+                    ok = h.hexdigest().lower() == sha
+                if ok:
+                    with cls.lock:
+                        cls.state, cls.ready_path, cls.ready_version, cls.got = "ready", dst, info["version"], info["size"]
+                    log("التحديث v%s موجود أصلًا في التنزيلات وجاهز للتركيب" % info["version"])
+                    return
             have = os.path.getsize(part) if os.path.exists(part) else 0
             if have > info["size"]:
                 os.remove(part)
@@ -5961,8 +5992,8 @@ class Updater:
             os.replace(part, dst)
             with cls.lock:
                 cls.state, cls.ready_path, cls.ready_version, cls.got = "ready", dst, info["version"], info["size"]
-            log("التحديث v%s نزل وجاهز للتركيب" % info["version"])
-            State.toasts.put(("التحديث جاهز", "v%s جاهز، دوس ركّبه" % info["version"]))
+            log("التحديث v%s نزل في التنزيلات (%s) وجاهز للتركيب" % (info["version"], dst))
+            State.toasts.put(("التحديث جاهز", "v%s نزل في التنزيلات وجاهز، دوس ركّبه" % info["version"]))
         except Exception as e:
             with cls.lock:
                 cls.state, cls.err = "failed", str(e)[:160]
