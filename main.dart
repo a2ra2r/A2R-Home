@@ -25839,11 +25839,14 @@ PcInfo? parsePcReply(String host, String text) {
   }
 }
 
-/// حركة الماوس من التاتش: سرعة أعلى للحركة السريعة (تسارع بسيط)
-({int dx, int dy}) touchToMouse(double dx, double dy, double speed) {
+/// تسارع ناعم: بيزيد تدريجيًا مع سرعة الصباع من غير قفزات عند حدود ثابتة
+double pcSmoothAcc(double v) => 1 + 1.2 * (1 - exp(-v / 18));
+
+/// حركة الماوس من التاتش: كسور بتفضل محفوظة في المجمّع، فالحركة البطيئة ما بتضيعش بالتقريب
+({double dx, double dy}) touchToMouse(double dx, double dy, double speed) {
   final v = sqrt(dx * dx + dy * dy);
-  final acc = v > 18 ? 2.2 : (v > 8 ? 1.5 : 1.0);
-  return (dx: (dx * speed * acc).round(), dy: (dy * speed * acc).round());
+  final acc = pcSmoothAcc(v);
+  return (dx: dx * speed * acc, dy: dy * speed * acc);
 }
 
 /// مكان اللمسة على صورة الشاشة (BoxFit.contain) → نسبة 0..1 من شاشة الكمبيوتر، أو null لو برة الصورة
@@ -28231,7 +28234,7 @@ class _PcPageState extends State<PcPage> with AutomaticKeepAliveClientMixin {
   }
 }
 
-/// بيجمع حركات الماوس ويبعتها كل 35ms (بدل طلب لكل حركة)
+/// بيجمع حركات الماوس ويبعتها كل 16ms (بدل طلب لكل حركة)، ولو طلب لسه شغال اللي بعده بيطلع على طول بعده من غير انتظار إضافي
 class _InputBatcher {
   final PcClient pc;
   final void Function(Object) onErr;
@@ -28265,26 +28268,32 @@ class _InputBatcher {
     _kick();
   }
 
+  bool get _pending => _absP != null || _dx.abs() >= 1 || _dy.abs() >= 1 || _sc.abs() >= 1 || _q.isNotEmpty;
+
   void _flushMove() {
     if (_absP != null) {
       _q.add(_absP!);
       _absP = null;
     }
     if (_dx.abs() >= 1 || _dy.abs() >= 1) {
-      _q.add({'t': 'move', 'dx': _dx.round(), 'dy': _dy.round()});
-      _dx = _dy = 0;
+      // بنبعت الجزء الصحيح ونسيب الكسر للحركة الجاية (الحركة البطيئة ما بتتاكلش)
+      final ix = _dx.truncate(), iy = _dy.truncate();
+      _q.add({'t': 'move', 'dx': ix, 'dy': iy});
+      _dx -= ix;
+      _dy -= iy;
     }
     if (_sc.abs() >= 1) {
-      _q.add({'t': 'scroll', 'dy': _sc.round().clamp(-50, 50)});
-      _sc = 0;
+      final isc = _sc.truncate().clamp(-50, 50);
+      _q.add({'t': 'scroll', 'dy': isc});
+      _sc -= isc;
     }
   }
 
-  void _kick() => _t ??= Timer(const Duration(milliseconds: 35), _send);
+  void _kick() => _t ??= Timer(const Duration(milliseconds: 16), _send);
 
   Future<void> _send() async {
     _t = null;
-    if (_sending) return _kick();
+    if (_sending) return; // اللي اتجمع هيطلع على طول بعد الطلب الحالي في finally
     _flushMove();
     if (_q.isEmpty) return;
     final batch = List<Map<String, dynamic>>.from(_q);
@@ -28298,10 +28307,15 @@ class _InputBatcher {
       onErr(e);
     } finally {
       _sending = false;
+      if (!_dead && _pending) unawaited(_send());
     }
   }
 
-  void dispose() => _t?.cancel();
+  bool _dead = false;
+  void dispose() {
+    _dead = true;
+    _t?.cancel();
+  }
 }
 
 /// v1.0.57: أي لمسة تبدأ جوه المساحة دي بتاعتها هي — الصفحة اللي حواليها (ListView) متسكرولش
@@ -28383,7 +28397,7 @@ class _PcMousePadState extends State<PcMousePad> {
       switch (e.k) {
         case 'move' || 'drag':
           final m = touchToMouse(e.p.dx, e.p.dy, speed);
-          b.move(m.dx.toDouble(), m.dy.toDouble());
+          b.move(m.dx, m.dy);
         case 'tap':
           HapticFeedback.lightImpact();
           b.cmd({'t': 'click', 'b': 'left'});
@@ -28665,10 +28679,12 @@ class PcGestures {
     _pts[id] = p;
     switch (state) {
       case 'pending':
-        if (_pts.length == 1 && (p - _start).distance > slop) {
-          state = 'moving';
-          _one(p - _start);
+        if (_pts.length == 1) {
+          // الحركة بتتبعت من أول مليمتر (مفيش منطقة ميتة وبعدها قفزة)،
+          // ولو الصباع اترفع بسرعة ومن غير ما يبعد عن مكانه بتفضل دوسة
+          _one(p - _last);
           _last = p;
+          if ((p - _start).distance > slop) state = 'moving';
         }
       case 'moving':
         _one(p - _last);
@@ -28712,7 +28728,7 @@ class PcGestures {
     final n = _pts.length;
     _pts.remove(id);
     if (state == 'pending' && n == 1) {
-      if (t - _t0 < tapMs) {
+      if (t - _t0 < tapMs && (p - _start).distance <= slop) {
         // دوستين ورا بعض في نفس المكان تقريبًا → نفس النقطة بالظبط علشان ويندوز يعتبرها دبل كليك
         final dbl = t - _tapT < dblMs && (p - _tapP).distance < dblDist;
         final at = dbl ? _tapP : _start;
@@ -28745,8 +28761,7 @@ class PcGestures {
   bool longPress(int t) {
     if (state == 'pending' && _pts.length == 1 && t - _t0 >= longMs) {
       state = 'drag';
-      out.add(PcGEvent('down', _start));
-      _last = _start;
+      out.add(PcGEvent('down', _last));
       return true;
     }
     return false;
@@ -28778,7 +28793,7 @@ Offset pcChildToView(Offset c, double sc, Offset off) => c * sc + off;
 /// السهم بيتحرك مع الصورة: فرق الصباع على الشاشة → فرق نسبة (0..1) على الكمبيوتر، مع تسارع بسيط
 Offset pcCursorStep(Offset cur, Offset d, Rect img, double sc, double speed) {
   final v = d.distance;
-  final acc = v > 18 ? 2.2 : (v > 8 ? 1.5 : 1.0);
+  final acc = pcSmoothAcc(v);
   final k = acc * speed / sc;
   final w = max(1.0, img.width), h = max(1.0, img.height);
   return Offset((cur.dx + d.dx * k / w).clamp(0.0, 1.0).toDouble(), (cur.dy + d.dy * k / h).clamp(0.0, 1.0).toDouble());
@@ -28801,8 +28816,8 @@ const List<(int, int)> kPcAutoLevels = [(720, 40), (960, 50), (1280, 58), (1600,
 
 /// متوسط وقت الصورة (ms) → مستوى أعلى/أقل
 int pcAdaptLevel(int level, double avgMs) {
-  if (avgMs > 350 && level > 0) return level - 1;
-  if (avgMs < 120 && level < kPcAutoLevels.length - 1) return level + 1;
+  if (avgMs > 180 && level > 0) return level - 1;
+  if (avgMs < 80 && level < kPcAutoLevels.length - 1) return level + 1;
   return level;
 }
 
@@ -28906,7 +28921,7 @@ class _PcScreenViewState extends State<PcScreenView> with WidgetsBindingObserver
   Offset off = Offset.zero;
   Size box = Size.zero;
   Offset cur = const Offset(.5, .5);
-  bool curKnown = false, dragging = false, bar = true;
+  bool curKnown = false, dragging = false, bar = false; // ملء الشاشة: الشرايط مخفية افتراضيًا علشان مفيش أسود فوق وتحت
   DateTime _lastLocal = DateTime(2000);
   double speed = Store.p.getDouble('pc_speed2') ?? 1.0;
   List<Map<String, dynamic>> mons = [];
@@ -29014,7 +29029,7 @@ class _PcScreenViewState extends State<PcScreenView> with WidgetsBindingObserver
             });
           } else {
             if (mode == PcGMode.mouse && mounted) setState(() {});
-            await Future.delayed(const Duration(milliseconds: 60));
+            await Future.delayed(const Duration(milliseconds: 25));
           }
         }
         if (fails >= 5) throw StateError('الكمبيوتر مش بيبعت صور');
@@ -29360,9 +29375,12 @@ class _PcScreenViewState extends State<PcScreenView> with WidgetsBindingObserver
               child: ClipRect(
                 child: Stack(children: [
                   Positioned.fill(
-                    child: Transform(
-                      transform: Matrix4(sc, 0, 0, 0, 0, sc, 0, 0, 0, 0, 1, 0, off.dx, off.dy, 0, 1),
-                      child: SizedBox(width: box.width, height: box.height, child: Image.memory(img!, fit: BoxFit.contain, gaplessPlayback: true)),
+                    // الصورة في طبقة لوحدها: حركة السهم ما تعيدش رسمها كل مرة
+                    child: RepaintBoundary(
+                      child: Transform(
+                        transform: Matrix4(sc, 0, 0, 0, 0, sc, 0, 0, 0, 0, 1, 0, off.dx, off.dy, 0, 1),
+                        child: SizedBox(width: box.width, height: box.height, child: Image.memory(img!, fit: BoxFit.contain, gaplessPlayback: true)),
+                      ),
                     ),
                   ),
                   if (mode == PcGMode.mouse && curKnown)
