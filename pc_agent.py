@@ -6213,31 +6213,31 @@ GOLD = "#E8B23E"
 QSS = """
 * { font-family: 'Segoe UI', 'Noto Sans Arabic', 'Noto Sans'; color: #F2F2F2; }
 QWidget#root { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #1A1D26, stop:0.65 #161922, stop:1 #2A2418); }
-QLabel#title { font-size: 22px; font-weight: 800; }
-QLabel#sub { color: #A8AEBB; font-size: 12px; }
+QLabel#title { font-size: 18px; font-weight: 800; }
+QLabel#sub { color: #A8AEBB; font-size: 11px; }
 QLabel#muted { color: #A8AEBB; }
-QLabel#h2 { color: #C9CED8; font-size: 14px; font-weight: 700; }
-QLabel#code { color: #E8B23E; font-size: 40px; font-weight: 800; letter-spacing: 6px; font-family: 'Consolas', 'DejaVu Sans Mono'; }
-QFrame#pill { background: #1E222C; border: 1px solid #333846; border-radius: 19px; }
-QFrame#tabs { background: #1E222C; border: 1px solid #2C313C; border-radius: 16px; }
-QPushButton#tab { background: transparent; border: 1px solid transparent; border-radius: 12px; padding: 9px; font-size: 15px; color: #B9BFCB; }
+QLabel#h2 { color: #C9CED8; font-size: 13px; font-weight: 700; }
+QLabel#code { color: #E8B23E; font-size: 32px; font-weight: 800; letter-spacing: 5px; font-family: 'Consolas', 'DejaVu Sans Mono'; }
+QFrame#pill { background: #1E222C; border: 1px solid #333846; border-radius: 15px; }
+QFrame#tabs { background: #1E222C; border: 1px solid #2C313C; border-radius: 12px; }
+QPushButton#tab { background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 6px; font-size: 13px; color: #B9BFCB; }
 QPushButton#tab:checked { background: rgba(232,178,62,0.16); border: 1px solid rgba(232,178,62,0.75); color: #F0C35A; font-weight: 800; }
 QPushButton#tab:hover:!checked { background: rgba(255,255,255,0.04); }
 QPushButton#gold { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #F4C556, stop:1 #E0A632); color: #1A1405; border: none;
-  border-radius: 14px; padding: 11px 26px; font-size: 16px; font-weight: 800; }
+  border-radius: 11px; padding: 8px 18px; font-size: 14px; font-weight: 800; }
 QPushButton#gold:hover { background: #F6CD67; }
-QPushButton#ghost { background: #1E222C; border: 1px solid #3A4050; border-radius: 12px; padding: 10px 18px; font-size: 14px; min-height: 22px; }
+QPushButton#ghost { background: #1E222C; border: 1px solid #3A4050; border-radius: 10px; padding: 7px 14px; font-size: 13px; min-height: 18px; }
 QPushButton#ghost:hover { border-color: #E8B23E; }
-QPushButton#link { background: transparent; border: none; color: #F0C35A; font-weight: 700; font-size: 13px; }
-QPushButton#danger { background: transparent; border: 1px solid #7A3B34; color: #FF8A7A; border-radius: 12px; padding: 10px 18px; font-size: 14px; min-height: 22px; }
+QPushButton#link { background: transparent; border: none; color: #F0C35A; font-weight: 700; font-size: 12px; }
+QPushButton#danger { background: transparent; border: 1px solid #7A3B34; color: #FF8A7A; border-radius: 10px; padding: 7px 14px; font-size: 13px; min-height: 18px; }
 QPushButton#x { background: transparent; border: none; color: #8A90A0; font-size: 14px; padding: 2px 6px; }
 QPushButton#x:hover { color: #FF8A7A; }
-QComboBox { background: #1A1D26; border: 1px solid #3A4050; border-radius: 14px; padding: 9px 14px; font-size: 14px; min-width: 190px; }
+QComboBox { background: #1A1D26; border: 1px solid #3A4050; border-radius: 10px; padding: 7px 10px; font-size: 13px; min-width: 150px; }
 QComboBox::drop-down { border: none; width: 22px; }
 QComboBox QAbstractItemView { background: #1E222C; border: 1px solid #3A4050; selection-background-color: rgba(232,178,62,0.25); }
-QFrame#tile { background: #1E222C; border: 1px solid #2E3340; border-radius: 16px; }
-QFrame#card { background: #1E222C; border: 1px solid #2E3340; border-radius: 16px; }
-QLabel#badge { background: #3A3222; color: #F0C35A; border-radius: 10px; font-weight: 800; font-size: 12px; padding: 0 4px; }
+QFrame#tile { background: #1E222C; border: 1px solid #2E3340; border-radius: 12px; }
+QFrame#card { background: #1E222C; border: 1px solid #2E3340; border-radius: 12px; }
+QLabel#badge { background: #3A3222; color: #F0C35A; border-radius: 8px; font-weight: 800; font-size: 11px; padding: 0 4px; }
 QProgressBar { background: #2C313C; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }
 QProgressBar::chunk { background: #E8B23E; border-radius: 3px; }
 QPushButton#gold:disabled { background: #3A3528; color: #8A8170; }
@@ -6245,23 +6245,23 @@ QPushButton#ghost:disabled { background: #1A1D26; border-color: #2B303C; color: 
 QPushButton#link:hover { color: #FFE08A; }
 QPushButton#danger:hover { background: rgba(255,138,122,0.12); border-color: #FF8A7A; }
 QPushButton#danger:disabled { border-color: #4A3330; color: #7A605C; }
-QLineEdit { background: #151821; border: 1px solid #3A4050; border-radius: 12px; padding: 9px 14px; font-size: 13px; color: #F2F2F2; selection-background-color: rgba(232,178,62,0.35); }
+QLineEdit { background: #151821; border: 1px solid #3A4050; border-radius: 10px; padding: 7px 10px; font-size: 12px; color: #F2F2F2; selection-background-color: rgba(232,178,62,0.35); }
 QLineEdit:focus { border-color: #E8B23E; }
-QListWidget { background: #161A24; border: 1px solid #2E3340; border-radius: 14px; padding: 6px; outline: none; font-size: 13px; }
-QListWidget::item { padding: 8px 12px; border-radius: 10px; margin: 2px 0; color: #EAECEF; }
+QListWidget { background: #161A24; border: 1px solid #2E3340; border-radius: 11px; padding: 4px; outline: none; font-size: 12px; }
+QListWidget::item { padding: 6px 9px; border-radius: 8px; margin: 2px 0; color: #EAECEF; }
 QListWidget::item:hover { background: rgba(255,255,255,0.05); }
 QListWidget::item:selected { background: rgba(232,178,62,0.20); color: #F6D273; border: 1px solid rgba(232,178,62,0.45); }
 QSplitter::handle { background: #2C313C; border-radius: 2px; margin: 2px 0; }
 QSplitter::handle:vertical { height: 5px; }
 QSplitter::handle:hover { background: rgba(232,178,62,0.55); }
-QMenu { background: #1E222C; border: 1px solid #3A4050; border-radius: 10px; padding: 6px; }
-QMenu::item { padding: 8px 18px; border-radius: 8px; }
+QMenu { background: #1E222C; border: 1px solid #3A4050; border-radius: 9px; padding: 4px; }
+QMenu::item { padding: 6px 14px; border-radius: 7px; }
 QMenu::item:selected { background: rgba(232,178,62,0.22); color: #F6D273; }
 QMenu::separator { height: 1px; background: #2E3340; margin: 4px 10px; }
 QMessageBox { background: #1A1D26; }
-QMessageBox QLabel { font-size: 13px; }
-QCheckBox { font-size: 14px; spacing: 10px; }
-QCheckBox::indicator { width: 38px; height: 22px; border-radius: 11px; background: #3A4050; border: 1px solid #4A5163; }
+QMessageBox QLabel { font-size: 12px; }
+QCheckBox { font-size: 13px; spacing: 8px; }
+QCheckBox::indicator { width: 32px; height: 19px; border-radius: 9px; background: #3A4050; border: 1px solid #4A5163; }
 QCheckBox::indicator:hover { border-color: #E8B23E; }
 QCheckBox::indicator:checked { background: #E8B23E; border-color: #F4C556; }
 QScrollArea { background: transparent; border: none; }
@@ -6275,7 +6275,7 @@ QScrollBar::handle:horizontal { background: #3A4050; border-radius: 4px; min-wid
 QScrollBar::handle:horizontal:hover { background: #5A6275; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QFrame#logbox { background: #141720; border: 1px solid #2A2F3B; border-radius: 12px; }
-QPlainTextEdit#logview { background: #0F1219; border: 1px solid #2A2F3B; border-radius: 10px; color: #C9CED8; font-family: 'Consolas', 'DejaVu Sans Mono'; font-size: 12px; padding: 8px; }
+QPlainTextEdit#logview { background: #0F1219; border: 1px solid #2A2F3B; border-radius: 10px; color: #C9CED8; font-family: 'Consolas', 'DejaVu Sans Mono'; font-size: 11px; padding: 6px; }
 QToolTip { background: #1E222C; color: #F2F2F2; border: 1px solid #3A4050; padding: 4px 8px; }
 """
 
@@ -6367,8 +6367,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             super().__init__()
             self.setAcceptDrops(True)
             self.hot = False
-            self.setMinimumSize(196, 196)
-            self.setMaximumSize(320, 320)
+            self.setMinimumSize(150, 150)
+            self.setMaximumSize(230, 230)
             self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
             self.setCursor(Qt.PointingHandCursor)
             self.setToolTip("اسحب ملف أو فولدر هنا — أو دوس علشان تختار")
@@ -6422,7 +6422,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             p.setBrush(QtGui.QColor("#232834" if self.hot else "#1C2029"))
             p.drawEllipse(QtCore.QPointF(cx, cy), r2, r2)
             # أيقونة موبايل + سهم لتحت
-            w, h = 24, 40
+            w, h = 19, 32
             ph = QtCore.QRectF(cx - w / 2, cy - r2 * 0.70, w, h)
             p.setPen(QtGui.QPen(gold, 3.2))
             p.setBrush(Qt.NoBrush)
@@ -6431,7 +6431,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             p.drawLine(QtCore.QPointF(cx, ph.bottom() - 11), QtCore.QPointF(cx - 6, ph.bottom() - 17))
             p.drawLine(QtCore.QPointF(cx, ph.bottom() - 11), QtCore.QPointF(cx + 6, ph.bottom() - 17))
             f = QtGui.QFont(self.font())
-            f.setPixelSize(max(13, min(18, int(r2 * 0.19))))
+            f.setPixelSize(max(11, min(15, int(r2 * 0.19))))
             f.setBold(True)
             p.setFont(f)
             p.setPen(QtGui.QColor("#F4F4F4"))
@@ -6445,20 +6445,20 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.win = win
             self.iid = None
             self.setObjectName("tile")
-            self.setMinimumHeight(74)
+            self.setMinimumHeight(58)
             lay = QtWidgets.QHBoxLayout(self)
-            lay.setContentsMargins(12, 10, 10, 10)
-            lay.setSpacing(10)
+            lay.setContentsMargins(9, 7, 8, 7)
+            lay.setSpacing(8)
             self.badge = QtWidgets.QLabel()
             self.badge.setObjectName("badge")
-            self.badge.setFixedSize(46, 46)
+            self.badge.setFixedSize(38, 38)
             self.badge.setAlignment(Qt.AlignCenter)
             lay.addWidget(self.badge)
             col = QtWidgets.QVBoxLayout()
             col.setSpacing(4)
             self.name = QtWidgets.QLabel()
             self.name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-            self.name.setStyleSheet("font-weight:700; font-size:13px;")
+            self.name.setStyleSheet("font-weight:700; font-size:12px;")
             self.bar = QtWidgets.QProgressBar()
             self.bar.setTextVisible(False)
             self.bar.setRange(0, 1000)
@@ -6537,9 +6537,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
             self.setObjectName("root")
-            self.setMinimumWidth(440)
+            self.setMinimumWidth(380)
             v = QtWidgets.QVBoxLayout(self)
-            v.setContentsMargins(22, 18, 22, 18)
+            v.setContentsMargins(16, 14, 16, 14)
             v.setSpacing(8)
             h = QtWidgets.QLabel("طلب نقل ملفات")
             h.setObjectName("muted")
@@ -6554,7 +6554,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             ip.setAlignment(Qt.AlignCenter)
             v.addWidget(ip)
             sz = QtWidgets.QLabel("%d %s • %s" % (len(o.files), "ملف" if len(o.files) == 1 else "ملفات", fmt_size(o.total)))
-            sz.setStyleSheet("color:%s; font-size:22px; font-weight:700;" % GOLD)
+            sz.setStyleSheet("color:%s; font-size:18px; font-weight:700;" % GOLD)
             sz.setAlignment(Qt.AlignCenter)
             v.addWidget(sz)
             free = free_space(RECV_DIR)
@@ -6569,7 +6569,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             card = QtWidgets.QFrame()
             card.setObjectName("card")
             cl = QtWidgets.QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
+            cl.setContentsMargins(11, 8, 11, 8)
             for f in o.files[:4]:
                 r = QtWidgets.QHBoxLayout()
                 b = QtWidgets.QLabel(ext_badge(f.n))
@@ -6653,13 +6653,13 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
             self.setObjectName("root")
-            self.setMinimumWidth(420)
-            self.setMaximumWidth(520)
+            self.setMinimumWidth(360)
+            self.setMaximumWidth(460)
             v = QtWidgets.QVBoxLayout(self)
-            v.setContentsMargins(20, 18, 20, 18)
-            v.setSpacing(10)
+            v.setContentsMargins(16, 14, 16, 14)
+            v.setSpacing(8)
             t = QtWidgets.QLabel("«%s» عايز يتربط كدراع لعب (A2R PAD)" % p["name"])
-            t.setStyleSheet("font-size:16px; font-weight:700;")
+            t.setStyleSheet("font-size:13px; font-weight:700;")
             t.setWordWrap(True)
             t.setAlignment(Qt.AlignCenter)
             v.addWidget(t)
@@ -6724,13 +6724,13 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
             self.setObjectName("root")
-            self.setMinimumSize(440, 400)
+            self.setMinimumSize(380, 340)
             self.peer = None
             self.found = {}
             self._res = None
             self._busy = False
             v = QtWidgets.QVBoxLayout(self)
-            v.setContentsMargins(18, 14, 18, 14)
+            v.setContentsMargins(14, 11, 14, 11)
             h = QtWidgets.QLabel("ابعت لمين؟  •  %d %s • %s" % (count, "ملف" if count == 1 else "ملفات", fmt_size(size)))
             h.setObjectName("h2")
             v.addWidget(h)
@@ -6844,21 +6844,31 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.setWindowTitle("A2R PC")
             self.setWindowIcon(icon)
             self.setLayoutDirection(Qt.RightToLeft)
-            self.resize(880, 780)
-            self.setMinimumSize(720, 660)
+            self.resize(680, 560)
+            self.setMinimumSize(560, 480)
+            try:  # الشاشات الصغيرة: النافذة ما تطلعش بره مساحة الشاشة المتاحة
+                scr = QtWidgets.QApplication.primaryScreen()
+                if scr is not None:
+                    ag = scr.availableGeometry()
+                    self.setMinimumSize(min(560, max(420, ag.width() - 24)),
+                                        min(480, max(380, ag.height() - 24)))
+                    self.resize(min(680, max(420, ag.width() - 24)),
+                                min(560, max(380, ag.height() - 24)))
+            except Exception:
+                pass
             self.setAcceptDrops(True)
             self.told = False
             self.quitting = False
             self._last_changed = -1
             self._last_tokens = None
             root = QtWidgets.QVBoxLayout(self)
-            root.setContentsMargins(22, 18, 22, 18)
-            root.setSpacing(14)
+            root.setContentsMargins(14, 12, 14, 12)
+            root.setSpacing(8)
 
             # ---- فوق: الاسم واللوجو + حالة الاتصال
             top = QtWidgets.QHBoxLayout()
             logo = QtWidgets.QLabel()
-            logo.setPixmap(icon.pixmap(56, 56))
+            logo.setPixmap(icon.pixmap(40, 40))
             top.addWidget(logo)
             tcol = QtWidgets.QVBoxLayout()
             tcol.setSpacing(0)
@@ -6873,11 +6883,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pill = QtWidgets.QFrame()
             self.pill.setObjectName("pill")
             pl = QtWidgets.QHBoxLayout(self.pill)
-            pl.setContentsMargins(16, 6, 16, 6)
+            pl.setContentsMargins(12, 4, 12, 4)
             self.pill.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Maximum)
             self.dot = QtWidgets.QLabel("●")
             self.pill_t = QtWidgets.QLabel("")
-            self.pill_t.setStyleSheet("font-size:14px;")
+            self.pill_t.setStyleSheet("font-size:12px;")
             pl.addWidget(self.dot)
             pl.addWidget(self.pill_t)
             top.addWidget(self.pill)
@@ -6887,14 +6897,14 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_box = QtWidgets.QFrame()
             self.upd_box.setObjectName("card")
             ul = QtWidgets.QHBoxLayout(self.upd_box)
-            ul.setContentsMargins(14, 8, 14, 8)
+            ul.setContentsMargins(11, 6, 11, 6)
             self.upd_l = QtWidgets.QLabel("")
             self.upd_l.setWordWrap(True)
             ul.addWidget(self.upd_l, 1)
             self.upd_bar = QtWidgets.QProgressBar()
             self.upd_bar.setTextVisible(False)
             self.upd_bar.setRange(0, 1000)
-            self.upd_bar.setFixedWidth(140)
+            self.upd_bar.setFixedWidth(110)
             self.upd_bar.setVisible(False)
             ul.addWidget(self.upd_bar)
             self.upd_b = QtWidgets.QPushButton("نزّله الآن")
@@ -6909,8 +6919,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             tabs = QtWidgets.QFrame()
             tabs.setObjectName("tabs")
             tl = QtWidgets.QHBoxLayout(tabs)
-            tl.setContentsMargins(8, 8, 8, 8)
-            tl.setSpacing(6)
+            tl.setContentsMargins(5, 5, 5, 5)
+            tl.setSpacing(4)
             self.stack = QtWidgets.QStackedWidget()
             self.group = QtWidgets.QButtonGroup(self)
             for i, name in enumerate(("ابعت للموبايل", "الربط والأجهزة", "الإعدادات", "ملفات التلفونات")):
@@ -6944,7 +6954,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             w = QtWidgets.QWidget()
             v = QtWidgets.QVBoxLayout(w)
             v.setContentsMargins(0, 0, 0, 0)
-            v.setSpacing(12)
+            v.setSpacing(8)
             self.circle = DropCircle()
             self.circle.dropped.connect(self.add_paths)
             self.circle.clicked.connect(self.pick)
@@ -6956,7 +6966,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             pick.setCursor(Qt.PointingHandCursor)
             pick.clicked.connect(self.pick)
             row.addWidget(pick)
-            row.addSpacing(10)
+            row.addSpacing(8)
             self.target = QtWidgets.QComboBox()
             row.addWidget(self.target)
             row.addStretch(1)
@@ -6985,7 +6995,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.tiles_box = QtWidgets.QWidget()
             self.grid = QtWidgets.QGridLayout(self.tiles_box)
             self.grid.setContentsMargins(0, 0, 0, 0)
-            self.grid.setSpacing(10)
+            self.grid.setSpacing(8)
             self.tiles = []
             for i in range(3):  # آخر 3 (زي الشكل)
                 tile = Tile(self)
@@ -7111,8 +7121,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             tv.setContentsMargins(0, 0, 0, 0)
             tv.setSpacing(8)
             self.pf_phones = QtWidgets.QListWidget()
-            self.pf_phones.setMinimumHeight(46)
-            self.pf_phones.setMaximumHeight(150)
+            self.pf_phones.setMinimumHeight(38)
+            self.pf_phones.setMaximumHeight(120)
             self.pf_phones.itemClicked.connect(lambda it: self.pf_phone_clicked(it))
             self.pf_phones.itemDoubleClicked.connect(lambda it: self.pf_phone_clicked(it, force=True))
             self.pf_phones.itemActivated.connect(lambda it: self.pf_phone_clicked(it, force=True))
@@ -7137,9 +7147,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_ask_box = QtWidgets.QFrame()
             self.pf_ask_box.setObjectName("card")
             al = QtWidgets.QHBoxLayout(self.pf_ask_box)
-            al.setContentsMargins(14, 8, 14, 8)
+            al.setContentsMargins(11, 6, 11, 6)
             self.pf_ask_l = QtWidgets.QLabel("وافق من التلفون…")
-            self.pf_ask_l.setStyleSheet("font-size:15px; font-weight:700; color:#F0C35A;")
+            self.pf_ask_l.setStyleSheet("font-size:13px; font-weight:700; color:#F0C35A;")
             al.addWidget(self.pf_ask_l, 1)
             ac = QtWidgets.QPushButton("إلغاء")
             ac.setObjectName("danger")
@@ -7187,14 +7197,14 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pf_filter.textChanged.connect(self._pf_apply_view)
             fr.addWidget(self.pf_filter, 1)
             self.pf_sort = QtWidgets.QComboBox()
-            self.pf_sort.setMinimumWidth(120)
+            self.pf_sort.setMinimumWidth(105)
             self.pf_sort.addItems(["بالاسم", "الحجم ↓", "الأحدث"])
             self.pf_sort.currentIndexChanged.connect(self._pf_apply_view)
             fr.addWidget(self.pf_sort)
             bv.addLayout(fr)
             self.pf_files = QtWidgets.QListWidget()
             self.pf_files.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-            self.pf_files.setMinimumHeight(220)
+            self.pf_files.setMinimumHeight(170)
             self.pf_files.itemDoubleClicked.connect(self.pf_file_double)
             self.pf_files.itemActivated.connect(self.pf_file_double)
             bv.addWidget(self.pf_files, 1)
@@ -7841,11 +7851,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             w = QtWidgets.QWidget()
             v = QtWidgets.QVBoxLayout(w)
             v.setContentsMargins(0, 0, 0, 0)
-            v.setSpacing(12)
+            v.setSpacing(8)
             self.code_card = QtWidgets.QFrame()
             self.code_card.setObjectName("card")
             cl = QtWidgets.QVBoxLayout(self.code_card)
-            cl.setContentsMargins(18, 14, 18, 14)
+            cl.setContentsMargins(14, 10, 14, 10)
             a = QtWidgets.QLabel("كود الربط — اكتبه في A2R Home (تاب الكمبيوتر ← دوّر)")
             a.setObjectName("muted")
             a.setAlignment(Qt.AlignCenter)
@@ -7873,11 +7883,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.pad_card = QtWidgets.QFrame()
             self.pad_card.setObjectName("card")
             pcl = QtWidgets.QVBoxLayout(self.pad_card)
-            pcl.setContentsMargins(18, 14, 18, 14)
+            pcl.setContentsMargins(14, 10, 14, 10)
             pcl.setSpacing(10)
             self.pad_l = QtWidgets.QLabel("دراع A2R PAD: مستني طلب ربط من الموبايل — افتح التطبيق وهو على نفس الواي فاي وهيطلب لوحده.")
             self.pad_l.setWordWrap(True)
-            self.pad_l.setStyleSheet("font-size:15px; font-weight:700;")
+            self.pad_l.setStyleSheet("font-size:13px; font-weight:700;")
             pcl.addWidget(self.pad_l)
             prow = QtWidgets.QHBoxLayout()
             self.pad_rej = QtWidgets.QPushButton("رفض")
@@ -7972,14 +7982,14 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 f = QtWidgets.QFrame()
                 f.setObjectName("card")
                 hl = QtWidgets.QHBoxLayout(f)
-                hl.setContentsMargins(14, 8, 10, 8)
+                hl.setContentsMargins(11, 6, 8, 6)
                 ts = State.seen.get(t)
                 on = ts is not None and now - ts <= 75
                 d = QtWidgets.QLabel("●")
                 d.setStyleSheet("color:%s; font-size:16px;" % ("#4CD08A" if on else "#6B7180"))
                 hl.addWidget(d)
                 n = QtWidgets.QLabel(name)
-                n.setStyleSheet("font-size:14px; font-weight:700;")
+                n.setStyleSheet("font-size:13px; font-weight:700;")
                 hl.addWidget(n)
                 st = QtWidgets.QLabel("متصل دلوقتي" if on else ("آخر مرة " + time.strftime("%d/%m %H:%M", time.localtime(ts)) if ts else "مش متصل دلوقتي"))
                 st.setObjectName("muted")
@@ -8032,11 +8042,11 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             w = QtWidgets.QWidget()
             v = QtWidgets.QVBoxLayout(w)
             v.setContentsMargins(0, 0, 0, 0)
-            v.setSpacing(12)
+            v.setSpacing(8)
             card = QtWidgets.QFrame()
             card.setObjectName("card")
             cl = QtWidgets.QVBoxLayout(card)
-            cl.setContentsMargins(18, 14, 18, 14)
+            cl.setContentsMargins(14, 10, 14, 10)
             cl.setSpacing(12)
             self.auto = QtWidgets.QCheckBox("يشتغل لوحده مع ويندوز (مستخبي جنب الساعة)")
             self.auto.setChecked(startup_get())
@@ -8057,7 +8067,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             chk = QtWidgets.QPushButton("التحقق من وجود تحديث")
             chk.setObjectName("ghost")
             chk.setCursor(Qt.PointingHandCursor)
-            chk.setMinimumWidth(150)
+            chk.setMinimumWidth(125)
             chk.clicked.connect(lambda: threading.Thread(target=Updater.check, daemon=True).start())
             ur.addWidget(chk)
             cl.addLayout(ur)
@@ -8068,7 +8078,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.fw_b = QtWidgets.QPushButton("اسمح في الجدار الناري")
             self.fw_b.setObjectName("ghost")
             self.fw_b.setCursor(Qt.PointingHandCursor)
-            self.fw_b.setMinimumWidth(170)
+            self.fw_b.setMinimumWidth(145)
             self.fw_b.clicked.connect(self.fw_do)
             fr.addWidget(self.fw_b)
             cl.addLayout(fr)
@@ -8095,7 +8105,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             tcard = QtWidgets.QFrame()
             tcard.setObjectName("card")
             tl2 = QtWidgets.QVBoxLayout(tcard)
-            tl2.setContentsMargins(18, 14, 18, 14)
+            tl2.setContentsMargins(14, 10, 14, 10)
             th = QtWidgets.QLabel("الأجهزة اللي بتقبل منها على طول")
             th.setObjectName("h2")
             tl2.addWidget(th)
@@ -8110,13 +8120,13 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             lbox = QtWidgets.QFrame()
             lbox.setObjectName("logbox")
             lb_l = QtWidgets.QVBoxLayout(lbox)
-            lb_l.setContentsMargins(14, 10, 14, 10)
+            lb_l.setContentsMargins(11, 8, 11, 8)
             lb_l.setSpacing(6)
             self.log_view = QtWidgets.QPlainTextEdit()
             self.log_view.setObjectName("logview")
             self.log_view.setReadOnly(True)
-            self.log_view.setMinimumHeight(130)
-            self.log_view.setMaximumHeight(200)
+            self.log_view.setMinimumHeight(100)
+            self.log_view.setMaximumHeight(160)
             self.log_view.setPlainText("\n".join(State.log_lines[-200:]) or "جاهز")
             self.log_l = QtWidgets.QLabel("جاهز")
             self.log_l.setObjectName("muted")
