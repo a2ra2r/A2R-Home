@@ -36474,50 +36474,90 @@ Map<String, String> owrtWhitelistImport(String text) {
   return out;
 }
 
+/// حلقة اكتشاف واجهات البث وقنوات تحكم hostapd (pure).
+/// لوج أحمد 2027-01-01: التطبيق وقت التشغيل طلع ok=0 tot=0، يعني
+/// الاكتشاف القديم (wlan* + hostapd_cli الافتراضي بس) ما لقاش أي
+/// واجهة يأكد عليها على أكسسه، فوقع الكود لإعادة تحميل فصلت الكل.
+/// هنا بندوّر بأكتر من مكان وطريقة: سوكيتات التحكم نفسها في
+/// /var/run/hostapd و/var/run/hostapd-* (و/run)، وواجهات الشبكة
+/// wlan/ath/ra/wl، وواجهات iw. جوه [body] المتغير $H هو أمر
+/// hostapd_cli الجاهز للواجهة دي و$n اسمها، و$tot/$ok عدّادات
+/// و$disc وصف الاكتشاف للسجل (أسماء واجهات ومجلدات بس، من غير
+/// أي ماك أو عنوان). شبكة الضيف بتتخطى دايمًا. لو [requireCli]
+/// غلط، الجسم بيتنفذ حتى لو hostapd_cli مش موجود (لأوامر iw).
+String owrtHostapdLoop(String body, {bool requireCli = true}) {
+  return 'gssid="\$(uci -q get wireless.a2rguest.ssid 2>/dev/null)"; '
+      'cli="\$(command -v hostapd_cli 2>/dev/null)"; [ -n "\$cli" ] || cli=/usr/sbin/hostapd_cli; [ -x "\$cli" ] || cli=""; '
+      'disc="cli=\${cli:-none}"; done_if=" "; tot=0; ok=0; '
+      'a2r_try() { d="\$1"; n="\$2"; '
+      'case "\$done_if" in *" \$n "*) return;; esac; '
+      'if [ -n "\$d" ]; then H="\$cli -p \$d -i \$n"; else H="\$cli -i \$n"; fi; '
+      '${requireCli ? '[ -n "\$cli" ] || return; \$H ping >/dev/null 2>&1 || return; ' : '[ -n "\$cli" ] && \$H ping >/dev/null 2>&1 || H=""; '}'
+      'if [ -n "\$gssid" ]; then '
+      'ss="\$(iwinfo "\$n" info 2>/dev/null | sed -n \'s/.*ESSID: "\\(.*\\)".*/\\1/p\' | head -1)"; '
+      '[ -n "\$ss" ] || ss="\$(iw dev "\$n" info 2>/dev/null | sed -n \'s/^[[:space:]]*ssid //p\' | head -1)"; '
+      '[ "\$ss" = "\$gssid" ] && { disc="\$disc guest:\$n"; done_if="\$done_if\$n "; return; }; fi; '
+      'done_if="\$done_if\$n "; disc="\$disc \${d:-def}:\$n"; tot=\$((tot+1)); '
+      '$body '
+      '}; '
+      'for d in /var/run/hostapd /var/run/hostapd-* /run/hostapd /run/hostapd-*; do [ -d "\$d" ] || continue; '
+      'for sk in "\$d"/*; do [ -S "\$sk" ] || continue; a2r_try "\$d" "\${sk##*/}"; done; done; '
+      'for i in /sys/class/net/wlan* /sys/class/net/ath* /sys/class/net/ra* /sys/class/net/wl*; do '
+      '[ -e "\$i" ] || continue; a2r_try "" "\${i##*/}"; done; '
+      'for n in \$(iw dev 2>/dev/null | sed -n \'s/^[[:space:]]*Interface //p\'); do a2r_try "" "\$n"; done; ';
+}
+
 /// أمر شيل أجهزة من قايمة منع hostapd وقت التشغيل (pure).
 /// الحظر بيضيف الجهاز بـ deny_acl ADD_MAC وده بيفضل عايش في hostapd
 /// حتى لو uci اتغيرت بعد كده — فجهاز اتحظر قبل كده وبعدين دخل
 /// القايمة البيضاء كان بيخرج عند التفعيل رغم إنه فيها (أحمد
-/// 2026-12-20). الشيل هنا لأجهزة القايمة بس، وبعد إعادة التحميل
-/// بمهلة عشان hostapd يكون قام فعلًا.
+/// 2026-12-20). الشيل هنا لأجهزة القايمة بس.
 String owrtDenyClearCmd(Iterable<String> macs) {
   final clean = macs.map(normMac).where((m) => m.length == 17).toSet();
   if (clean.isEmpty) return 'echo A2R_WL_CLEAR 0';
   final per = clean
-      .map((m) => 'hostapd_cli -i "\$n" deny_acl DEL_MAC $m >/dev/null 2>&1; '
-          'hostapd_cli -i "\$n" accept_acl ADD_MAC $m >/dev/null 2>&1;')
+      .map((m) => '[ -n "\$H" ] && { \$H deny_acl DEL_MAC $m >/dev/null 2>&1; '
+          '\$H accept_acl ADD_MAC $m >/dev/null 2>&1; };')
       .join(' ');
-  return 'gssid="\$(uci -q get wireless.a2rguest.ssid)"; '
-      'for i in /sys/class/net/wlan*; do n=\${i##*/}; '
-      'hostapd_cli -i "\$n" ping >/dev/null 2>&1 || continue; '
-      '[ -n "\$gssid" ] && iwinfo "\$n" info 2>/dev/null | grep -Fq "ESSID: \\"\$gssid\\"" && continue; '
-      '$per done; echo A2R_WL_CLEAR ${clean.length}';
+  return '${owrtHostapdLoop(per)}echo "A2R_WL_CLEAR ${clean.length} tot=\$tot disc=\$disc"';
+}
+
+/// فصل أجهزة بعينها لوحدها (pure): اللي متصل ومش في القايمة البيضاء
+/// عند التفعيل، من غير ما حد مسموح يلمس. deauthenticate من hostapd
+/// لو قناة التحكم شغالة، وiw station del على طول كمان، فالفصل
+/// بيحصل حتى لو hostapd_cli مش موجود على الصورة.
+String owrtKickCmd(Iterable<String> macs) {
+  final clean = macs.map(normMac).where((m) => m.length == 17).toSet();
+  if (clean.isEmpty) return 'echo A2R_WL_KICK 0';
+  final per = clean
+      .map((m) => '[ -n "\$H" ] && \$H deauthenticate $m >/dev/null 2>&1; '
+          'iw dev "\$n" station del $m >/dev/null 2>&1 && ok=\$((ok+1));')
+      .join(' ');
+  return '${owrtHostapdLoop(per, requireCli: false)}echo "A2R_WL_KICK ${clean.length} del=\$ok tot=\$tot disc=\$disc"';
 }
 
 /// تطبيق القايمة البيضاء وقت التشغيل من غير إعادة تحميل واي فاي (pure).
 /// إعادة التحميل بتفصل كل المتصلين، والموبايل اللي عنده شبكة الراوتر
 /// الأساسية محفوظة بيلقطها في الفجوة ويفضل عليها وما يرجعش للأكسس،
-/// فيبان كأنه خرج رغم إنه في القايمة (لوج أحمد 2026-12-20: المتصلين
-/// 3 بقوا 1 وموبايله ظهر على شبكة الراوتر). هنا بنضيف المسموحين
-/// لhostapd وهو شغال وبنقلب وضع الفلتر، فالمتصل ما يفصلش أصلًا.
-/// النجاح لازم يتأكد من hostapd نفسه (get macaddr_acl)، وإلا اللي
-/// بينده يرجع لإعادة التحميل القديمة.
+/// فيبان كأنه خرج رغم إنه في القايمة. هنا بنضيف المسموحين لhostapd
+/// وهو شغال وبنقلب وضع الفلتر، فالمتصل المسموح ما يفصلش أصلًا.
+/// النجاح لازم يتأكد من hostapd نفسه (get macaddr_acl). ولو ما
+/// اتأكدش، اللي بينده ما بيرجعش لإعادة تحميل أبدًا (أحمد
+/// 2027-01-01: المسموح بيهم ما يخرجوش) — بيقول صراحة إن المنع
+/// الكامل هيكمل بعد إعادة تشغيل الأكسس.
 String owrtWhitelistRuntimeCmd(bool enable, Iterable<String> macs) {
   final clean = macs.map(normMac).where((m) => m.length == 17).toSet();
   final per = clean
-      .map((m) => 'hostapd_cli -i "\$n" accept_acl ADD_MAC $m >/dev/null 2>&1; '
-          'hostapd_cli -i "\$n" deny_acl DEL_MAC $m >/dev/null 2>&1;')
+      .map((m) => '\$H accept_acl ADD_MAC $m >/dev/null 2>&1; '
+          '\$H deny_acl DEL_MAC $m >/dev/null 2>&1;')
       .join(' ');
-  return 'ok=0; tot=0; gssid="\$(uci -q get wireless.a2rguest.ssid)"; '
-      'for i in /sys/class/net/wlan*; do n=\${i##*/}; '
-      'hostapd_cli -i "\$n" ping >/dev/null 2>&1 || continue; '
-      '[ -n "\$gssid" ] && iwinfo "\$n" info 2>/dev/null | grep -Fq "ESSID: \\"\$gssid\\"" && continue; '
-      'tot=\$((tot+1)); '
-      '${enable ? '$per ' : 'hostapd_cli -i "\$n" accept_acl CLEAR >/dev/null 2>&1; hostapd_cli -i "\$n" deny_acl CLEAR >/dev/null 2>&1; '}'
-      'hostapd_cli -i "\$n" set macaddr_acl ${enable ? 1 : 0} >/dev/null 2>&1; '
-      'v=\$(hostapd_cli -i "\$n" get macaddr_acl 2>/dev/null); '
-      '[ "\$v" = "${enable ? 1 : 0}" ] && ok=\$((ok+1)); done; '
-      'echo "A2R_WL_RT ok=\$ok tot=\$tot"';
+  final body = enable
+      ? '$per \$H set macaddr_acl 1 >/dev/null 2>&1; '
+          'v=\$(\$H get macaddr_acl 2>/dev/null); [ "\$v" = "1" ] && ok=\$((ok+1));'
+      : '\$H accept_acl CLEAR >/dev/null 2>&1; \$H deny_acl CLEAR >/dev/null 2>&1; '
+          '\$H set macaddr_acl 0 >/dev/null 2>&1; '
+          'v=\$(\$H get macaddr_acl 2>/dev/null); [ "\$v" = "0" ] && ok=\$((ok+1));';
+  return '${owrtHostapdLoop(body)}echo "A2R_WL_RT ok=\$ok tot=\$tot disc=\$disc"';
 }
 
 /// سكربت إعادة تحميل الواي فاي (pure) — بعد تغيير وضع الفلتر كله.
@@ -38107,7 +38147,7 @@ class OwrtAp {
       }
       var readOk = false;
       for (var i = 0; i < 5 && !readOk; i++) {
-        await Future.delayed(Duration(seconds: i == 0 ? 7 : 4));
+        await Future.delayed(Duration(seconds: i == 0 ? 2 : 4));
         try {
           await read();
           readOk = true;
@@ -38276,24 +38316,39 @@ class OwrtAp {
       if (run.code != 0 || !run.out.contains('A2R_UCI_OK')) {
         return (ok: false, msg: '${cfg.name} رفض كتابة القايمة البيضاء (كود ${run.code}) — ابعتلي السجل');
       }
-      // التطبيق وقت التشغيل الأول من غير فصل المتصلين، وإعادة تحميل
-      // الواي فاي احتياطي بس لو hostapd ما أكدش وضع الفلتر الجديد.
+      // التطبيق وقت التشغيل من غير فصل المتصلين المسموحين. ولو ما
+      // اتأكدش من hostapd، مفيش إعادة تحميل واي فاي أبدًا (أحمد
+      // 2027-01-01) — إعادة التحميل فصلت المسموحين كلهم ومنهم
+      // موبايله، والشبكة مخفية فما رجعش. اللي مش في القايمة
+      // ومتصل بيتفصل لوحده بس، والمنع الكامل بيكمل بعد إعادة
+      // تشغيل الأكسس، والرسالة بتقول كده صراحة.
       var runtimeOk = false;
+      var partial = false;
+      var kicked = 0;
       try {
         final rt = await _exec('/bin/sh', ['-c', owrtWhitelistRuntimeCmd(enable, plan.macs)]);
         final m = RegExp(r'A2R_WL_RT ok=(\d+) tot=(\d+)').firstMatch(rt.out);
         runtimeOk = m != null && m.group(2) != '0' && m.group(1) == m.group(2);
-        AppLog.add('AP', '${cfg.name} whitelist تطبيق وقت التشغيل: ${rt.out.trim()} → ${runtimeOk ? 'تمام من غير فصل' : 'ما اتأكدش، إعادة تحميل'}');
+        AppLog.add('AP', '${cfg.name} whitelist تطبيق وقت التشغيل: ${rt.out.trim()} → ${runtimeOk ? 'تمام من غير فصل' : 'ما اتأكدش — من غير إعادة تحميل، المسموحين يفضلوا متصلين'}');
       } catch (e) {
-        AppLog.add('AP', '${cfg.name} whitelist تطبيق وقت التشغيل ✗ ${_clean(e)} — إعادة تحميل');
+        AppLog.add('AP', '${cfg.name} whitelist تطبيق وقت التشغيل ✗ ${_clean(e)} — من غير إعادة تحميل');
       }
       if (!runtimeOk) {
-        await _writeFile('/tmp/a2r-block.log', '');
-        await _writeFile('/tmp/a2r-wl-reload.sh',
-            owrtWifiReloadScript(enable ? plan.macs : previousList.keys));
-        final started = await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-wl-reload.sh')]);
-        if (!started.out.contains('A2R_STARTED')) {
-          return (ok: false, msg: 'اتكتبت القايمة البيضاء على ${cfg.name} بس إعادة تحميل الواي فاي مبدأتش — ابعتلي السجل');
+        partial = true;
+        if (enable) {
+          final outsiders = connectedBefore.keys
+              .where((m) => !plan.macs.contains(m) && m != phoneCurrent)
+              .toList();
+          if (outsiders.isNotEmpty) {
+            try {
+              final k = await _exec('/bin/sh', ['-c', owrtKickCmd(outsiders)]);
+              final km = RegExp(r'A2R_WL_KICK (\d+) del=(\d+)').firstMatch(k.out);
+              kicked = km == null ? 0 : (int.tryParse(km.group(2)!) ?? 0);
+              AppLog.add('AP', '${cfg.name} whitelist فصل اللي مش في القايمة لوحدهم: ${k.out.trim()}');
+            } catch (e) {
+              AppLog.add('AP', '${cfg.name} whitelist فصل اللي مش في القايمة ✗ ${_clean(e)}');
+            }
+          }
         }
       }
       var readOk = false;
@@ -38363,6 +38418,11 @@ class OwrtAp {
             final names = gone.map((e) => e.value.isNotEmpty ? e.value : 'جهاز').join('، ');
             return (ok: false, msg: 'القايمة البيضاء اتفعّلت على ${cfg.name} بس $names كان متصل ومختار وما رجعش بعد التفعيل رغم شيل أي حظر قديم عنه — ممكن ماكه بيتغيّر كل اتصال (عشوائي) أو راح لشبكة الراوتر الأساسية، ثبّت ماكه من إعدادات الواي فاي على شبكة الأكسس وبعدين ضيف المتصلين دلوقتي');
           }
+        }
+        if (partial) {
+          return (ok: true, msg: enable
+              ? 'القائمة البيضاء اتحفظت على ${cfg.name} والمسموح بيهم فضلوا متصلين وما حدش فيهم خرج، بس التطبيق الفوري على البث ما اتأكدش من الأكسس${kicked > 0 ? ' — واللي كان متصل ومش في القائمة اتفصل لوحده' : ''}. المنع الكامل هيكمل بعد إعادة تشغيل الأكسس، وابعتلي السجل عشان نعرف قناة التحكم عنده.'
+              : 'اتحفظ إيقاف القائمة البيضاء على ${cfg.name} ومفيش حد اتفصل، بس التطبيق الفوري على البث ما اتأكدش من الأكسس — الإيقاف الكامل هيكمل بعد إعادة تشغيل الأكسس، والقائمة نفسها محفوظة زي ما هي.');
         }
         return (ok: true, msg: enable
             ? 'تم تفعيل القائمة البيضاء على ${cfg.name} ✓، ولا يُسمح بالاتصال إلا لـ ${plan.macs.length} جهاز (تم التحقق، والقائمة محفوظة وتبقى بعد إعادة التشغيل)${denyBefore > 0 ? ' — وتمت إزالة حظر قديم عن $denyBefore جهاز من القائمة حتى لا يخرج' : ''}'
@@ -38457,14 +38517,13 @@ class OwrtAp {
         final rt = await _exec('/bin/sh', ['-c', owrtWhitelistRuntimeCmd(false, const [])]);
         final m = RegExp(r'A2R_WL_RT ok=(\d+) tot=(\d+)').firstMatch(rt.out);
         runtimeOk = m != null && m.group(2) != '0' && m.group(1) == m.group(2);
-      } catch (_) {}
-      if (!runtimeOk) {
-        await _writeFile('/tmp/a2r-block-reload.sh', owrtWifiReloadScript(const []));
-        await _exec('/bin/sh', ['-c', owrtDetachCmd('/tmp/a2r-block-reload.sh')]);
+        AppLog.add('AP', '${cfg.name} إلغاء وضع الحظر تطبيق وقت التشغيل: ${rt.out.trim()} → ${runtimeOk ? 'تمام من غير فصل' : 'ما اتأكدش — من غير إعادة تحميل'}');
+      } catch (e) {
+        AppLog.add('AP', '${cfg.name} إلغاء وضع الحظر تطبيق وقت التشغيل ✗ ${_clean(e)} — من غير إعادة تحميل');
       }
       var readOk = false;
       for (var i = 0; i < 4 && !readOk; i++) {
-        await Future.delayed(Duration(seconds: runtimeOk ? 1 : (i == 0 ? 6 : 4)));
+        await Future.delayed(Duration(seconds: i == 0 ? 1 : 4));
         try {
           await read();
           readOk = true;
@@ -38473,9 +38532,10 @@ class OwrtAp {
       if (!readOk) return (ok: false, msg: 'اتبعت إلغاء الحظر لـ${cfg.name} — دوس اقرا بعد ثواني للتأكد');
       await Store.p.setBool('ap_wl_on_${cfg.id}', false);
       final open = ifaces.every((f) => f.macfilter.isEmpty || f.macfilter == 'none');
-      return open
+      if (!open) return (ok: false, msg: 'لسه في واجهة على ${cfg.name} عليها فلتر — دوس اقرا وجرّب تاني');
+      return runtimeOk
           ? (ok: true, msg: 'رجع ${cfg.name} لوضع «الكل مسموح» ✓ واتلغت قايمة الحظر النشطة')
-          : (ok: false, msg: 'لسه في واجهة على ${cfg.name} عليها فلتر — دوس اقرا وجرّب تاني');
+          : (ok: true, msg: 'اتحفظ إلغاء وضع الحظر على ${cfg.name} ومفيش حد اتفصل، بس التطبيق الفوري على البث ما اتأكدش — الإلغاء الكامل هيكمل بعد إعادة تشغيل الأكسس.');
     } catch (e) {
       return (ok: false, msg: '${cfg.name} مردّش: ${_clean(e)}');
     }
