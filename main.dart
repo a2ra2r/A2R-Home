@@ -1657,7 +1657,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
 
   Future<void> scan({bool silentNotify = false}) async {
     if (scanning) return;
-    net ??= await readPhoneNet();
+    net = await readPhoneNet();
     final prefix = net!.prefix;
     if (prefix.isEmpty) {
       if (mounted) toast(context, 'الموبايل مش متوصل بواي فاي');
@@ -2551,8 +2551,10 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         toast(context, 'القايمة البيضاء من التطبيق شغالة على أكسس OpenWrt بس');
         return;
       }
-      // زي صفحة الأكسس بالظبط: ماك موبايلي الحالي وعنوانه بيتبعتوا،
+      // زي صفحة الأكسس بالظبط: عنوان الموبايل بيتجدد طازة قبل
+      // التفعيل (أي تلفون ممكن يكون اتنقل بين الشبكات)،
       // وapplyWhitelist بيقرا الأكسس طازة وبيتحقق من الماك الحالي فعلًا
+      net = await readPhoneNet();
       final myIp = net?.ip ?? '';
       final myMacs = {
         for (final m in {...myMacsFrom(myIp, hosts.values.toList(), const []), ...DevAlias.me})
@@ -38239,15 +38241,24 @@ class OwrtAp {
         // القايمة برضو، وإلا هيخرج رغم إنه مختار
         if (!skipAliasExpand && DevAlias.expand([c.mac]).any(sel.contains)) sel.add(normMac(c.mac));
       }
-      // ماك موبايل أحمد الحالي فعلًا: من عنوانه في قراية الأكسس الطازة
-      // الأول، وبعدين اللي الشاشة عارفاه — ماك قديم في القايمة مش حماية
-      if (currentIp.isNotEmpty) {
+      // ماك الموبايل الحالي فعلًا لأي تلفون: عنوانه بيتجدد طازة هنا
+      // قبل التفعيل مهما الشاشة بعتت عنوان قديم (الصفحة ممكن تتفتح
+      // على شبكة وبعدين التلفون يتصل بالأكسس فيتغيّر عنوانه)،
+      // والتطابق بالعنوان الطازة في قراية الأكسس يقين: يتعلم الماك
+      // ويحفظه. ماك قديم في القايمة مش حماية، والتخمين ممنوع.
+      final freshIp = (await readPhoneNet()).ip ?? '';
+      final ipNow = freshIp.isNotEmpty ? freshIp : currentIp;
+      if (ipNow.isNotEmpty) {
         final byIp = clients
-            .where((c) => c.page != 'lan' && c.ip == currentIp && normMac(c.mac).length == 17)
+            .where((c) => c.page != 'lan' && c.ip == ipNow && normMac(c.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(c.mac)))
             .map((c) => normMac(c.mac))
             .firstOrNull;
-        if (byIp != null) phoneCurrent = byIp;
+        if (byIp != null) {
+          phoneCurrent = byIp;
+          await DevAlias.addMe(byIp);
+        }
       }
+      AppLog.add('AP', '${cfg.name} whitelist قبل التفعيل: متصلين=${connectedBefore.length} موبايلي اتعرف=${phoneCurrent.length == 17}');
       final mineKnown = {...myMacs, ...DevAlias.me}.map(normMac).where((m) => m.length == 17).toSet();
       if (phoneCurrent.length != 17) {
         phoneCurrent = connectedBefore.keys.where(mineKnown.contains).firstOrNull ?? '';
@@ -38264,9 +38275,12 @@ class OwrtAp {
       macs = sel.toList();
     }
     // موبايل أحمد مرة واحدة بالماك الحالي فعلًا — القديم ما يرجعش للأكسس
+    // تنضيف تكرار موبايلي بهويته المتأكدة بس (المتعلمة + الحالي):
+    // ماك جاي من شاشة بعنوان قديم ممكن يكون جهاز تاني، وأي ماك
+    // ينضاف للقايمة لازم يتطبق عليه السماح فعلًا وما يضيعش هنا.
     final cleanMacs = enable
         ? owrtWhitelistDedupe({for (final m in macs) m: ''},
-                myMacs: {...myMacs, ...DevAlias.me, phoneCurrent},
+                myMacs: {...DevAlias.me, phoneCurrent},
                 currentMac: phoneCurrent,
                 groups: DevAlias.groups,
                 connectedMacs: {for (final c in clients) if (c.page != 'lan') c.mac})
@@ -38475,9 +38489,20 @@ class OwrtAp {
   /// حفظ القايمة بس من غير تفعيل (تعديل من جوه القايمة وهي مش
   /// مفعّلة): محفوظة في التطبيق وملفها على الأكسس، والتفعيل لوحده.
   Future<({bool ok, String msg})> saveWhitelistOnly(Map<String, String> list, {String? currentMac}) async {
+    // عنوان الموبايل طازة قبل الحفظ برضو: تطابقه مع متصل يقين
+    // ويتعلم ماكه، فتنضيف التكرار ما يشيلش ماك مضاف بالغلط.
+    final freshIp = (await readPhoneNet()).ip ?? '';
+    String? freshMac;
+    if (freshIp.isNotEmpty) {
+      freshMac = clients
+          .where((c) => c.page != 'lan' && c.ip == freshIp && normMac(c.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(c.mac)))
+          .map((c) => normMac(c.mac))
+          .firstOrNull;
+      if (freshMac != null) await DevAlias.addMe(freshMac);
+    }
     list = owrtWhitelistDedupe(list,
         myMacs: DevAlias.me,
-        currentMac: currentMac ?? clients.where((c) => DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
+        currentMac: freshMac ?? currentMac ?? clients.where((c) => DevAlias.me.contains(c.mac)).map((c) => c.mac).firstOrNull,
         groups: DevAlias.groups,
         connectedMacs: {for (final c in clients) if (c.page != 'lan') c.mac});
     try {
@@ -39653,7 +39678,7 @@ class _TotoPageState extends State<TotoPage> {
   }
 
   Future<void> _scan() => _run('بدوّر على الأكسس في الشبكة…', () async {
-        net ??= await readPhoneNet();
+        await _refreshPhoneNet();
         final extra = [for (final h in widget.hosts) if (RegExp(r'toto|zioncom', caseSensitive: false).hasMatch(h.vendor + h.name)) h.ip];
         final otherIps = {for (final a in ApStore.list) if (a.id != cfg.id && a.ip.isNotEmpty) a.ip, if (Store.routerIp != null) Store.routerIp!};
         final f = (await scanForToto(net!.prefix, extra: extra)).where((c) => !otherIps.contains(c)).toList();
@@ -39742,10 +39767,35 @@ class _TotoPageState extends State<TotoPage> {
     });
   }
 
+  /// عنوان الموبايل الحالي طازة (أي تلفون): الصفحة ممكن تتفتح وهو
+  /// على شبكة وبعدين يتصل بالأكسس فيتغيّر عنوانه — المقارنة بالعنوان
+  /// القديم كانت بتخلي التطبيق ما يعرفش ماك موبايله ويرفض التفعيل.
+  Future<void> _refreshPhoneNet() async {
+    net = await readPhoneNet();
+  }
+
+  /// لو عنوان الموبايل الطازة طابق متصل على الأكسس، ده موبايلي
+  /// يقينًا: يتعلم ماكه ويحفظه، فالمرة الجاية يعرفه حتى لو العنوان
+  /// اتغيّر. السجل بالعدد وهل اتعرف بس، من غير أسماء ولا ماكات.
+  Future<void> _learnMeFromClients() async {
+    final myIp = net?.ip ?? '';
+    String? found;
+    for (final c in clients) {
+      if (c.page != 'lan' && myIp.isNotEmpty && c.ip == myIp && normMac(c.mac).length == 17 && !TotoStore.knownApMacs.contains(normMac(c.mac))) {
+        found = normMac(c.mac);
+        break;
+      }
+    }
+    if (found != null) await DevAlias.addMe(found);
+    AppLog.add('AP', 'قراية الأكسس: متصلين=${clients.length} موبايلي اتعرف=${found != null || clients.any((c) => DevAlias.me.contains(normMac(c.mac)))}');
+  }
+
   Future<void> _read() async {
+    await _refreshPhoneNet();
     if (owrt != null) {
       await owrt!.read();
       clients = owrt!.clients;
+      await _learnMeFromClients();
       if (!nameFocus.hasFocus) nameC.text = ApStore.byId(cfg.id)?.name ?? cfg.name;
       info = [
         MapEntry('النوع', 'OpenWrt'),
@@ -39784,6 +39834,7 @@ class _TotoPageState extends State<TotoPage> {
     final aclPage = _acl?.page;
     final res = totoClientsFromPages({for (final e in d.pages.entries) if (e.key != aclPage) e.key: e.value}, selfMacs: TotoStore.knownApMacs, infraMacs: infra);
     clients = totoDedupeClients(res.clients, DevAlias.groupsWithMe);
+    await _learnMeFromClients();
     TotoStore.macs = {for (final c in res.clients) c.mac};
     if (res.stationPages.isNotEmpty) TotoStore.clientPages = res.stationPages;
     TotoStore.clientNames = {for (final c in clients) if (totoGoodName(c.name)) c.mac: c.name};
@@ -40681,6 +40732,10 @@ class _TotoPageState extends State<TotoPage> {
   /// حذف جهاز من جوه القايمة نفسها (فعل صريح + تأكيد)
   Future<void> _whitelistRemove(String mac, String name) async {
     if (owrt == null) return;
+    await _run('بقرا المتصلين دلوقتي…', () async {
+      await _read();
+    });
+    if (!mounted) return;
     final meNow = _phoneMacNow();
     if (meNow != null && normMac(mac) == meNow) {
       toast(context, 'ده موبايلك الحالي — لو شيلته من القايمة هتتقفل برا الأكسس. مش هعملها.');
@@ -40851,7 +40906,11 @@ class _TotoPageState extends State<TotoPage> {
 
   /// إضافة موبايلي الحالي (ولو بماك عشوائي جديد) للقايمة
   Future<void> _whitelistAddMe() async {
-    if (owrt == null || _myMacsWl.isEmpty) return;
+    if (owrt == null) return;
+    await _run('بقرا المتصلين دلوقتي…', () async {
+      await _read();
+    });
+    if (!mounted) return;
     // موبايلي بالماك اللي واصل بيه دلوقتي بس — مش كل ماكاته القديمة
     final me = _phoneMacNow();
     if (me == null) {
