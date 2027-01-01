@@ -14,9 +14,9 @@
   (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
 - ملفات التلفونات (تاب رابع، PF1): الكمبيوتر يتصفح ملفات أي تلفون عليه Home (47812) أو Link (47810) بعد موافقة
   من التلفون أول مرة (التوكن محفوظ في pf.json)، وينسخ منها لـ Downloads\\A2R بيكمل من مكانه لو اتقطع.
-- التحديث بينزّل لوحده في الخلفية في فولدر التنزيلات أول ما يلاقي نسخة جديدة، والتركيب بدوسة «ركّبه» بس.
+- التحديث بينزّل لوحده في الخلفية في فولدر التنزيلات أول ما يلاقي نسخة جديدة، ولا يُثبَّت إلا بالضغط على «ثبّت التحديث».
 
-مكتبات: stdlib + mss + Pillow + PySide6 (كلهم بيتجمعوا جوه الـ exe) + vgamepad اختياري لدراع اللعب.
+مكتبات: stdlib + mss + PySide6 (بيتجمعوا جوه الـ exe؛ صورة الشاشة بتتصغّر وتتحفظ JPEG بـ QtGui نفسه، من غير Pillow) + vgamepad اختياري لدراع اللعب.
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
   والكمبيوتر بيعرّف دراع Xbox افتراضي (ViGEmBus) تشوفه بيس — لحد أربعة لعيبة (أربع
   موبايلات) في نفس الوقت كل واحد دراع لوحده وخانة لاعب 1-4، واهتزاز اللعبة بيرجع
@@ -1124,6 +1124,44 @@ def frame_key(raw, cursor):
     return "%08x" % (zlib.crc32(bytes(raw[::61])) ^ (hash(cursor) & 0xFFFFFFFF))
 
 
+def encode_frame_jpeg(bgra, src_w, src_h, width, quality, cursor=None):
+    """بيانات BGRA من mss → (JPEG, العرض, الارتفاع) بـ QtGui الموجود أصلًا مع الواجهة،
+    بدل Pillow (اللي كانت بتتجمع جوه الـ exe على الفاضي). نفس السلوك القديم بالظبط:
+    العرض المطلوب محصور بين 320 وعرض الشاشة، الارتفاع بنفس النسبة (تقريب لتحت)،
+    الجودة محصورة 20..95، والمؤشر مثلث أبيض بإطار أسود لو cursor=(cx, cy)
+    بإحداثيات الشاشة الأصلية. Format_RGB32 على أجهزة little-endian ترتيبه في
+    الذاكرة BGRA زي mss، وبايت X بيتم تجاهله زي ما Pillow BGRX كان بيعمل."""
+    from PySide6 import QtCore, QtGui
+    # copy() علشان رسم المؤشر ما يعدّلش بفر mss الأصلي
+    img = QtGui.QImage(bytes(bgra), src_w, src_h, src_w * 4, QtGui.QImage.Format_RGB32).copy()
+    if img.isNull():
+        raise RuntimeError("تعذر تجهيز صورة الشاشة")
+    width = max(320, min(int(width), img.width()))
+    if width < img.width():
+        img = img.scaled(width, max(1, int(img.height() * width / img.width())),
+                         QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+    if cursor is not None:
+        sx = img.width() / float(src_w)
+        px, py = cursor[0] * sx, cursor[1] * sx
+        r = max(5, img.width() // 200)
+        painter = QtGui.QPainter(img)
+        try:
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 1))
+            painter.setBrush(QtGui.QColor(255, 255, 255))
+            painter.drawPolygon([QtCore.QPointF(px, py), QtCore.QPointF(px, py + 3 * r),
+                                 QtCore.QPointF(px + 2 * r, py + 2 * r)])
+        finally:
+            painter.end()
+    buf = QtCore.QBuffer()
+    buf.open(QtCore.QIODevice.WriteOnly)
+    try:
+        if not img.save(buf, "JPEG", max(20, min(95, int(quality)))):
+            raise RuntimeError("تعذر حفظ صورة الشاشة بصيغة JPEG (إضافة Qt الخاصة بها غير متاحة)")
+        return bytes(buf.data()), img.width(), img.height()
+    finally:
+        buf.close()
+
+
 class Grabber:
     """تصوير الشاشة من thread واحد ثابت بنفس أداة mss (mss على ويندوز لازم يتصوّر من نفس الـ thread اللي فتحه)
     بدل ما نفتح أداة جديدة مع كل صورة."""
@@ -1197,7 +1235,6 @@ class Grabber:
             return [{"i": 1, "x": x0, "y": y0, "w": w, "h": h, "primary": True}]
 
     def _grab_w(self, width, quality, m, draw_cursor, last):
-        from PIL import Image, ImageDraw
         mon = pick_monitor(self._monitors_w(), m)
         try:
             raw = self._get().grab({"left": mon["x"], "top": mon["y"], "width": mon["w"], "height": mon["h"]})
@@ -1214,19 +1251,9 @@ class Grabber:
         key = frame_key(raw.bgra, (cx, cy, bool(draw_cursor), int(width), int(quality), mon["i"]))
         if last and last == key:
             return None, mon["w"], mon["h"], 0, 0, key, cur, mon["i"]
-        img = Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1)
-        width = max(320, min(int(width), img.width))
-        if width < img.width:
-            img = img.resize((width, max(1, int(img.height * width / img.width))), Image.BILINEAR, reducing_gap=2.0)
-        if draw_cursor and inside_:
-            sx = img.width / float(raw.size[0])
-            px, py = cx * sx, cy * sx
-            d = ImageDraw.Draw(img)
-            r = max(5, img.width // 200)
-            d.polygon([(px, py), (px, py + 3 * r), (px + 2 * r, py + 2 * r)], fill=(255, 255, 255), outline=(0, 0, 0))
-        b = io.BytesIO()
-        img.save(b, "JPEG", quality=max(20, min(95, int(quality))))
-        return b.getvalue(), mon["w"], mon["h"], img.width, img.height, key, cur, mon["i"]
+        jpeg, iw, ih = encode_frame_jpeg(raw.bgra, raw.size[0], raw.size[1], width, quality,
+                                         (cx, cy) if draw_cursor and inside_ else None)
+        return jpeg, mon["w"], mon["h"], iw, ih, key, cur, mon["i"]
 
     def grab(self, width=1280, quality=60, m=None, draw_cursor=True, last=None):
         """بيرجع (jpeg أو None لو زي اللي قبلها, شاشة w, h, صورة w, h, key, مكان الماوس 0..1 أو None, رقم الشاشة)"""
@@ -5174,6 +5201,7 @@ def local_ips():
 
 USAGE_KEEP_DAYS = 62
 USAGE_EVERY_S = 180
+USAGE_FRESH_S = 60  # طلب الاستهلاك بياخد عيّنة جديدة لو آخر عيّنة ناجحة أقدم من كده
 _VIRTUAL = re.compile(r"hyper-v|virtual|vmware|vbox|virtualbox|loopback|tap-|tap |wintun|wireguard|vethernet|pseudo|wan miniport|bluetooth|teredo|isatap|npcap|kernel debug", re.I)
 _DNS_SKIP = re.compile(r"(\.in-addr\.arpa|\.ip6\.arpa|\.local|\.lan|\.home|\.localdomain|^localhost|^wpad|^isatap)\.?$", re.I)
 _HOST_OK = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
@@ -5388,7 +5416,7 @@ def history_sites(rows, browser, max_url=500):
     return out
 
 
-def usage_report(st, days, sites, now_ms, name):
+def usage_report(st, days, sites, now_ms, name, err=""):
     """الرد اللي A2R Home بياخده (نفس شكل A2R Link)"""
     keys = sorted(st.get("days", {}))[-max(1, days):]
     darr, adapters, dns = [], [], []
@@ -5407,17 +5435,25 @@ def usage_report(st, days, sites, now_ms, name):
         darr.append({"d": k, "w": w, "m": m, "appsM": False})
         for h, e in (d.get("dns") or {}).items():
             dns.append({"d": k, "h": h, "t": e[0], "e": e[1], "n": e[2]})
-    return {"a2r": "pc", "v": VERSION, "id": "pc-" + re.sub(r"[^a-z0-9]", "", name.lower())[:20], "name": name,
-            "model": "Windows", "now": now_ms, "kind": "pc",
-            "perm": {"usage": True, "access": True, "history": bool(sites is not None)},
-            "days": darr, "apps": [], "adapters": adapters, "dns": dns, "sites": sites or []}
+    out = {"a2r": "pc", "v": VERSION, "id": "pc-" + re.sub(r"[^a-z0-9]", "", name.lower())[:20], "name": name,
+           "model": "Windows", "now": now_ms, "kind": "pc",
+           "perm": {"usage": True, "access": True, "history": bool(sites is not None)},
+           "days": darr, "apps": [], "adapters": adapters, "dns": dns, "sites": sites or [],
+           "usage_at": int(st.get("t") or 0)}  # وقت آخر عيّنة عدّادات ناجحة (ms)
+    if err:  # سبب واضح بدل أصفار صامتة لو قراءة العدّادات فشلت
+        out["usage_err"] = err
+    return out
 
 
 class Usage:
     lock = threading.Lock()
+    sample_lock = threading.Lock()  # عيّنة واحدة في المرة: عيّنتين مع بعض ممكن يتطبقوا بترتيب معكوس ويبوّظوا الفرق
     file = None
     st = None
     last_err = ""
+    last_try = 0.0   # آخر محاولة قراءة عدّادات
+    last_ok = 0.0    # آخر قراءة عدّادات ناجحة
+    _logged_err = ""  # علشان نفس السبب ما يتكتبش في السجل كل مرة
 
     @classmethod
     def load(cls):
@@ -5429,6 +5465,10 @@ class Usage:
                 cls.st = {}
         except Exception:
             cls.st = {}
+        try:
+            cls.last_ok = float(cls.st.get("t") or 0) / 1000.0
+        except (TypeError, ValueError):
+            cls.last_ok = 0.0
 
     @classmethod
     def save(cls):
@@ -5442,22 +5482,41 @@ class Usage:
             pass
 
     @classmethod
-    def sample(cls):
+    def _fail(cls, err):
+        cls.last_err = err
+        if err != cls._logged_err:  # نفس السبب مرة واحدة في السجل، مش كل عيّنة
+            cls._logged_err = err
+            log("استهلاك الشبكة: " + err)
+        return False
+
+    @classmethod
+    def sample(cls, if_stale=False):
+        """عيّنة عدّادات جديدة. if_stale: بس لو آخر نجاح قديم ومفيش محاولة قريبة
+        (طلب الاستهلاك). بيرجع True لو العدّادات اتقرت فعلًا."""
         if not IS_WIN:
-            return
-        try:
-            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS_USAGE],
-                               capture_output=True, timeout=60, creationflags=0x08000000)
-            ads, hosts = parse_ps_usage(decode_console(r.stdout))
-            if not ads and not hosts:
-                cls.last_err = "powershell: no data"
-                return
-            with cls.lock:
-                usage_apply(cls.st, ads, hosts, time.time())
-                cls.save()
-            cls.last_err = ""
-        except Exception as e:
-            cls.last_err = str(e)[:200]
+            return False
+        with cls.sample_lock:
+            now = time.time()
+            if if_stale and (now - cls.last_ok <= USAGE_FRESH_S or now - cls.last_try <= USAGE_FRESH_S):
+                return now - cls.last_ok <= USAGE_FRESH_S
+            cls.last_try = now
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS_USAGE],
+                                   capture_output=True, timeout=60, creationflags=0x08000000)
+                ads, hosts = parse_ps_usage(decode_console(r.stdout))
+                if not ads:
+                    detail = re.sub(r"\s+", " ", decode_console(r.stderr or b"")).strip()[:160]
+                    return cls._fail("تعذر قراءة عدّادات بطاقات الشبكة" +
+                                     (": " + detail if detail else " (لم تُرجع أي بطاقة شبكة)"))
+                with cls.lock:
+                    usage_apply(cls.st, ads, hosts, time.time())
+                    cls.save()
+                cls.last_ok = time.time()
+                cls.last_err = ""
+                cls._logged_err = ""
+                return True
+            except Exception as e:
+                return cls._fail("تعذر قراءة عدّادات بطاقات الشبكة: %s" % str(e)[:160])
 
     @classmethod
     def loop(cls):
@@ -5471,6 +5530,8 @@ class Usage:
     def report(cls, days, since_ms):
         if cls.st is None:
             cls.load()
+        # عيّنة حديثة قبل الرد لو آخر واحدة قديمة، بدل ما نرد بأرقام من 3 دقايق فاتوا
+        cls.sample(if_stale=True)
         share_hist = bool(load_settings().get("share_browser_history", True))
         sites = []
         la = os.environ.get("LOCALAPPDATA") or ""
@@ -5483,7 +5544,8 @@ class Usage:
             sites.sort(key=lambda s: s["t"])
         with cls.lock:
             st = json.loads(json.dumps(cls.st))
-        return usage_report(st, days, sites[-6000:] if ok else None, int(time.time() * 1000), socket.gethostname())
+        return usage_report(st, days, sites[-6000:] if ok else None, int(time.time() * 1000), socket.gethostname(),
+                            err=cls.last_err)
 
 
 # ---------------------------------------------------------------- الجدار الناري + التشغيل مع ويندوز (v1.3)
@@ -5818,8 +5880,8 @@ def update_mark_started():
             os.makedirs(UPDATE_DIR, exist_ok=True)
             with open(UPDATE_OK, "w", encoding="utf-8") as f:
                 f.write(VERSION)
-            State.toasts.put(("اتحدّث ✓", "A2R PC بقى v" + VERSION))
-            log("التحديث لـ v%s نجح ✓" % VERSION)
+            State.toasts.put(("اكتمل التحديث ✓", "أصبح A2R PC بالإصدار v" + VERSION))
+            log("نجح التحديث إلى v%s ✓" % VERSION)
         os.remove(UPDATE_PENDING)
     except Exception:
         pass
@@ -5850,7 +5912,7 @@ class Updater:
                 return cls.avail
             prev_state = cls.state  # ready/failed ما يضيعوش بمجرد فحص جديد
             cls.state = "checking"
-            cls.msg = "بيفحص التحديث…"
+            cls.msg = "جارٍ التحقق من وجود تحديث…"
         try:
             # per_page=100: ريليزات Home (v1.0.N) كتير وممكن تزق ريليز الكمبيوتر
             # بره أول 30 لو عدّى وقت من غير تحديث PC، فيبان إنه مفيش تحديث.
@@ -5863,7 +5925,7 @@ class Updater:
             err = ""
         except Exception:
             found = None
-            err = "مش عارف يوصل لGitHub — اتأكد إن فيه نت وحاول تاني"
+            err = "تعذر الاتصال بـGitHub — تحقق من الاتصال بالإنترنت وحاول مرة أخرى"
         auto_dl = False
         with cls.lock:
             cls.state = prev_state if cls.state == "checking" else cls.state
@@ -5871,36 +5933,36 @@ class Updater:
                 cls.msg = err
                 log("فحص التحديث: " + err)
             elif found:
-                cls.msg = "في نسخة جديدة: A2R PC v" + found["version"]
+                cls.msg = "يتوفر إصدار جديد: A2R PC v" + found["version"]
             else:
                 cls.avail = None
                 cls.state = "idle"
-                cls.msg = "إنت على أحدث نسخة (v%s) ✓" % VERSION
-                log("فحص التحديث: أحدث نسخة v" + VERSION)
+                cls.msg = "أنت تستخدم أحدث إصدار (v%s) ✓" % VERSION
+                log("فحص التحديث: الإصدار الحالي هو الأحدث v" + VERSION)
             if found:
                 cls.avail = found
                 if found.get("kind") == "manual":
                     # نسخة أحدث موجودة بس ملفها مش شكل يقدر ينزّله ويركّبه لوحده:
                     # نقول صراحة ونفتح صفحة التنزيل بدوسة، ما نقولش «أحدث نسخة».
                     cls.state = "idle"
-                    cls.msg = "في نسخة جديدة v%s — تنزيلها يدوي مرة واحدة من صفحة الإصدارات" % found["version"]
+                    cls.msg = "يتوفر إصدار جديد v%s — يلزم تنزيله يدويًا مرة واحدة من صفحة الإصدارات" % found["version"]
                     if cls._told != found["version"]:
                         cls._told = found["version"]
-                        State.toasts.put(("في تحديث جديد", "A2R PC v%s — افتح البرنامج ودوس «افتح صفحة التنزيل»" % found["version"]))
-                        log("في تحديث جديد: v" + found["version"] + " — تنزيل يدوي (ملف الريليز مش zip/exe معروف)")
+                        State.toasts.put(("يتوفر تحديث جديد", "A2R PC v%s — افتح البرنامج واضغط «افتح صفحة التنزيل»" % found["version"]))
+                        log("يتوفر تحديث جديد: v" + found["version"] + " — يلزم التنزيل اليدوي (ملف الإصدار ليس بصيغة zip أو exe معروفة)")
                 elif cls.state == "ready" and cls.ready_version == found["version"] and cls.ready_path and os.path.exists(cls.ready_path):
-                    cls.msg = "التحديث v%s جاهز، دوس ركّبه" % found["version"]
+                    cls.msg = "التحديث v%s جاهز للتثبيت" % found["version"]
                 elif cls.state != "downloading":
                     cls.state = "idle"  # جاهز القديم ما يتلخبطش مع النسخة الجديدة
                     # بينزّل لوحده في الخلفية أول ما يلاقي نسخة جديدة (التركيب بس
                     # هو اللي بدوسة — ما يركّبش لوحده أبدًا) علشان محدش يفضل على
                     # نسخة قديمة شايفة زرار التنزيل بس.
                     auto_dl = True
-                    cls.msg = "في نسخة جديدة v%s — بتنزّل لوحدها في الخلفية…" % found["version"]
+                    cls.msg = "يتوفر إصدار جديد v%s — جارٍ تنزيله تلقائيًا في الخلفية…" % found["version"]
                 if found.get("kind") != "manual" and cls._told != found["version"]:
                     cls._told = found["version"]
-                    State.toasts.put(("في تحديث جديد", "A2R PC v%s — بتنزّل لوحدها في الخلفية، ولما تجهز دوس ركّبه" % found["version"]))
-                    log("في تحديث جديد: v" + found["version"] + " — بيتنزّل لوحده في الخلفية")
+                    State.toasts.put(("يتوفر تحديث جديد", "A2R PC v%s — جارٍ تنزيله تلقائيًا في الخلفية، وعند اكتماله اضغط «ثبّت التحديث»" % found["version"]))
+                    log("يتوفر تحديث جديد: v" + found["version"] + " — جارٍ تنزيله تلقائيًا في الخلفية")
         if auto_dl:
             threading.Thread(target=cls.download, daemon=True, name="a2r-update-dl").start()
         return found
@@ -5931,7 +5993,7 @@ class Updater:
             try:
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
             except OSError:
-                raise IOError("مش قادر أكتب في فولدر التنزيلات — اتأكد إنه موجود ومتاح")
+                raise IOError("تعذرت الكتابة في مجلد التنزيلات — تحقق من وجوده وإمكانية الوصول إليه")
             # نزل قبل كده ولسه في التنزيلات سليم (حجم + نوع + بصمة لو معروفة):
             # ما ننزّلوش تاني، هو جاهز للتركيب على طول
             if os.path.isfile(dst) and os.path.getsize(dst) == info["size"]:
@@ -5949,7 +6011,7 @@ class Updater:
                 if ok:
                     with cls.lock:
                         cls.state, cls.ready_path, cls.ready_version, cls.got = "ready", dst, info["version"], info["size"]
-                    log("التحديث v%s موجود أصلًا في التنزيلات وجاهز للتركيب" % info["version"])
+                    log("التحديث v%s موجود بالفعل في مجلد التنزيلات وجاهز للتثبيت" % info["version"])
                     return
             have = os.path.getsize(part) if os.path.exists(part) else 0
             if have > info["size"]:
@@ -5977,7 +6039,7 @@ class Updater:
                                 lt, lg = now, got
             size = os.path.getsize(part)
             if size != info["size"]:
-                raise IOError("الحجم مش مظبوط (%s من %s) — هيكمّل لوحده المرة الجاية" % (fmt_size(size), fmt_size(info["size"])))
+                raise IOError("حجم الملف غير مكتمل (%s من %s) — سيُستكمل التنزيل تلقائيًا في المرة التالية" % (fmt_size(size), fmt_size(info["size"])))
             want_sha = str(info.get("sha256") or "").strip().lower()
             if not want_sha and info.get("sums_url"):
                 try:
@@ -5993,7 +6055,7 @@ class Updater:
                                 want_sha = parts[0].lower()
                                 break
                 except Exception as se:
-                    log("مقدرتش أقرا ملف SHA256SUMS.txt: %s" % se)
+                    log("تعذرت قراءة ملف SHA256SUMS.txt: %s" % se)
             if want_sha:
                 h = hashlib.sha256()
                 with open(part, "rb") as f:
@@ -6001,25 +6063,25 @@ class Updater:
                         h.update(b)
                 if h.hexdigest().lower() != want_sha:
                     os.remove(part)
-                    raise IOError("الهاش مش مطابق — الملف اتمسح، جرّب تاني")
+                    raise IOError("بصمة الملف غير مطابقة — حُذف الملف، حاول مرة أخرى")
             else:
                 # الريليز لسه من غير بصمة منشورة: منوقفش التحديث (فحص الحجم والنوع تحت شغالين)
-                log("تحذير: مفيش بصمة SHA-256 في الريليز ده — التحديث كمّل بفحص الحجم والنوع بس")
+                log("تحذير: لا توجد بصمة SHA-256 في هذا الإصدار — اكتمل التحديث مع التحقق من الحجم والنوع فقط")
             with open(part, "rb") as f:
                 magic = f.read(4)
             want = b"PK\x03\x04" if info.get("kind") == "zip" else b"MZ"
             if not magic.startswith(want):
                 os.remove(part)
-                raise IOError("اللي نزل مش ملف تحديث سليم — اتمسح")
+                raise IOError("الملف المنزّل ليس تحديثًا سليمًا — حُذف")
             os.replace(part, dst)
             with cls.lock:
                 cls.state, cls.ready_path, cls.ready_version, cls.got = "ready", dst, info["version"], info["size"]
-            log("التحديث v%s نزل في التنزيلات (%s) وجاهز للتركيب" % (info["version"], dst))
-            State.toasts.put(("التحديث جاهز", "v%s نزل في التنزيلات وجاهز، دوس ركّبه" % info["version"]))
+            log("نُزّل التحديث v%s في مجلد التنزيلات (%s) وهو جاهز للتثبيت" % (info["version"], dst))
+            State.toasts.put(("التحديث جاهز", "نُزّل v%s في مجلد التنزيلات وهو جاهز — اضغط «ثبّت التحديث»" % info["version"]))
         except Exception as e:
             with cls.lock:
                 cls.state, cls.err = "failed", str(e)[:160]
-            log("تنزيل التحديث فشل: %s" % e)
+            log("فشل تنزيل التحديث: %s" % e)
 
     @classmethod
     def install(cls):
@@ -6037,12 +6099,12 @@ class Updater:
             # غير كده ما نلمسش مجلد مش بتاعنا، والتحديث يتنزّل يدوي مرة واحدة
             if not os.path.isfile(os.path.join(install_dir, "a2r-pc.marker")):
                 with cls.lock:
-                    cls.err = "نزّل A2R-PC.zip مرة واحدة وفكّه وشغّل البرنامج من جوه مجلده"
+                    cls.err = "نزّل A2R-PC.zip مرة واحدة، وفك ضغطه، وشغّل البرنامج من داخل مجلده"
                 return False
             staged = extract_update_zip(new_exe, os.path.join(UPDATE_DIR, "staged-" + info["version"]))
             if not staged:
                 with cls.lock:
-                    cls.err = "ملف التحديث ما اتفكش سليم — جرّب تنزّله تاني"
+                    cls.err = "تعذر فك ضغط ملف التحديث بصورة سليمة — حاول تنزيله مرة أخرى"
                 return False
             helper = update_helper_bat_dir(install_dir, staged, os.getpid(), UPDATE_OK)
         else:
@@ -6835,7 +6897,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_bar.setFixedWidth(140)
             self.upd_bar.setVisible(False)
             ul.addWidget(self.upd_bar)
-            self.upd_b = QtWidgets.QPushButton("نزّله دلوقتي")
+            self.upd_b = QtWidgets.QPushButton("نزّله الآن")
             self.upd_b.setObjectName("gold")
             self.upd_b.setCursor(Qt.PointingHandCursor)
             self.upd_b.clicked.connect(self.upd_action)
@@ -7661,12 +7723,12 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             if u["state"] == "ready":
                 if QtWidgets.QMessageBox.question(
                         self, "A2R PC",
-                        "نركّب v%s دلوقتي؟ البرنامج هيقفل ويفتح لوحده، والربط والإعدادات زي ما هي.\n"
-                        "لو النسخة الجديدة مفتحتش هيرجع للقديمة لوحده." % u["avail"]["version"]) == QtWidgets.QMessageBox.Yes:
+                        "هل تريد تثبيت v%s الآن؟ سيُغلق البرنامج ويُعاد فتحه تلقائيًا، وستبقى الإعدادات والربط كما هي.\n"
+                        "إذا لم يعمل الإصدار الجديد فسيعود البرنامج إلى الإصدار السابق تلقائيًا." % u["avail"]["version"]) == QtWidgets.QMessageBox.Yes:
                     if Updater.install():
                         self.really_quit()
                     else:
-                        QtWidgets.QMessageBox.information(self, "A2R PC", "التركيب بيشتغل من الـ exe بس.")
+                        QtWidgets.QMessageBox.information(self, "A2R PC", "لا يمكن التثبيت إلا من ملف exe.")
             elif u["avail"] and u["avail"].get("kind") == "manual":
                 QtGui.QDesktopServices.openUrl(QtCore.QUrl(u["avail"]["url"]))
             elif u["avail"]:
@@ -7688,33 +7750,33 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_box.setVisible(True)
             v, size = u["avail"]["version"], u["avail"]["size"]
             if u["avail"].get("kind") == "manual":
-                self.upd_l.setText("في تحديث جديد v%s — تنزيله يدوي مرة واحدة: نزّل A2R-PC.exe وشغّله على طول (ملف واحد)" % v)
+                self.upd_l.setText("يتوفر تحديث جديد v%s — يلزم تنزيله يدويًا مرة واحدة: نزّل A2R-PC.exe وشغّله مباشرة (ملف واحد)" % v)
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
                 self.upd_b.setText("افتح صفحة التنزيل")
                 return
             if u["state"] == "downloading":
                 pct = int(u["got"] * 100 / size) if size else 0
-                self.upd_l.setText("بينزّل التحديث v%s: %d%% (%s من %s) • %s/s" % (v, pct, fmt_size(u["got"]), fmt_size(size), fmt_size(u["speed"])))
+                self.upd_l.setText("جارٍ تنزيل التحديث v%s: %d%% (%s من %s) • %s/s" % (v, pct, fmt_size(u["got"]), fmt_size(size), fmt_size(u["speed"])))
                 self.upd_bar.setValue(int(1000 * u["got"] / max(1, size)))
                 self.upd_bar.setVisible(True)
                 self.upd_b.setEnabled(False)
-                self.upd_b.setText("بينزّل…")
+                self.upd_b.setText("جارٍ التنزيل…")
             elif u["state"] == "ready":
-                self.upd_l.setText("في تحديث جديد v%s — جاهز، دوس ركّبه ✓" % v)
+                self.upd_l.setText("يتوفر تحديث جديد v%s — جاهز للتثبيت ✓" % v)
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
-                self.upd_b.setText("ركّبه وريستارت")
+                self.upd_b.setText("ثبّت التحديث وأعد التشغيل")
             elif u["state"] == "failed":
-                self.upd_l.setText("في تحديث جديد v%s — التنزيل فشل: %s" % (v, u["err"]))
+                self.upd_l.setText("يتوفر تحديث جديد v%s — فشل التنزيل: %s" % (v, u["err"]))
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
-                self.upd_b.setText("جرّب تاني")
+                self.upd_b.setText("حاول مرة أخرى")
             else:
-                self.upd_l.setText("في تحديث جديد: A2R PC v%s (%s) — هيتنزّل لوحده في الخلفية" % (v, fmt_size(size)))
+                self.upd_l.setText("يتوفر تحديث جديد: A2R PC v%s (%s) — سيُنزّل تلقائيًا في الخلفية" % (v, fmt_size(size)))
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
-                self.upd_b.setText("نزّله دلوقتي")
+                self.upd_b.setText("نزّله الآن")
 
         def x2_trust_rebuild(self):
             while self.tr_box.count():
@@ -7872,8 +7934,8 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             cp_ip.clicked.connect(lambda: (ips := local_ips()) and QtWidgets.QApplication.clipboard().setText(ips[0]))
             ip_row.addWidget(cp_ip)
             v.addLayout(ip_row)
-            note = QtWidgets.QLabel("الربط بيتعمل مرة واحدة بس — بعد كده الموبايل بيلاقي الكمبيوتر لوحده أول ما يبقوا على واي فاي البيت، "
-                                    "حتى بعد ريستارت أو تحديث البرنامج.")
+            note = QtWidgets.QLabel("يتم الربط مرة واحدة فقط — بعد ذلك يعثر الهاتف على الكمبيوتر تلقائيًا بمجرد اتصالهما بشبكة الواي فاي المنزلية، "
+                                    "حتى بعد إعادة تشغيل الكمبيوتر أو تحديث البرنامج.")
             note.setObjectName("muted")
             note.setWordWrap(True)
             v.addWidget(note)
@@ -7992,7 +8054,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.ver_l = QtWidgets.QLabel("النسخة: v" + VERSION)
             self.ver_l.setObjectName("muted")
             ur.addWidget(self.ver_l, 1)
-            chk = QtWidgets.QPushButton("شيك على تحديث")
+            chk = QtWidgets.QPushButton("التحقق من وجود تحديث")
             chk.setObjectName("ghost")
             chk.setCursor(Qt.PointingHandCursor)
             chk.setMinimumWidth(150)
@@ -8374,7 +8436,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             tray_st.setText("بينسخ من التلفون…")
         else:
             u = Updater.snapshot()
-            tray.setToolTip("A2R PC — في تحديث جديد v%s" % u["avail"]["version"] if u["avail"] else "A2R PC — شغال")
+            tray.setToolTip("A2R PC — يتوفر تحديث جديد v%s" % u["avail"]["version"] if u["avail"] else "A2R PC — يعمل")
             tray_st.setText("الحالة: متصل/جاهز (%d جهاز)" % len(State.pairing.tokens))
 
     timer = QtCore.QTimer()

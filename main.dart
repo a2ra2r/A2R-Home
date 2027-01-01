@@ -736,7 +736,7 @@ class SettingsPage extends StatelessWidget {
             ]),
           ),
         ),
-        tile(Icons.system_update_rounded, 'دوّر على تحديث', 'النسخة اللي عندك: $appVersion', () => AppUpdate.manualCheck(context)),
+        tile(Icons.system_update_rounded, 'دوّر على تحديث', 'النسخة الحالية: $appVersion', () => AppUpdate.manualCheck(context)),
         tile(Icons.health_and_safety_rounded, 'فحص البيت كله', 'يتأكد من الواي فاي، الراوتر، الريسيفر، الكمبيوتر والأذونات', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HomeDiagnosticsPage()))),
         tile(Icons.speed_rounded, 'اختبار سرعة النت', 'قياس سرعة التحميل والبنق مع سجل آخر النتائج', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SpeedTestPage()))),
         tile(Icons.cleaning_services_rounded, 'المساحة والكاش', 'عرض حجم الكاش وتنظيف الملفات المؤقتة', () => Navigator.push(context, MaterialPageRoute(builder: (_) => const StorageCachePage()))),
@@ -2001,7 +2001,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
       ToolItem(Icons.wifi_password_rounded, 'باسورد الواي فاي', _needRouter('wifi'), group: top),
       ToolItem(Icons.sms_rounded, smsNew.isNotEmpty && smsNew != '0' ? 'الرسايل ($smsNew)' : 'الرسايل SMS', _needRouter('sms'), group: top),
       ToolItem(Icons.wifi_tethering_rounded, 'الأكسس', _openToto, group: top),
-      ToolItem(Icons.restart_alt_rounded, 'ريستارت الراوتر', _needRouter('reboot'), group: top),
+      ToolItem(Icons.restart_alt_rounded, 'إعادة تشغيل الراوتر', _needRouter('reboot'), group: top),
       // ---- المزيد ----
       ToolItem(Icons.qr_code_2_rounded, 'QR الواي فاي', _qr, group: 'أدوات الشبكة'),
       ToolItem(Icons.network_ping, 'Ping', () => _pingAsk(), group: 'أدوات الشبكة'),
@@ -2139,7 +2139,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
               const Icon(Icons.apps_rounded, color: kGold),
               const SizedBox(width: 10),
               Text('كل الأدوات (${tools.length})', style: const TextStyle(color: kGold, fontWeight: FontWeight.w700)),
-              const Expanded(child: Text('الواي فاي، SMS، DNS، الأكسس، ريستارت…', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: kMuted))),
+              const Expanded(child: Text('الواي فاي، SMS، DNS، الأكسس، إعادة التشغيل…', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: kMuted))),
               const Icon(Icons.chevron_left_rounded, color: kMuted),
             ]),
           ),
@@ -2342,9 +2342,9 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
         case 'place':
           await Navigator.push(context, MaterialPageRoute(builder: (_) => RouterPlacePage(router: r)));
         case 'reboot':
-          if (!await confirm(context, 'ريستارت للراوتر؟ النت هيقطع دقيقة أو اتنين.')) return;
+          if (!await confirm(context, 'إعادة تشغيل الراوتر؟ سينقطع الإنترنت دقيقة أو دقيقتين.')) return;
           final ok = await r.reboot();
-          if (mounted) toast(context, ok ? 'الراوتر بيعمل ريستارت' : 'الراوتر مردش بنجاح — شوف السجل');
+          if (mounted) toast(context, ok ? 'جارٍ إعادة تشغيل الراوتر' : 'لم يرد الراوتر بنجاح — راجع السجل');
         case 'login':
           await loginDialog();
         case 'logout':
@@ -3079,7 +3079,7 @@ class _NetworkPageState extends State<NetworkPage> with AutomaticKeepAliveClient
     if (mac == null || mac.trim().isEmpty) return;
     try {
       await sendWol(mac.trim(), broadcast: net?.broadcast ?? '255.255.255.255');
-      if (mounted) toast(context, 'اتبعت أمر التشغيل (الجهاز لازم يكون مفعّل Wake-on-LAN)');
+      if (mounted) toast(context, 'تم إرسال أمر التشغيل (يجب أن يكون Wake-on-LAN مفعّلًا على الجهاز)');
     } catch (e) {
       if (mounted) toast(context, 'خطأ: $e');
     }
@@ -7328,7 +7328,7 @@ class _ReceiverPageState extends State<ReceiverPage> with AutomaticKeepAliveClie
     if (m == null) return;
     try {
       await gm!.setSleep(m);
-      if (mounted) toast(context, m == 0 ? 'المؤقت اتقفل' : 'الريسيفر هيقفل بعد $m دقيقة');
+      if (mounted) toast(context, m == 0 ? 'تم إيقاف المؤقت' : 'سيُغلق جهاز الاستقبال بعد $m دقيقة');
     } catch (e) {
       if (mounted) toast(context, 'خطأ: $e');
     }
@@ -17770,17 +17770,17 @@ class UpdBanner extends StatelessWidget {
           final percent =
               st.progress == null ? null : '${(st.progress! * 100).round()}%';
           title = percent == null
-              ? 'بينزل التحديث $version…'
-              : 'بينزل التحديث $version… $percent من الحجم';
+              ? 'جارٍ تنزيل التحديث $version…'
+              : 'جارٍ تنزيل التحديث $version… $percent من الحجم';
         } else if (st.ready) {
-          title = 'التحديث $version اتنزل';
+          title = 'تم تنزيل التحديث $version';
         } else if (st.partial) {
           final percent = st.total > 0
               ? '${((st.received * 100) ~/ st.total).clamp(0, 100)}%'
               : '';
-          title = 'التحديث $version نزل منه $percent وموجود في التنزيلات';
+          title = 'تم تنزيل $percent من التحديث $version وهو موجود في التنزيلات';
         } else {
-          title = 'فيه نسخة جديدة $version';
+          title = 'توجد نسخة جديدة $version';
         }
         final sizeLine = st.total > 0
             ? '${_updMbText(st.received)} من ${_updMbText(st.total)}'
@@ -17994,7 +17994,7 @@ class AppUpdate {
           message: (r['message'] ?? '').toString()
         );
       }
-      return (ok: false, message: 'الملف مش APK سليم');
+      return (ok: false, message: 'الملف ليس حزمة APK صالحة');
     } on MissingPluginException {
       AppLog.add('UPD', 'updVerifyApk مش موجود في الجزء الأصلي — حدّث build.yml');
       return (ok: true, message: '');
@@ -18014,7 +18014,7 @@ class AppUpdate {
         await _UpdDl._clear();
         _setBanner(UpdBannerState(r,
             total: r.size,
-            error: 'الملف اللي نزل مش هيتسطب: ${v.message}'));
+            error: 'ملف التحديث الذي تم تنزيله غير صالح للتثبيت: ${v.message}'));
         return;
       }
       _setBanner(UpdBannerState(r,
@@ -18116,7 +18116,7 @@ class AppUpdate {
       _lastCheck = now;
       final r = await fetchLatest();
       if (r != null && r.apkUrl != null && updIsNewer(r.tag, appVersion)) {
-        AppLog.add('UPD', 'في نسخة جديدة ${r.tag}');
+        AppLog.add('UPD', 'توجد نسخة جديدة ${r.tag}');
         await _showBanner(r); // أحدث من اللي نازلة = هي اللي بتتعرض
       } else if (r != null) {
         _pending = null;
@@ -18133,7 +18133,7 @@ class AppUpdate {
     if (_downloading || _checking) return;
     _dismissedTag = null;
     final m = ScaffoldMessenger.maybeOf(context);
-    m?.showSnackBar(const SnackBar(content: Text('بدوّر على تحديث…'), duration: Duration(seconds: 2)));
+    m?.showSnackBar(const SnackBar(content: Text('جارٍ البحث عن تحديث…'), duration: Duration(seconds: 2)));
     _checking = true;
     UpdInfo? r;
     try {
@@ -18149,27 +18149,27 @@ class AppUpdate {
       if (banner.value != null) {
         m?.showSnackBar(SnackBar(content: Text('التحديث ${updLabel(banner.value!.info.tag)} موجود في الشاشة الرئيسية')));
       } else {
-        m?.showSnackBar(const SnackBar(content: Text('مقدرتش أوصل لـ GitHub دلوقتي، اتأكد من النت وجرّب تاني')));
+        m?.showSnackBar(const SnackBar(content: Text('تعذّر الاتصال بـ GitHub الآن؛ تأكد من الاتصال بالإنترنت وحاول مرة أخرى')));
       }
       return;
     }
     if (updParseVersion(appVersion) == null) {
-      m?.showSnackBar(SnackBar(content: Text('النسخة دي تجريبية (من غير رقم) — آخر نسخة ${updLabel(r.tag)}')));
+      m?.showSnackBar(SnackBar(content: Text('هذه نسخة تجريبية (بدون رقم) — أحدث نسخة ${updLabel(r.tag)}')));
       return;
     }
     if (!updIsNewer(r.tag, appVersion)) {
       banner.value = null;
       _pending = null;
-      m?.showSnackBar(SnackBar(content: Text('إنت على آخر نسخة ${updLabel(appVersion)}')));
+      m?.showSnackBar(SnackBar(content: Text('أنت تستخدم أحدث نسخة ${updLabel(appVersion)}')));
       return;
     }
     if (r.apkUrl == null) {
-      m?.showSnackBar(SnackBar(content: Text('في نسخة ${updLabel(r.tag)} بس ملف التثبيت لسه مش جاهز، جرّب كمان شوية')));
+      m?.showSnackBar(SnackBar(content: Text('توجد نسخة ${updLabel(r.tag)} لكن ملف التثبيت غير جاهز بعد؛ حاول مرة أخرى بعد قليل')));
       return;
     }
     await _showBanner(r);
     if (context.mounted) {
-      m?.showSnackBar(SnackBar(content: Text('في تحديث ${updLabel(r.tag)} — هتلاقيه في الشاشة الرئيسية')));
+      m?.showSnackBar(SnackBar(content: Text('يوجد تحديث ${updLabel(r.tag)} — ستجده في الشاشة الرئيسية')));
     }
   }
 
@@ -18180,7 +18180,7 @@ class AppUpdate {
     } catch (_) {}
     await Clipboard.setData(ClipboardData(text: url));
     if (context.mounted) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('مقدرتش أفتح المتصفح — الرابط اتنسخ، افتح المتصفح والصقه')));
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('تعذّر فتح المتصفح؛ تم نسخ الرابط، افتح المتصفح والصقه فيه')));
     }
   }
 
@@ -18258,11 +18258,11 @@ class AppUpdate {
       } else if (got > 0) {
         await _showBanner(r,
             error:
-                'التنزيل وقف عند $pct% — دوس «استكمال التحميل» وهنكمّل من مكان ما وقف.');
+                'توقّف التنزيل عند $pct% — اضغط «استكمال التحميل» لاستكماله من حيث توقّف.');
       } else {
         _setBanner(UpdBannerState(r,
             total: total,
-            error: 'مش قادر ينزل التحديث، اتأكد من النت وجرّب تاني.'));
+            error: 'تعذّر تنزيل التحديث؛ تأكد من الاتصال بالإنترنت وحاول مرة أخرى.'));
       }
       return;
     }
@@ -18271,7 +18271,7 @@ class AppUpdate {
     if (!v.ok) {
       await _UpdDl._clear();
       _setBanner(UpdBannerState(r,
-          total: r.size, error: 'الملف مش هيتسطب: ${v.message}'));
+          total: r.size, error: 'ملف التحديث غير صالح للتثبيت: ${v.message}'));
       return;
     }
     _setBanner(UpdBannerState(r,
@@ -18287,7 +18287,7 @@ class AppUpdate {
     if (!v.ok) {
       await _UpdDl._clear();
       _setBanner(UpdBannerState(r,
-          total: r.size, error: 'الملف مش هيتسطب: ${v.message}'));
+          total: r.size, error: 'ملف التحديث غير صالح للتثبيت: ${v.message}'));
       return;
     }
     String? error;
@@ -18300,7 +18300,7 @@ class AppUpdate {
             received: banner.value?.received ?? 0,
             total: banner.value?.total ?? r.size,
             error:
-                'اسمح للتطبيق إنه يسطّب من الشاشة اللي هتفتح، وبعدين دوس «تثبيت» تاني.'));
+                'اسمح للتطبيق بالتثبيت من الشاشة التي ستظهر، ثم اضغط «تثبيت» مرة أخرى.'));
         await _updCh.invokeMethod('updOpenUnknownSources');
         await _waitResume();
         can = await _updCh.invokeMethod<bool>('updCanInstall') ?? true;
@@ -18322,7 +18322,7 @@ class AppUpdate {
     } catch (e) {
       AppLog.add('UPD', 'شاشة التثبيت مفتحتش: $e');
       error =
-          'التحديث اتنزل، بس التسطيب محتاج تسمح للتطبيق إنه يسطّب. دوس «تثبيت» تاني ووافق.';
+          'تم تنزيل التحديث، لكن التثبيت يحتاج إلى السماح للتطبيق بالتثبيت. اضغط «تثبيت» مرة أخرى ووافق.';
     }
     // ما اتثبّتش لسه: الشريط بيفضل ظاهر «اتنزل» + «تثبيت» (وبيختفي بعد
     // التثبيت فعلاً لما pruneInstalled ينضّف الحالة في الفتحة الجاية)
@@ -26398,8 +26398,8 @@ class PcClient {
         }
         await Future.delayed(wait ~/ 3);
       }
-    } catch (e) {
-      AppLog.add('PC', 'discover $e');
+    } catch (_) {
+      AppLog.add('PC', 'discover failed');
     } finally {
       s?.close();
       await Native.multicastLock(false);
@@ -26434,7 +26434,7 @@ class PcClient {
 
     await Future.wait([for (var i = 0; i < parallel; i++) worker()]);
     hc.close(force: true);
-    AppLog.add('PC', 'scan $prefix.x → ${found.length}');
+    AppLog.add('PC', 'scan → ${found.length}');
     return found;
   }
 }
@@ -26450,13 +26450,13 @@ String pcErrAr(String e) {
   if (e == 'pair_closed') return 'الكمبيوتر متربط قبل كده — افتح A2R PC عليه ← «الربط والأجهزة» ← دوس «اربط موبايل جديد» وبعدين اكتب الكود اللي هيظهر';
   if (e.startsWith('locked')) return 'محاولات غلط كتير — استنى دقيقة (الكود هيتغير)';
   if (e == 'not_lan') return 'لازم تكون على نفس الشبكة';
-  if (e == 'outside_home') return 'نسخة A2R PC على الكمبيوتر قديمة — حدّثها علشان توصل لكل البارتيشنات';
+  if (e == 'outside_home') return 'نسخة A2R PC على الكمبيوتر قديمة — حدّثها للوصول إلى جميع الأقسام';
   if (e == 'bad_path') return 'المسار ده مش على بارتيشن في الكمبيوتر';
   if (e == 'not_found') return 'مش موجود على الكمبيوتر (اتمسح أو اتنقل؟)';
-  if (e == 'no_route') return 'نسخة A2R-PC.exe قديمة — نزّل الأحدث من Releases';
+  if (e == 'no_route') return 'نسخة A2R PC على الكمبيوتر قديمة — حدّثها إلى أحدث إصدار';
   if (e == 'disk_full') return 'مفيش مساحة كفاية على الكمبيوتر — فضّي مساحة وجرّب تاني';
   if (e == 'file_too_large_for_disk') return 'القرص اللي بيتحفظ عليه على الكمبيوتر مبيقبلش ملفات بالحجم ده (غالبًا FAT32) — بص على شباك A2R PC';
-  if (e == 'bad_size') return 'نسخة A2R PC اللي على الكمبيوتر قديمة وبتقفل عند حجم معين — حدّثها وجرّب تاني';
+  if (e == 'bad_size') return 'نسخة A2R PC على الكمبيوتر قديمة وتتوقف عند حجم معيّن — حدّثها وحاول مرة أخرى';
   if (e == 'incomplete') return 'النقل اتقطع قبل ما يكمل — جرّب تاني (الملفات الكبيرة أحسن من A2R Link علشان بيكمّل من مكانه)';
   if (e == 'bad_length') return 'الكمبيوتر معرفش حجم الملف — جرّب تاني';
   if (e == 'save_failed' || e == 'no_storage_perm') return 'الكمبيوتر مقدرش يحفظ الملف — بص على شباك A2R PC هيبقى مكتوب السبب';
@@ -26464,7 +26464,7 @@ String pcErrAr(String e) {
   if (e == 'no_such_pid') return 'العملية دي اتقفلت قبل كده';
   if (e == 'kill_failed') return 'ويندوز رفض يقفلها';
   if (e == 'blocked') return pcWarnAr('admin');
-  if (e == 'shutdown_failed') return 'ويندوز رفض أمر الإطفاء — جرّب تاني';
+  if (e == 'shutdown_failed') return 'رفض ويندوز أمر إيقاف التشغيل — حاول مرة أخرى';
   return e;
 }
 
@@ -28422,17 +28422,26 @@ class _PcMousePadState extends State<PcMousePad> {
   }
 
   Future<void> power(String a, String label) async {
-    if (a != 'lock' &&
-        !await confirm(
-            context,
-            a == 'shutdown' || a == 'restart'
-                ? '$label الكمبيوتر؟\n⚠️ ويندوز هيقفل البرامج بالعافية — أي شغل مش محفوظ هيضيع.'
-                : '$label الكمبيوتر؟')) {
-      return;
-    }
+    final ask = switch (a) {
+      'sleep' => 'إدخال الكمبيوتر في وضع السكون؟',
+      'restart' => 'إعادة تشغيل الكمبيوتر؟\n⚠️ سيغلق ويندوز البرامج قسرًا — وسيضيع أي عمل غير محفوظ.',
+      'shutdown' => 'إيقاف تشغيل الكمبيوتر؟\n⚠️ سيغلق ويندوز البرامج قسرًا — وسيضيع أي عمل غير محفوظ.',
+      _ => '$label الكمبيوتر؟',
+    };
+    if (a != 'lock' && !await confirm(context, ask)) return;
     try {
       await widget.pc.power(a);
-      if (mounted) toast(context, a == 'shutdown' || a == 'restart' ? '$label خلال 5 ثواني (إلغاء ← من القايمة)' : '$label ✓');
+      if (mounted) {
+        toast(
+            context,
+            switch (a) {
+              'lock' => 'تم قفل الكمبيوتر ✓',
+              'sleep' => 'دخل الكمبيوتر في وضع السكون ✓',
+              'restart' => 'ستتم إعادة تشغيل الكمبيوتر خلال 5 ثوانٍ (للإلغاء: من القائمة)',
+              'shutdown' => 'سيتم إيقاف تشغيل الكمبيوتر خلال 5 ثوانٍ (للإلغاء: من القائمة)',
+              _ => '$label ✓',
+            });
+      }
     } catch (e) {
       widget.onErr(e);
     }
@@ -28578,25 +28587,25 @@ class _PcMousePadState extends State<PcMousePad> {
       ),
       FoldCard(
         id: 'pc_power',
-        title: 'تشغيل وإطفاء الكمبيوتر',
-        subtitle: 'قفل • سليب • ريستارت • اطفي',
+        title: 'طاقة الكمبيوتر',
+        subtitle: 'قفل • وضع السكون • إعادة التشغيل • إيقاف التشغيل',
         icon: Icons.power_settings_new_rounded,
         child: Wrap(spacing: 8, runSpacing: 8, children: [
           OutlinedButton.icon(onPressed: () => power('lock', 'قفل'), icon: const Icon(Icons.lock_rounded), label: const Text('قفل')),
-          OutlinedButton.icon(onPressed: () => power('sleep', 'نوّم'), icon: const Icon(Icons.bedtime_rounded), label: const Text('سليب')),
-          OutlinedButton.icon(onPressed: () => power('restart', 'ريستارت'), icon: const Icon(Icons.restart_alt_rounded), label: const Text('ريستارت')),
+          OutlinedButton.icon(onPressed: () => power('sleep', 'وضع السكون'), icon: const Icon(Icons.bedtime_rounded), label: const Text('وضع السكون')),
+          OutlinedButton.icon(onPressed: () => power('restart', 'إعادة التشغيل'), icon: const Icon(Icons.restart_alt_rounded), label: const Text('إعادة التشغيل')),
           OutlinedButton.icon(
-            onPressed: () => power('shutdown', 'اطفي'),
+            onPressed: () => power('shutdown', 'إيقاف التشغيل'),
             icon: const Icon(Icons.power_settings_new_rounded, color: kBad),
-            label: const Text('اطفي', style: TextStyle(color: kBad)),
+            label: const Text('إيقاف التشغيل', style: TextStyle(color: kBad)),
           ),
-          TextButton(onPressed: () => widget.pc.power('cancel').catchError(widget.onErr), child: const Text('إلغاء الإطفاء')),
+          TextButton(onPressed: () => widget.pc.power('cancel').catchError(widget.onErr), child: const Text('إلغاء إيقاف التشغيل')),
         ]),
       ),
       FoldCard(
         id: 'pc_extras',
         title: 'إضافات',
-        subtitle: 'الحافظة • فتح رابط • العرض • البرامج • المعلومات • مؤقت الإطفاء',
+        subtitle: 'الحافظة • فتح رابط • العرض • البرامج • المعلومات • مؤقت إيقاف التشغيل',
         icon: Icons.extension_rounded,
         child: PcExtras(pc: widget.pc, onErr: widget.onErr),
       ),
@@ -29244,7 +29253,7 @@ class _PcScreenViewState extends State<PcScreenView> with WidgetsBindingObserver
             '• دوسة = كليك مكانها بالظبط\n• صباعين = سكرول أو تكبير\n• صباع واحد = تحريك الصورة لما تبقى مكبّرة\n'
             '• ضغطة طويلة وحرّك = سحب\n\n'
             'ملاحظات:\n• Ctrl+Alt+Del مينفعش يتبعت — ويندوز بيمنعه من أي برنامج.\n'
-            '• شبابيك الأدمن (Task Manager، برامج التسطيب) وشاشة القفل ويندوز مش بيسمح بالتحكم فيها — التطبيق هيقولك لو ده حصل.',
+            '• نوافذ المسؤول (Task Manager وبرامج التثبيت) وشاشة القفل لا يسمح ويندوز بالتحكم فيها — وسيخبرك التطبيق إذا حدث ذلك.',
             style: TextStyle(height: 1.7),
           ),
         ),
@@ -30382,11 +30391,11 @@ class _PcFilesViewState extends State<PcFilesView> {
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const Text('نسخة A2R PC على الكمبيوتر قديمة — شايف فولدر التنزيلات بس', style: TextStyle(fontWeight: FontWeight.w700, color: kGold)),
+              const Text('نسخة A2R PC على الكمبيوتر قديمة — لا يرى إلا مجلد التنزيلات', style: TextStyle(fontWeight: FontWeight.w700, color: kGold)),
               const SizedBox(height: 6),
               const Text(
-                '1) افتح شباك A2R PC على الكمبيوتر ودوس «تحديث» لو ظاهر، أو نزّل أحدث نسخة من Releases وركّبها.\n'
-                '2) بعد ما التحديث يخلّص والبرنامج يفتح تاني، ارجع هنا ودوس «البارتيشنات».',
+                '1) افتح نافذة A2R PC على الكمبيوتر واضغط «تحديث» إن ظهر، أو نزّل أحدث نسخة من Releases وثبّتها.\n'
+                '2) بعد انتهاء التحديث وإعادة فتح البرنامج، ارجع إلى هنا واضغط «البارتيشنات».',
                 style: TextStyle(fontSize: 12.5, color: kMuted, height: 1.6),
               ),
               const SizedBox(height: 8),
@@ -32482,7 +32491,7 @@ class _RouterBandLockPageState extends State<RouterBandLockPage> {
     if (!await confirm(
         context,
         '$what؟\n\nالنت ممكن يقطع دقيقة لحد ما الراوتر يلقط تاني. لو النت مرجعش أو بقى أبطأ: ارجع هنا ودوس «رجّع كل الـ Bands (الأصلي)»، '
-        'أو اعمل ريستارت للراوتر وجرّب تاني.')) {
+        'أو أعد تشغيل الراوتر وحاول مرة أخرى.')) {
       return;
     }
     setState(() => busy = true);
@@ -32500,7 +32509,7 @@ class _RouterBandLockPageState extends State<RouterBandLockPage> {
           ? 'اتطبق ✓ (القراية مطابقة). استنى دقيقة وشوف الإشارة والسرعة.'
           : 'الراوتر رد «$r» والقراية «$rawLte» مش مطابقة لـ ${bandMaskHex(mask)} — ابعتلي السجل.';
     } catch (e) {
-      msg = 'خطأ: $e — لو النت قطع استنى دقيقة، ولو مرجعش اعمل ريستارت للراوتر.';
+      msg = 'خطأ: $e — إذا انقطع الإنترنت فانتظر دقيقة، وإذا لم يعد فأعد تشغيل الراوتر.';
     }
     if (mounted) setState(() => busy = false);
   }
@@ -32871,7 +32880,7 @@ class _RouterDnsPageState extends State<RouterDnsPage> {
         context,
         'تغيّر DNS الراوتر لـ $target؟\n\n'
         'ده بيغيّر بروفايل الـ APN بتاع الخط (نفس طريقة سكريبت ZTE Manager اللي جربته)، والنت ممكن يقطع ثواني أو دقيقة لحد ما الراوتر يعيد الاتصال. '
-        'ممكن الأجهزة متاخدش الـ DNS الجديد غير بعد ريستارت للراوتر.\n\n'
+        'قد لا تحصل الأجهزة على DNS الجديد إلا بعد إعادة تشغيل الراوتر.\n\n'
         'هحفظ الحالة الحالية وتقدر ترجعلها بزرار «ارجع للقديم».')) {
       return;
     }
@@ -32907,7 +32916,7 @@ class _RouterDnsPageState extends State<RouterDnsPage> {
         ok = routerDnsApplied({...raw, ...apn}, p, p == null ? null : (s ?? ''));
       }
       msg = ok
-          ? 'اتطبق ✓ (الراوتر شايل القيمة الجديدة). لو الأجهزة لسه بتطلع اتصالات في dnsleaktest، اعمل ريستارت للراوتر.'
+          ? 'تم التطبيق ✓ (الراوتر يحمل القيمة الجديدة). إذا ما زالت الأجهزة تظهر اتصالات في dnsleaktest، فأعد تشغيل الراوتر.'
           : failed.isNotEmpty
               ? 'الراوتر رد «$failed» ووقفت. القراية مش مطابقة — ابعتلي السجل.'
               : 'الراوتر رد success بس القراية مش مطابقة — ابعتلي السجل.';
@@ -34763,7 +34772,7 @@ class PcWake {
         }
       }
       if (context.mounted) {
-        toast(context, 'اتبعت أمر التشغيل ✓ — لازم Wake-on-LAN يكون شغال في البيوس والكارت، وغالبًا بيشتغل بس لو الكمبيوتر متوصل بكابل');
+        toast(context, 'تم إرسال أمر التشغيل ✓ — يجب أن يكون Wake-on-LAN مفعّلًا في BIOS وبطاقة الشبكة، وغالبًا يعمل فقط إذا كان الكمبيوتر متصلًا بكابل');
       }
     } catch (e) {
       if (context.mounted) toast(context, 'فشل: $e');
@@ -34800,7 +34809,7 @@ class PcExtras extends StatelessWidget {
           'الهارد (${i['disk_path'] ?? 'C:'}): فاضي ${gb(i['disk_free'])} من ${gb(i['disk_total'])}',
           if (bat != null) 'البطارية: ${bat['pct']}%${bat['plugged'] == true ? ' (على الشاحن)' : ''}',
           if (i['uptime'] != null) 'شغال من: ${fmtUptime((i['uptime'] as num).toInt())}',
-          if (i['shutdown_at'] != null) 'هيطفي الساعة ${hhmm(((i['shutdown_at'] as num) * 1000).toInt())}',
+          if (i['shutdown_at'] != null) 'إيقاف التشغيل مجدول في الساعة ${hhmm(((i['shutdown_at'] as num) * 1000).toInt())}',
         ].join('\n'), style: const TextStyle(height: 1.8)),
         actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('تمام'))],
       ),
@@ -34812,25 +34821,25 @@ class PcExtras extends StatelessWidget {
       context: context,
       builder: (c) => SafeArea(
         child: Wrap(children: [
-          const ListTile(title: Text('اطفي الكمبيوتر بعد…')),
+          const ListTile(title: Text('إيقاف تشغيل الكمبيوتر بعد…')),
           for (final x in [15, 30, 60, 90, 120, 180]) ListTile(title: Text('$x دقيقة'), onTap: () => Navigator.pop(c, x)),
-          ListTile(title: const Text('إلغاء أي إطفاء متجدول', style: TextStyle(color: kBad)), onTap: () => Navigator.pop(c, 0)),
+          ListTile(title: const Text('إلغاء أي إيقاف تشغيل مجدول', style: TextStyle(color: kBad)), onTap: () => Navigator.pop(c, 0)),
         ]),
       ),
     );
     if (m == null) return;
     if (m > 0 &&
         context.mounted &&
-        !await confirm(context, 'الكمبيوتر هيطفي بعد $m دقيقة.\n⚠️ وقت الإطفاء ويندوز بيقفل البرامج بالعافية — أي شغل مش محفوظ هيضيع.\n(لو في إطفاء متجدول قبل كده هيتلغي ويتحط ده مكانه)')) {
+        !await confirm(context, 'سيتم إيقاف تشغيل الكمبيوتر بعد $m دقيقة.\n⚠️ عند إيقاف التشغيل يغلق ويندوز البرامج قسرًا — وسيضيع أي عمل غير محفوظ.\n(إذا كان هناك إيقاف تشغيل مجدول من قبل فسيُلغى ويحل هذا محله)')) {
       return;
     }
     if (m == 0) {
       await pc.power('cancel');
-      if (context.mounted) toast(context, 'اتلغى الإطفاء');
+      if (context.mounted) toast(context, 'تم إلغاء إيقاف التشغيل المجدول');
       return;
     }
     await pc.shutdownIn(m);
-    if (context.mounted) toast(context, 'الكمبيوتر هيطفي بعد $m دقيقة (ويندوز هيظهر تنبيه) — «إلغاء الإطفاء» لو غيرت رأيك');
+    if (context.mounted) toast(context, 'سيتم إيقاف تشغيل الكمبيوتر بعد $m دقيقة (سيعرض ويندوز تنبيهًا) — اضغط «إلغاء إيقاف التشغيل» إذا غيّرت رأيك');
   }
 
   @override
@@ -34880,7 +34889,7 @@ class PcExtras extends StatelessWidget {
         OutlinedButton.icon(icon: const Icon(Icons.screen_share_rounded), label: const Text('شاشة الموبايل (تجريبي)'), onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ScreenSharePage(pc: pc)))),
         OutlinedButton.icon(icon: const Icon(Icons.list_alt_rounded), label: const Text('العمليات'), onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => PcProcsPage(pc: pc)))),
         OutlinedButton.icon(icon: const Icon(Icons.memory_rounded), label: const Text('معلومات الكمبيوتر'), onPressed: () => _run(context, () => _info(context))),
-        OutlinedButton.icon(icon: const Icon(Icons.timer_rounded), label: const Text('مؤقت إطفاء'), onPressed: () => _run(context, () => _timer(context))),
+        OutlinedButton.icon(icon: const Icon(Icons.timer_rounded), label: const Text('مؤقت إيقاف التشغيل'), onPressed: () => _run(context, () => _timer(context))),
       ]),
     ]);
   }
@@ -34923,7 +34932,7 @@ class _PcProcsPageState extends State<PcProcsPage> {
     if (!await confirm(
         context,
         'تقفل ${p['name']} (رقم ${p['pid']})؟\nأي شغل مش محفوظ فيه هيضيع.'
-        '${warn ? '\n\n⚠️ ده شريط المهام وسطح المكتب والفولدرات — هيختفوا لحد ما ويندوز يرجّعه لوحده أو تعمل ريستارت.' : ''}')) {
+        '${warn ? '\n\n⚠️ هذا هو شريط المهام وسطح المكتب والمجلدات — ستختفي حتى يعيدها ويندوز تلقائيًا أو تعيد تشغيله.' : ''}')) {
       return;
     }
     try {
@@ -37852,7 +37861,7 @@ class OwrtAp {
       if (run.code != 0) {
         final why = '${run.out} ${run.err}';
         if (why.contains('No such file') || why.contains('not supported') || why.contains('Unknown qdisc') || why.contains('Cannot find')) {
-          return (ok: false, msg: 'ناقصة حزمة تحديد السرعة على ${cfg.name} — ثبّت kmod-sched من صفحة الأكسس: System ثم Software، وبعدين رستر وجرّب تاني');
+          return (ok: false, msg: 'حزمة تحديد السرعة غير مثبّتة على ${cfg.name} — ثبّت kmod-sched من صفحة الأكسس: System ثم Software، ثم أعد تشغيل الأكسس وحاول مرة أخرى');
         }
         final first = why.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).firstOrNull ?? '';
         return (ok: false, msg: 'الأكسس رفض قواعد السرعة: $first — ابعتلي السجل');
@@ -37869,7 +37878,7 @@ class OwrtAp {
       }
       AppLog.add('AP', '${cfg.name} speed verify=$good ${st.out.split('\n').firstOrNull ?? ''}');
       return good
-          ? (ok: true, msg: 'اتطبق تحديد السرعة على ${cfg.name} ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
+          ? (ok: true, msg: 'تم تطبيق تحديد السرعة على ${cfg.name} ✓ (تم التحقق من قواعد الأكسس، ويبقى بعد إعادة التشغيل)')
           : (ok: false, msg: 'اتبعتت القواعد لـ${cfg.name} بس لما قريت تاني مش متأكد إنها شغالة — ابعتلي السجل');
     } catch (e) {
       return (ok: false, msg: '${cfg.name} مردّش: ${_clean(e)}');
@@ -37917,7 +37926,7 @@ class OwrtAp {
       if (run.code != 0) {
         final out = '${run.out} ${run.err}';
         if (out.contains('A2R_DNS_NO_IPTABLES') || out.contains('A2R_DNS_NO_NAT') || out.contains('A2R_DNS_RULE_FAIL')) {
-          return (ok: false, msg: 'حزمة توجيه الـ DNS مش مثبّتة على ${cfg.name} — ثبّتها من صفحة الأكسس: System ثم Software ثم اكتب kmod-ipt-nat، وبعدين رستر وجرّب تاني. التطبيق مش هيثبّت حاجة لوحده.');
+          return (ok: false, msg: 'حزمة توجيه DNS غير مثبّتة على ${cfg.name} — ثبّتها من صفحة الأكسس: System ثم Software ثم اكتب kmod-ipt-nat، ثم أعد تشغيل الأكسس وحاول مرة أخرى. لن يثبّت التطبيق شيئًا من تلقاء نفسه.');
         }
         return (ok: false, msg: 'الأكسس رفض قواعد الـ DNS (كود ${run.code}) — ابعتلي السجل');
       }
@@ -37930,7 +37939,7 @@ class OwrtAp {
             : (ok: true, msg: 'رجع DNS ${cfg.name} لـ DNS الراوتر الأساسي ✓');
       }
       return on
-          ? (ok: true, msg: 'اتطبق DNS $dns1 على متصلين ${cfg.name} بس ✓ (اتأكدت من قواعد الأكسس، وبيفضل بعد الريستارت)')
+          ? (ok: true, msg: 'تم تطبيق DNS $dns1 على المتصلين بـ ${cfg.name} فقط ✓ (تم التحقق من قواعد الأكسس، ويبقى بعد إعادة التشغيل)')
           : (ok: false, msg: 'اتبعت الـ DNS لـ${cfg.name} بس لما قريت تاني مش متأكد إنه شغال — ابعتلي السجل');
     } catch (e) {
       return (ok: false, msg: '${cfg.name} مردّش: ${_clean(e)}');
@@ -38356,7 +38365,7 @@ class OwrtAp {
           }
         }
         return (ok: true, msg: enable
-            ? 'القايمة البيضاء اتفعّلت على ${cfg.name} ✓ بس ${plan.macs.length} جهاز مسموح يتصل (اتأكدت، والقايمة محفوظة وبتفضل بعد الريستارت)${denyBefore > 0 ? ' — وشلت حظر قديم عن $denyBefore جهاز من القايمة عشان ما يخرجش' : ''}'
+            ? 'تم تفعيل القائمة البيضاء على ${cfg.name} ✓، ولا يُسمح بالاتصال إلا لـ ${plan.macs.length} جهاز (تم التحقق، والقائمة محفوظة وتبقى بعد إعادة التشغيل)${denyBefore > 0 ? ' — وتمت إزالة حظر قديم عن $denyBefore جهاز من القائمة حتى لا يخرج' : ''}'
             : 'اتوقف تفعيل القايمة البيضاء على ${cfg.name} ✓ أي جهاز يقدر يتصل (اتأكدت) — والقايمة نفسها محفوظة زي ما هي، التفعيل الجاي مش هيحتاج تضيف من جديد');
       }
       return (ok: false, msg: 'اتبعتت لـ${cfg.name} بس لما قريت تاني مش متأكد إنها اتنفذت — ابعتلي السجل');
@@ -39831,15 +39840,15 @@ class _TotoPageState extends State<TotoPage> {
       MaterialPageRoute(
           builder: (_) => BrowserPage(initialUrl: 'http://${ipC.text.trim()}${page ?? (cfg.isOwrt ? '/' : '/home.htm')}')));
 
-  Future<void> _reboot() => _run('ريستارت…', () async {
+  Future<void> _reboot() => _run('إعادة التشغيل…', () async {
         final f = findRebootForm(dev!.forms);
         if (f == null) {
-          status = 'ملقتش فورم الريستارت في صفحات الجهاز';
+          status = 'لم أجد نموذج إعادة التشغيل في صفحات الجهاز';
           return;
         }
         final btn = f.buttons.where((b) => b.type == 'submit').firstOrNull?.name;
-        if (await _apply('ريستارت', f, {}, submit: btn, summary: 'ريستارت للأكسس؟ النت هيقطع على الأجهزة المتوصلة بيه دقيقة أو اتنين.')) {
-          status = 'اتبعت الريستارت — استنى دقيقتين وبعدين «اقرا تاني»';
+        if (await _apply('إعادة التشغيل', f, {}, submit: btn, summary: 'إعادة تشغيل الأكسس؟ سينقطع الإنترنت عن الأجهزة المتصلة به دقيقة أو دقيقتين.')) {
+          status = 'تم إرسال أمر إعادة التشغيل — انتظر دقيقتين ثم اضغط «اقرا تاني»';
         }
       });
 
@@ -39862,7 +39871,7 @@ class _TotoPageState extends State<TotoPage> {
       await Future.delayed(const Duration(seconds: 3));
       await _read();
       final after = findSsidForm(dev!.forms)?.ssid.value;
-      status = after == v ? 'اتغيّر الاسم ✓ (اتأكدت من الصفحة)' : 'اتبعت، بس الصفحة لسه بتقول «${after ?? '؟'}» — ممكن يحتاج ريستارت أو الجهاز رفض';
+      status = after == v ? 'تم تغيير الاسم ✓ (تم التحقق من الصفحة)' : 'تم الإرسال، لكن الصفحة ما زالت تعرض «${after ?? '؟'}» — قد يحتاج الأكسس إلى إعادة تشغيل أو أنه رفض التغيير';
     });
   }
 
@@ -40183,7 +40192,7 @@ class _TotoPageState extends State<TotoPage> {
       } else if (a != null && a.dns1.value == n1 && (a.dns2 == null || a.dns2!.value == n2)) {
         status = 'اتغيّر DNS الأكسس ✓ (اتأكدت من الصفحة — والعنوان لسه ${ipAfter.isEmpty ? ipBefore : ipAfter})';
       } else {
-        status = 'اتبعت، بس الصفحة لسه بتقول ${a?.dns1.value ?? '؟'} — ممكن يحتاج ريستارت أو الجهاز رفض. ابعتلي السجل';
+        status = 'تم الإرسال، لكن الصفحة ما زالت تعرض ${a?.dns1.value ?? '؟'} — قد يحتاج الأكسس إلى إعادة تشغيل أو أنه رفض التغيير. أرسل لي السجل';
       }
     });
   }
@@ -40931,7 +40940,7 @@ class _TotoPageState extends State<TotoPage> {
           const SizedBox(height: 6),
           _speedPresets(downC, upC),
           const SizedBox(height: 8),
-          const Text('الحد ده تنزيل واي فاي الأكسس بس — جهاز الكبل تنزيله برا الحد ورفعه داخل سقف الرفع ومنفصل عن حد كل جهاز، وبيفضل بعد الريستارت.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+          const Text('هذا الحد لتنزيل واي فاي الأكسس فقط — تنزيل الجهاز السلكي خارج الحد، ورفعه داخل سقف الرفع ومنفصل عن حد كل جهاز، ويبقى بعد إعادة التشغيل.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
         ]),
         actions: [
           if (cur != null) TextButton(onPressed: () => Navigator.pop(ctx, 'clear'), child: const Text('إلغاء التحديد', style: TextStyle(color: kBad))),
@@ -41020,7 +41029,7 @@ class _TotoPageState extends State<TotoPage> {
                 '5) لو فيه خانة Default Gateway: $p.1 (في صفحتك مفيش — عادي)',
                 '6) DHCP On/Off: Disabled زي ما هو (الراوتر هو اللي يوزّع)',
                 '7) سيب DNS زي ما هو، ومتلمسش Operation Mode ولا Wireless Repeater',
-                '8) Apply واستنى الجهاز يعمل ريستارت (دقيقة تقريبًا)',
+                '8) اضغط Apply وانتظر إعادة تشغيل الجهاز (نحو دقيقة)',
                 '9) رجّع الموبايل على DHCP العادي (اتصل بالواي فاي من غير عنوان يدوي)، وافتح الكارت ده تاني — هيلاقيه لوحده على $newIp',
               ].join('\n'),
               style: const TextStyle(height: 1.7, fontSize: 13),
@@ -41227,7 +41236,7 @@ class _TotoPageState extends State<TotoPage> {
           for (final c in clients) Card(child: _clientTile(c, acl: acl, blocked: owrt?.blocked(c.mac) ?? false)),
           if (owrt != null) ...[
             SectionTitle('تحديد السرعة لكل جهاز (${ApStore.speedOf(cfg.id).length})', icon: Icons.speed_rounded),
-            const Text('اختار جهاز من المتصلين فوق (⋮ ثم «تحديد السرعة») وحدد تنزيله ورفعه بالميجا. الحد للجهاز ده بس وبيفضل بعد ريستارت الأكسس، وسقف الخط الكلي زي ما ظبطته.',
+            const Text('اختر جهازًا من المتصلين أعلاه (⋮ ثم «تحديد السرعة») وحدّد تنزيله ورفعه بالميجابت. الحد لهذا الجهاز فقط ويبقى بعد إعادة تشغيل الأكسس، وسقف الخط الكلي كما ضبطته.',
                 style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
             Card(
               child: ListTile(
@@ -41401,7 +41410,7 @@ class _TotoPageState extends State<TotoPage> {
                       Wrap(spacing: 6, runSpacing: 6, children: [
                         if (GuestStore.cfg?.on == true && GuestStore.cfg?.point == cfg.id)
                           const DevChip('شبكة الضيف معفية ✓', kOk),
-                        const DevChip('ثابت بعد الريستارت', kGold),
+                        const DevChip('ثابت بعد إعادة التشغيل', kGold),
                         if (meRandom) const DevChip('موبايلك MAC عشوائي!', kBad),
                       ]),
                       if (!owrt!.whitelistConfOk) ...[
@@ -41633,12 +41642,12 @@ class _TotoPageState extends State<TotoPage> {
           Wrap(spacing: 8, runSpacing: 8, children: [
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _ssid, icon: const Icon(Icons.wifi_rounded), label: const Text('اسم الواي فاي')),
             if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _key, icon: const Icon(Icons.key_rounded), label: const Text('باسورد الواي فاي')),
-            if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _reboot, icon: const Icon(Icons.restart_alt_rounded), label: const Text('ريستارت')),
+            if (dev != null) OutlinedButton.icon(onPressed: busy ? null : _reboot, icon: const Icon(Icons.restart_alt_rounded), label: const Text('إعادة التشغيل')),
             OutlinedButton.icon(onPressed: busy || (dev == null && owrt == null) ? null : (owrt != null ? _owrtDns : _dns), icon: const Icon(Icons.dns_rounded), label: const Text('DNS الأكسس')),
           ]),
           const Padding(
             padding: EdgeInsets.only(top: 8),
-            child: Text('التطبيق مش بيلمس: تحديث السوفت وير، حفظ/استرجاع/ضبط المصنع، وضع التشغيل، الاتصال بالراوتر (المكرر)، عنوان الأكسس، الـ DHCP، باسورد الدخول، WPS.',
+            child: Text('لا يمسّ التطبيق: تحديث البرنامج الثابت، الحفظ/الاسترجاع/ضبط المصنع، وضع التشغيل، الاتصال بالراوتر (المكرر)، عنوان الأكسس، DHCP، كلمة مرور الدخول، WPS.',
                 style: TextStyle(fontSize: 12, color: kMuted, height: 1.5)),
           ),
         ],
@@ -45097,7 +45106,7 @@ String linkErrAr(String e) {
   if (e.startsWith('locked')) return 'محاولات غلط كتير — استنى دقيقة (الكود هيتغير)';
   if (e == 'not_lan') return 'لازم تكون على نفس واي فاي البيت';
   if (e == 'need_pair') return 'الجهاز لغى الربط — اربطه تاني بالكود';
-  if (e == 'no_route') return 'نسخة قديمة — حدّث A2R-PC.exe (1.4) أو A2R Link';
+  if (e == 'no_route') return 'النسخة قديمة — حدّث A2R PC أو A2R Link إلى أحدث إصدار';
   return e;
 }
 
@@ -45106,7 +45115,7 @@ String linkErrAr(String e) {
 /// يدمج سحبة جديدة مع اللي متخزن: الأيام والتطبيقات بتتبدل باليوم، المواقع بتتجمع من غير تكرار، وبنمسح الأقدم من 62 يوم
 Map<String, dynamic> linkMerge(Map<String, dynamic>? old, Map<String, dynamic> fresh, DateTime now) {
   final out = Map<String, dynamic>.from(old ?? const {});
-  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind', 'rules_h', 'speedLimitOn', 'downMbps', 'upMbps', 'speedVpnOn']) {
+  for (final k in ['id', 'name', 'model', 'sdk', 'v', 'now', 'perm', 'a2r', 'kind', 'rules_h', 'speedLimitOn', 'downMbps', 'upMbps', 'speedVpnOn', 'usage_err', 'usage_at']) {
     if (fresh.containsKey(k)) out[k] = fresh[k];
   }
   final cut = dayKey(now.subtract(const Duration(days: kLinkKeepDays)));
@@ -45378,7 +45387,7 @@ List<String> linkPermMissing(Map? p) => p == null
       ];
 
 String linkAgo(int ms, DateTime now) {
-  if (ms <= 0) return 'لسه متسحبش';
+  if (ms <= 0) return 'لم يتم السحب بعد';
   final d = now.difference(DateTime.fromMillisecondsSinceEpoch(ms));
   if (d.inMinutes < 1) return 'دلوقتي';
   if (d.inMinutes < 60) return 'من ${d.inMinutes} دقيقة';
@@ -45691,6 +45700,18 @@ String linkPullDiagAr(String code) {
       return 'آخر سحب: مباشر من الجهاز ✓';
     case 'ok_ap':
       return 'آخر سحب: عن طريق الأكسس ✓';
+    case 'ok_pc_rediscovered':
+      return 'آخر سحب: من الكمبيوتر بعد إعادة اكتشاف عنوانه ✓';
+    case 'pc_no_reply':
+      return 'سبب آخر فشل: A2R PC على الكمبيوتر لا يرد — تأكد أن الكمبيوتر يعمل وأن A2R PC مفتوح عليه، وأن الجدار الناري يسمح له على الشبكة الخاصة';
+    case 'pc_refused':
+      return 'سبب آخر فشل: الكمبيوتر رفض الربط — اربطه مرة أخرى من تبويب الكمبيوتر';
+    case 'pc_timeout':
+      return 'سبب آخر فشل: انتهت مهلة انتظار رد A2R PC على الكمبيوتر — تأكد أن الكمبيوتر يعمل وأن A2R PC مفتوح عليه، ثم حاول مرة أخرى';
+    case 'pc_old':
+      return 'سبب آخر فشل: نسخة A2R PC على الكمبيوتر قديمة ولا تدعم سحب الاستهلاك — حدّثها إلى أحدث إصدار';
+    case 'pc_error':
+      return 'سبب آخر فشل: رد A2R PC على الكمبيوتر بخطأ غير متوقع — افتحه على الكمبيوتر وحدّثه إلى أحدث إصدار، ثم حاول مرة أخرى';
     case 'ap_no_reply':
       return 'سبب آخر فشل: الأكسس ما ردش (مش واصل له أو جلسة الدخول وقعت)';
     case 'ap_auth':
@@ -45767,6 +45788,16 @@ String linkApProbeCmd({required String ip, required int port, required String id
 /// الشبكة» لكل حاجة، عشان الحالة تقول السبب الحقيقي.
 String linkPullErrAr(String code) {
   switch (code) {
+    case 'pc_no_reply':
+      return 'A2R PC على الكمبيوتر لا يرد — تأكد أن الكمبيوتر يعمل وأن A2R PC مفتوح عليه، وأن الجدار الناري يسمح له على الشبكة الخاصة';
+    case 'pc_refused':
+      return 'الكمبيوتر رفض الربط — اربطه مرة أخرى من تبويب الكمبيوتر';
+    case 'pc_timeout':
+      return 'انتهت مهلة انتظار رد A2R PC على الكمبيوتر — تأكد أن الكمبيوتر يعمل وأن A2R PC مفتوح عليه، ثم حاول مرة أخرى';
+    case 'pc_old':
+      return 'نسخة A2R PC على الكمبيوتر قديمة ولا تدعم سحب الاستهلاك — حدّثها إلى أحدث إصدار';
+    case 'pc_error':
+      return 'رد A2R PC على الكمبيوتر بخطأ غير متوقع — افتحه على الكمبيوتر وحدّثه إلى أحدث إصدار، ثم حاول مرة أخرى';
     case 'link_stopped':
     case 'ap_seen_no_reply':
       return 'الجهاز على الشبكة بس A2R Link واقف عليه — افتحه على الجهاز';
@@ -45780,6 +45811,62 @@ String linkPullErrAr(String code) {
     default:
       return 'الجهاز مش باين على الشبكة (مقفول أو مش على الواي فاي)';
   }
+}
+
+/// تصنيف فشل سحب استهلاك الكمبيوتر لكود تشخيص (pure — عليه اختبارات):
+/// pc_refused = رفض الربط • pc_timeout = مهلة • pc_no_reply = A2R PC
+/// لا يرد (غير مشغّل أو الجدار الناري يمنعه) • pc_old = نسخة قديمة •
+/// pc_error = رد بخطأ آخر. النتيجة بلا أي بيانات شبكة.
+String pcUsageErrDiag(Object e) {
+  if (e is PcAuthError) return 'pc_refused';
+  final l = '$e'.toLowerCase();
+  if (e is TimeoutException || l.contains('timed out') || l.contains('timeout') || l.contains('errno = 110')) return 'pc_timeout';
+  if (e is SocketException ||
+      e is HttpException ||
+      l.contains('connection refused') ||
+      l.contains('errno = 111') ||
+      l.contains('no route to host') ||
+      l.contains('errno = 113') ||
+      l.contains('network is unreachable') ||
+      l.contains('errno = 101') ||
+      l.contains('host is unreachable') ||
+      l.contains('connection reset') ||
+      l.contains('errno = 104') ||
+      l.contains('connection closed') ||
+      l.contains('socketexception')) {
+    return 'pc_no_reply';
+  }
+  if (e is StateError && '${e.message}'.contains('قديمة')) return 'pc_old';
+  return 'pc_error';
+}
+
+/// رسالة فشل سحب الكمبيوتر حسب كود التشخيص (pure) — بلا اسم جهاز
+/// ولا عنوان شبكة، وبلا كلام عن الواي فاي (الكمبيوتر قد يكون سلكيًا).
+String pcPullErrAr(String code, [Object? err]) {
+  if (code == 'pc_error' && err is StateError && '${err.message}'.trim().isNotEmpty) {
+    return 'رد A2R PC على الكمبيوتر بخطأ: ${err.message}';
+  }
+  return linkPullErrAr(code);
+}
+
+/// ترتيب عناوين إعادة اكتشاف الكمبيوتر للتجربة (pure — عليه اختبارات):
+/// نفس الاسم المحفوظ أولًا، والعنوان المباشر الذي فشل أخيرًا، وبلا
+/// تكرار لنفس العنوان والمنفذ. الاسم للمطابقة الداخلية فقط ولا يُكتب
+/// في أي نص أو سجل.
+List<PcInfo> pcUsageCandidates(List<PcInfo> found, {required String savedName, required String directHost}) {
+  final seen = <String>{};
+  final list = <(int, PcInfo)>[];
+  for (var i = 0; i < found.length; i++) {
+    final f = found[i];
+    if (f.host.trim().isEmpty || !seen.add('${f.host.trim()}:${f.port}')) continue;
+    list.add((i, f));
+  }
+  int rank(PcInfo f) => (pcSameName(f.name, savedName) ? 0 : 2) + (f.host.trim() == directHost.trim() ? 1 : 0);
+  list.sort((a, b) {
+    final r = rank(a.$2).compareTo(rank(b.$2));
+    return r != 0 ? r : a.$1.compareTo(b.$1);
+  });
+  return [for (final e in list) e.$2];
 }
 
 /// عناوين نجربها عن طريق الأكسس بالترتيب من غير تكرار (pure):
@@ -46006,13 +46093,66 @@ class LinkUsage {
     if (d.kind == 'pc') {
       // نفس توكن تبويب الكمبيوتر (لو اتربط تاني من هناك ناخد التوكن الجديد)
       final pc = PcSaved.get();
-      final c = PcClient(pc?.host ?? d.host, token: pc?.token ?? d.token);
+      final token = pc?.token ?? d.token;
+      final savedName = pc?.name ?? d.name;
+      final directHost = pc?.host ?? d.host;
+      Future<Map<String, dynamic>> usageFrom(String host, int port) async {
+        final c = PcClient(host, port: port, token: token);
+        try {
+          final m = await c._json('GET', '/usage', q: {'days': '$firstDays', 'since': '${linkSitesSince(old)}'});
+          // رد بلا أيام استهلاك ليس نجاحًا (نسخة قديمة مثلًا) — لا نعتبره سحبًا ولا نحدّث العنوان به
+          if (m['days'] is! List) throw StateError('نسخة A2R PC على الكمبيوتر قديمة ولا تدعم سحب الاستهلاك — حدّثها إلى أحدث إصدار');
+          return m;
+        } finally {
+          c.close();
+        }
+      }
+
       try {
-        fresh = await c._json('GET', '/usage', q: {'days': '$firstDays', 'since': '${linkSitesSince(old)}'});
-      } on PcAuthError {
-        throw StateError('الكمبيوتر لغى الربط — اربطه تاني من تبويب الكمبيوتر');
-      } finally {
-        c.close();
+        fresh = await usageFrom(directHost, kPcHttpPort);
+        await _setDiag(d.id, 'ok_direct');
+      } catch (e) {
+        // فشل السحب المباشر: العنوان المحفوظ قد يكون تغيّر، أو A2R PC
+        // لا يرد. نعيد اكتشاف الكمبيوتر ونجرّب العناوين التي ردت بنفس
+        // التوكن، وعند النجاح نحدّث العنوان المحفوظ. لا اسم جهاز ولا
+        // عنوان شبكة في أي رسالة أو سجل هنا.
+        var diag = pcUsageErrDiag(e);
+        Object lastErr = e;
+        Map<String, dynamic>? got;
+        var found = const <PcInfo>[];
+        try {
+          found = await PcClient.discover();
+        } catch (_) {}
+        for (final cand in pcUsageCandidates(found, savedName: savedName, directHost: directHost)) {
+          try {
+            final m = await usageFrom(cand.host, cand.port);
+            if (m['days'] is! List) {
+              if (pcSameName(cand.name, savedName)) diag = 'pc_old';
+              continue;
+            }
+            got = m;
+            if (cand.host != directHost) {
+              if (pc != null) await PcSaved.put(cand.host, pc.name, pc.token);
+              final stored = LinkStore.devs.where((x) => x.id == d.id && x.kind == 'pc').firstOrNull;
+              if (stored != null && stored.host != cand.host) {
+                await LinkStore.upsert(LinkDev(id: stored.id, host: cand.host, name: stored.name, token: stored.token, kind: 'pc', port: cand.port));
+              }
+              d = LinkDev(id: d.id, host: cand.host, name: d.name, token: d.token, kind: 'pc', port: cand.port);
+            }
+            await _setDiag(d.id, cand.host == directHost ? 'ok_direct' : 'ok_pc_rediscovered');
+            break;
+          } catch (e2) {
+            lastErr = e2;
+            // رفض كمبيوتر آخر للتوكن ليس دليلًا على إلغاء ربطنا؛
+            // التشخيص يتبع نفس الكمبيوتر المحفوظ إن رد، وإلا المباشر.
+            if (pcSameName(cand.name, savedName)) diag = pcUsageErrDiag(e2);
+          }
+        }
+        if (got == null) {
+          await _setDiag(d.id, diag);
+          throw StateError(pcPullErrAr(diag, lastErr));
+        }
+        fresh = got;
       }
     } else {
       Future<Map<String, dynamic>> usageFrom(LinkDev dev, {bool slow = false}) async {
@@ -47819,7 +47959,9 @@ class _LinkUsagePageState extends State<LinkUsagePage> {
               Padding(padding: const EdgeInsets.only(top: 4), child: Text(cutting ? 'بقطع النت…' : 'خلص الحد — النت هيتقطع', style: const TextStyle(color: Colors.orange, fontSize: 12.5))),
             if (miss.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}', style: const TextStyle(color: kBad, fontSize: 12.5))),
             if (errs[d.id] != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(errs[d.id]!, style: const TextStyle(color: kBad, fontSize: 12.5))),
-            if (d.kind != 'pc' && LinkUsage.diagOf(d.id).code.isNotEmpty)
+            if ('${s?['usage_err'] ?? ''}'.isNotEmpty)
+              Padding(padding: const EdgeInsets.only(top: 4), child: Text('${s!['usage_err']}', style: const TextStyle(color: Colors.orange, fontSize: 12.5, height: 1.4))),
+            if (LinkUsage.diagOf(d.id).code.isNotEmpty)
               Padding(
                   padding: const EdgeInsets.only(top: 4),
                   child: Text('${linkPullDiagAr(LinkUsage.diagOf(d.id).code)} (${linkAgo(LinkUsage.diagOf(d.id).at, now)})',
@@ -47884,7 +48026,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
       err = null;
       await LinkCut.evaluate(d, r.snap, online: true);
     } catch (e) {
-      err = e is StateError ? e.message : 'الجهاز مش باين على الشبكة دلوقتي — دي آخر بيانات اتسحبت';
+      err = e is StateError ? e.message : (pc ? linkPullErrAr(LinkUsage.diagOf(d.id).code) : 'الجهاز مش باين على الشبكة دلوقتي — دي آخر بيانات اتسحبت');
     }
     if (mounted) setState(() => busy = false);
   }
@@ -48152,7 +48294,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
         ]),
         body: ListView(padding: const EdgeInsets.fromLTRB(12, 8, 12, 40), children: [
           if (err != null) Card(color: kSurface2, child: Padding(padding: const EdgeInsets.all(10), child: Text(err!, style: const TextStyle(color: kBad)))),
-          if (!pc && LinkUsage.diagOf(d.id).code.isNotEmpty)
+          if (LinkUsage.diagOf(d.id).code.isNotEmpty)
             Card(
                 color: kSurface2,
                 child: Padding(
@@ -48167,7 +48309,7 @@ class _LinkDevicePageState extends State<LinkDevicePage> {
                     child: Text('⚠ مقفول على الجهاز: ${miss.join(' و ')}\nافتح A2R Link على الجهاز ده وفعّلها تاني — من غيرها ${perm?['usage'] == false ? 'تفاصيل التطبيقات ووقت الشاشة' : 'المواقع'} مش هتتسجل.',
                         style: const TextStyle(height: 1.5)))),
           if (!pc) _speedCard(),
-          if (snap == null && !busy) EmptyState(icon: Icons.insights_rounded, title: 'لسه مفيش بيانات', hint: 'الجهاز لازم يكون على واي فاي البيت وA2R Link شغال عليه', action: OutlinedButton.icon(onPressed: _refresh, icon: const Icon(Icons.refresh_rounded), label: const Text('اسحب البيانات دلوقتي'))),
+          if (snap == null && !busy) EmptyState(icon: Icons.insights_rounded, title: 'لسه مفيش بيانات', hint: pc ? 'تأكد أن الكمبيوتر يعمل وأن A2R PC مفتوح عليه' : 'الجهاز لازم يكون على واي فاي البيت وA2R Link شغال عليه', action: OutlinedButton.icon(onPressed: _refresh, icon: const Icon(Icons.refresh_rounded), label: const Text('اسحب البيانات دلوقتي'))),
           if (snap != null) ...[
             Card(
                 child: Padding(
@@ -49690,7 +49832,7 @@ Future<(bool, String)> routerDnsChange(ZteRouter router,
     } else {
       ok = routerDnsApplied({...raw, ...apn2}, p, p == null ? null : (s ?? ''));
     }
-    if (ok) return (true, 'اتطبق ✓ (الراوتر شايل القيمة الجديدة). لو جهاز لسه مش متأثر: اقفل الواي فاي فيه وافتحه، أو ريستارت للراوتر.');
+    if (ok) return (true, 'تم التطبيق ✓ (الراوتر يحمل القيمة الجديدة). إذا لم يتأثر جهاز بعد: أوقف الواي فاي فيه ثم شغّله، أو أعد تشغيل الراوتر.');
     return (false, failed.isNotEmpty ? 'الراوتر رد «$failed» ووقفت. القراية مش مطابقة — ابعتلي السجل.' : 'الراوتر رد success بس القراية مش مطابقة — ابعتلي السجل.');
   } catch (e) {
     return (false, 'خطأ: $e — النت لو قطع استنى دقيقة، ولو مرجعش ادخل صفحة الراوتر وشوف الـ APN، وابعتلي السجل.');
@@ -49841,7 +49983,7 @@ class _NextDnsSectionState extends State<NextDnsSection> {
         ask: (target) => confirm(
             context,
             'أشغّل الحظر على الشبكة كلها؟\n\nDNS الراوتر هيبقى NextDNS ($target).\n'
-            'ده بيغيّر بروفايل الـ APN بتاع الخط (نفس «DNS الراوتر»)، والنت ممكن يقطع ثواني أو دقيقة. ممكن الأجهزة متاخدش الجديد غير بعد ما تقفل الواي فاي وتفتحه أو ريستارت للراوتر.\n\n'
+            'هذا يغيّر ملف APN الخاص بالخط (نفس «DNS الراوتر»)، وقد ينقطع الإنترنت ثواني أو دقيقة. وقد لا تحصل الأجهزة على الجديد إلا بعد إيقاف الواي فاي وتشغيله أو إعادة تشغيل الراوتر.\n\n'
             'الحظر هيبقى على كل الأجهزة وتليفونك معاها. هحفظ الحالة الحالية وتقدر ترجعلها بـ «وقّف».'));
     if (m.isEmpty) return;
     if (ok) await NextDns.setOn(true);
@@ -51379,8 +51521,8 @@ class _GuestNetSheetState extends State<GuestNetSheet> {
                 ),
               const SizedBox(height: 10),
               const Text(
-                '⚠️ شبكة الضيف على الأكسس من غير عزل عن شبكة البيت: الضيف هيبقى على نفس الشبكة ويقدر يشوف أجهزة البيت ويوصلها. '
-                'وبترجع بعد ريستارت الأكسس. العزل الكامل محتاج شبكة منفصلة على الأكسس، مش SSID تاني بس.',
+                '⚠️ شبكة الضيف على الأكسس دون عزل عن شبكة المنزل: سيكون الضيف على الشبكة نفسها وسيستطيع رؤية أجهزة المنزل والوصول إليها. '
+                'وتعود بعد إعادة تشغيل الأكسس. العزل الكامل يحتاج إلى شبكة منفصلة على الأكسس، لا مجرد SSID آخر.',
                 style: TextStyle(fontSize: 11.5, color: kMuted, height: 1.5),
               ),
             ]),
