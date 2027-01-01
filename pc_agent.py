@@ -14,7 +14,7 @@
   (شباك قبول/رفض جنب الساعة + «اقبل دايمًا من الجهاز ده»)، إلغاء من الطرفين، وكمّل من مكانه. الصادر لـ A2R Home زي ما هو.
 - ملفات التلفونات (تاب رابع، PF1): الكمبيوتر يتصفح ملفات أي تلفون عليه Home (47812) أو Link (47810) بعد موافقة
   من التلفون أول مرة (التوكن محفوظ في pf.json)، وينسخ منها لـ Downloads\\A2R بيكمل من مكانه لو اتقطع.
-- التحديث بينزّل لوحده في الخلفية في فولدر التنزيلات أول ما يلاقي نسخة جديدة، ولا يُثبَّت إلا بالضغط على «ثبّت التحديث».
+- التحديث ما بيتحمّلش أوتوماتيك: يظهر إن فيه تحديث، ويتحمّل في فولدر التنزيلات بس لما يدوس «تحميل التحديث» زي باقي التطبيقات، ولا يُثبَّت إلا بالضغط على «ثبّت التحديث».
 
 مكتبات: stdlib + mss + PySide6 (بيتجمعوا جوه الـ exe؛ صورة الشاشة بتتصغّر وتتحفظ JPEG بـ QtGui نفسه، من غير Pillow) + vgamepad اختياري لدراع اللعب.
 - دراع لعب (A2R PAD): الموبايل بيبعت حالة أزرار بلايستيشن UDP 47820 بتوكن الربط نفسه،
@@ -4485,6 +4485,8 @@ class Outbox:
                 return True
             if token not in it["got"]:
                 it["got"].append(token)
+            if not it.get("done_at"):
+                it["done_at"] = int(self.now())  # وصل لموبايل فعلًا — الكارت يقول «وصل» حتى لو ربط قديم لسه ما سحبش
             all_tok = set(tokens) or {token}
             if it["target"] == token or (it["target"] == "*" and all_tok <= set(it["got"])) or it["target"] not in all_tok | {"*"}:
                 it.update(state="done", sent=it["size"], done_at=int(self.now()))
@@ -4503,12 +4505,23 @@ class Outbox:
                 self._cleanup(it)
                 self._touch()
 
+    def remove(self, iid):
+        """يمسح الكارت بس (بعد الوصول) — من غير ما يبقى «اتلغى»."""
+        with self.cond:
+            it = self._get(iid)
+            if it:
+                self.items = [x for x in self.items if x["id"] != iid]
+                self._cleanup(it)
+                self._touch()
+                return True
+            return False
+
     def retry(self, iid):
         with self.cond:
             it = self._get(iid)
             if it and it["state"] in ("failed", "cancelled") and it.get("path") and os.path.exists(it["path"]):
                 st = os.stat(it["path"])
-                it.update(state="queued", err="", sent=0, got=[], size=st.st_size, mtime=int(st.st_mtime))
+                it.update(state="queued", err="", sent=0, got=[], done_at=0, size=st.st_size, mtime=int(st.st_mtime))
                 self._touch()
                 return True
             return False
@@ -4517,7 +4530,7 @@ class Outbox:
         with self.cond:
             keep = []
             for x in self.items:
-                if x["state"] in OPEN_STATES + ("preparing",):
+                if x["state"] in OPEN_STATES + ("preparing",) and not x.get("got"):
                     keep.append(x)
                 else:
                     self._cleanup(x)
@@ -5926,7 +5939,6 @@ class Updater:
         except Exception:
             found = None
             err = "تعذر الاتصال بـGitHub — تحقق من الاتصال بالإنترنت وحاول مرة أخرى"
-        auto_dl = False
         with cls.lock:
             cls.state = prev_state if cls.state == "checking" else cls.state
             if err:
@@ -5954,17 +5966,13 @@ class Updater:
                     cls.msg = "التحديث v%s جاهز للتثبيت" % found["version"]
                 elif cls.state != "downloading":
                     cls.state = "idle"  # جاهز القديم ما يتلخبطش مع النسخة الجديدة
-                    # بينزّل لوحده في الخلفية أول ما يلاقي نسخة جديدة (التركيب بس
-                    # هو اللي بدوسة — ما يركّبش لوحده أبدًا) علشان محدش يفضل على
-                    # نسخة قديمة شايفة زرار التنزيل بس.
-                    auto_dl = True
-                    cls.msg = "يتوفر إصدار جديد v%s — جارٍ تنزيله تلقائيًا في الخلفية…" % found["version"]
+                    # ما بيتحمّلش أوتوماتيك (أحمد 2027-01-01): يظهر إن فيه
+                    # تحديث ويتحمّل بس لما يدوس «تحميل التحديث» زي باقي التطبيقات.
+                    cls.msg = "يتوفر إصدار جديد v%s — اضغط «تحميل التحديث» لتنزيله" % found["version"]
                 if found.get("kind") != "manual" and cls._told != found["version"]:
                     cls._told = found["version"]
-                    State.toasts.put(("يتوفر تحديث جديد", "A2R PC v%s — جارٍ تنزيله تلقائيًا في الخلفية، وعند اكتماله اضغط «ثبّت التحديث»" % found["version"]))
-                    log("يتوفر تحديث جديد: v" + found["version"] + " — جارٍ تنزيله تلقائيًا في الخلفية")
-        if auto_dl:
-            threading.Thread(target=cls.download, daemon=True, name="a2r-update-dl").start()
+                    State.toasts.put(("يتوفر تحديث جديد", "A2R PC v%s — افتح البرنامج واضغط «تحميل التحديث»" % found["version"]))
+                    log("يتوفر تحديث جديد: v" + found["version"] + " — مستني ضغطة «تحميل التحديث»")
         return found
 
     @classmethod
@@ -6039,7 +6047,7 @@ class Updater:
                                 lt, lg = now, got
             size = os.path.getsize(part)
             if size != info["size"]:
-                raise IOError("حجم الملف غير مكتمل (%s من %s) — سيُستكمل التنزيل تلقائيًا في المرة التالية" % (fmt_size(size), fmt_size(info["size"])))
+                raise IOError("حجم الملف غير مكتمل (%s من %s) — اضغط «تحميل التحديث» لاستكمال التنزيل" % (fmt_size(size), fmt_size(info["size"])))
             want_sha = str(info.get("sha256") or "").strip().lower()
             if not want_sha and info.get("sums_url"):
                 try:
@@ -6189,9 +6197,14 @@ def item_status(it, now=None):
     st = it.get("state")
     if st == "preparing":
         return "بيتجهز (بيتضغط)…", "muted"
+    if it.get("got"):
+        # وصل لموبايل فعلًا واتأكد (/outbox/done) — ربط قديم ما سحبش ما يخليهوش «اتقطع»
+        return "وصل ✓ " + time.strftime("%H:%M", time.localtime(it.get("done_at") or time.time())), "ok"
     if st == "queued":
-        if it.get("sent"):
+        if it.get("sent") and it["sent"] < it.get("size", 0):
             return "اتقطع — هيكمل لوحده %d%%" % int(100 * it["sent"] / max(1, it["size"])), "muted"
+        if it.get("sent"):
+            return "بيتحفظ على الموبايل…", "gold"
         return "مستني الموبايل", "muted"
     if st == "sending":
         if it["size"] and it.get("sent", 0) >= it["size"]:
@@ -6488,6 +6501,9 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             it = State.outbox.get(self.iid) if self.iid else None
             if not it:
                 return
+            if it.get("got") or it["state"] == "done":
+                State.outbox.remove(self.iid)  # وصل خلاص: يمسح الكارت بس، مش «اتلغى»
+                return
             if it["state"] in ("failed", "cancelled"):
                 if State.outbox.retry(self.iid):
                     return
@@ -6505,11 +6521,14 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.st.setText(txt)
             self.st.setStyleSheet("font-size:12px; color:%s;" % col)
             self.st.setToolTip(txt)
-            show_bar = it["state"] in ("sending", "queued") and it.get("sent", 0) > 0
+            show_bar = it["state"] in ("sending", "queued") and it.get("sent", 0) > 0 and not it.get("got")
             self.bar.setVisible(show_bar)
             if show_bar:
                 self.bar.setValue(int(1000 * it["sent"] / max(1, it["size"])))
-            if it["state"] in ("failed", "cancelled") and it.get("path"):
+            if it.get("got") or it["state"] == "done":
+                self.x.setText("✕")
+                self.x.setToolTip("امسح الكارت")
+            elif it["state"] in ("failed", "cancelled") and it.get("path"):
                 self.x.setText("↻")
                 self.x.setToolTip("ابعته تاني")
             elif it["state"] in ("queued", "sending", "preparing"):
@@ -6907,7 +6926,7 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
             self.upd_bar.setFixedWidth(110)
             self.upd_bar.setVisible(False)
             ul.addWidget(self.upd_bar)
-            self.upd_b = QtWidgets.QPushButton("نزّله الآن")
+            self.upd_b = QtWidgets.QPushButton("تحميل التحديث")
             self.upd_b.setObjectName("gold")
             self.upd_b.setCursor(Qt.PointingHandCursor)
             self.upd_b.clicked.connect(self.upd_action)
@@ -7783,10 +7802,10 @@ def build_ui(QtWidgets, QtGui, QtCore, start_hidden=False):
                 self.upd_b.setEnabled(True)
                 self.upd_b.setText("حاول مرة أخرى")
             else:
-                self.upd_l.setText("يتوفر تحديث جديد: A2R PC v%s (%s) — سيُنزّل تلقائيًا في الخلفية" % (v, fmt_size(size)))
+                self.upd_l.setText("يتوفر تحديث جديد: A2R PC v%s (%s) — اضغط «تحميل التحديث» لتنزيله" % (v, fmt_size(size)))
                 self.upd_bar.setVisible(False)
                 self.upd_b.setEnabled(True)
-                self.upd_b.setText("نزّله الآن")
+                self.upd_b.setText("تحميل التحديث")
 
         def x2_trust_rebuild(self):
             while self.tr_box.count():
